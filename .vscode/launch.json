@@ -1,0 +1,21 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "🚀 Lancer Foot Predictor (Bot + Web)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/run_all.py",
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "🌐 Lancer Serveur Web Seul",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/web_server.py",
+            "console": "integratedTerminal",
+            "justMyCode": true
+        }
+    ]
+}

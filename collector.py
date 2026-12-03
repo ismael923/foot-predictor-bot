@@ -17,6 +17,11 @@ from urllib.parse import urlsplit
 
 import aiohttp
 import requests
+from team_logo_registry import (
+    ensure_team_logo_registry,
+    lock_team_logo_id,
+    normalize_logo_id,
+)
 
 try:
     from curl_cffi import requests as curl_requests  # pyright: ignore[reportMissingImports]
@@ -24,6 +29,7 @@ except ImportError:  # pragma: no cover - optional dependency for browser-like T
     curl_requests = None
 
 logger = logging.getLogger(__name__)
+_history_team_logo_id = normalize_logo_id
 
 DEFAULT_POLL_INTERVAL_SEC = 5.0
 DEFAULT_CHAMPIONSHIP_ID = 2627439
@@ -36,7 +42,8 @@ DB_NAME = "penalty_matches.db"
 HISTORY_DB_NAME = "penalty_history.db"
 HISTORY_DB_PATH = Path(__file__).with_name(HISTORY_DB_NAME)
 
-LEFT_MENU_PATH = "/service-api/main-live-feed/v3/leftMenuSports"
+LEFT_MENU_PATH = "/cyber-api/mainfeedlive/web/cyber/v3/leftmenu/virtual"
+LEGACY_LEFT_MENU_PATH = "/service-api/main-live-feed/v3/leftMenuSports"
 GAME_EVENTS_PATH = "/service-api/main-live-feed/v3/gameEvents"
 TOP_GAMES_BY_STAT_PATH = "/service-api/main-live-feed/v3/topGamesByStat"
 
@@ -93,10 +100,11 @@ class MatchHistoryRepository:
 
         def __exit__(self, exc_type, exc, tb) -> None:
             try:
-                if exc_type is None:
-                    self._connection.commit()
-                else:
-                    self._connection.rollback()
+                if self._connection is not None:
+                    if exc_type is None:
+                        self._connection.commit()
+                    else:
+                        self._connection.rollback()
             finally:
                 self.close()
 
@@ -154,8 +162,12 @@ class MatchHistoryRepository:
                     match_number TEXT,
                     team1 TEXT,
                     team2 TEXT,
+                    team1_logo_id TEXT,
+                    team2_logo_id TEXT,
                     hour_of_day INTEGER NOT NULL,
                     status TEXT NOT NULL,
+                    current_score1 INTEGER,
+                    current_score2 INTEGER,
                     final_score1 INTEGER,
                     final_score2 INTEGER,
                     total_goals INTEGER,
@@ -169,6 +181,27 @@ class MatchHistoryRepository:
                 )
                 """
             )
+            match_history_columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(matches_history)")
+            }
+            if "team1_logo_id" not in match_history_columns:
+                connection.execute(
+                    "ALTER TABLE matches_history ADD COLUMN team1_logo_id TEXT"
+                )
+            if "team2_logo_id" not in match_history_columns:
+                connection.execute(
+                    "ALTER TABLE matches_history ADD COLUMN team2_logo_id TEXT"
+                )
+            if "current_score1" not in match_history_columns:
+                connection.execute(
+                    "ALTER TABLE matches_history ADD COLUMN current_score1 INTEGER"
+                )
+            if "current_score2" not in match_history_columns:
+                connection.execute(
+                    "ALTER TABLE matches_history ADD COLUMN current_score2 INTEGER"
+                )
+            ensure_team_logo_registry(connection)
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS regulation_markets_history (
@@ -440,23 +473,43 @@ class MatchHistoryRepository:
             else None
         )
         match_number = match.get("match_number", match.get("dopInfo"))
+        team1_logo_candidate = normalize_logo_id(match.get("team1_logo_id"))
+        team2_logo_candidate = normalize_logo_id(match.get("team2_logo_id"))
 
         market_rows = list(regulation_markets)
         with closing(self._connect(self.db_path, timeout=5)) as connection, connection:
+            team1_logo_id = lock_team_logo_id(
+                connection, match.get("team1"), team1_logo_candidate
+            )
+            team2_logo_id = lock_team_logo_id(
+                connection, match.get("team2"), team2_logo_candidate
+            )
             connection.execute(
                 """
                 INSERT INTO matches_history (
-                    game_id, match_number, team1, team2, hour_of_day, status,
+                    game_id, match_number, team1, team2, team1_logo_id,
+                    team2_logo_id, hour_of_day, status,
+                    current_score1, current_score2,
                     final_score1, final_score2, total_goals, went_to_sudden_death,
                     fav_team, fav_odds, center_total_line, over_odds, under_odds,
                     updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(game_id) DO UPDATE SET
                     match_number = COALESCE(excluded.match_number, matches_history.match_number),
                     team1 = COALESCE(excluded.team1, matches_history.team1),
                     team2 = COALESCE(excluded.team2, matches_history.team2),
+                    team1_logo_id = COALESCE(matches_history.team1_logo_id, excluded.team1_logo_id),
+                    team2_logo_id = COALESCE(matches_history.team2_logo_id, excluded.team2_logo_id),
                     status = excluded.status,
+                    current_score1 = COALESCE(
+                        excluded.current_score1,
+                        matches_history.current_score1
+                    ),
+                    current_score2 = COALESCE(
+                        excluded.current_score2,
+                        matches_history.current_score2
+                    ),
                     final_score1 = COALESCE(excluded.final_score1, matches_history.final_score1),
                     final_score2 = COALESCE(excluded.final_score2, matches_history.final_score2),
                     total_goals = COALESCE(excluded.total_goals, matches_history.total_goals),
@@ -479,8 +532,12 @@ class MatchHistoryRepository:
                     None if match_number is None else str(match_number),
                     match.get("team1"),
                     match.get("team2"),
+                    team1_logo_id,
+                    team2_logo_id,
                     datetime.now().hour,
                     str(match.get("status", "UNKNOWN")),
+                    score1,
+                    score2,
                     final_score1,
                     final_score2,
                     total_goals,
@@ -1121,17 +1178,7 @@ class MatchHistoryRepository:
                     return "VOID"
                 return "WON" if total < threshold else "LOST"
         if group_id == 19 and threshold is not None:
-            total = score1 + score2
-            th = float(threshold)
-            real_threshold = (th + 0.5) if th.is_integer() else th
-            if event_type == 11273:
-                if total == real_threshold:
-                    return "VOID"
-                return "WON" if total > real_threshold else "LOST"
-            if event_type == 11274:
-                if total == real_threshold:
-                    return "VOID"
-                return "WON" if total < real_threshold else "LOST"
+            return "VOID"
         if group_id in (15, 62) and threshold is not None:
             team_score = score1 if group_id == 15 else score2
             if event_type in (11, 13):
@@ -1291,6 +1338,42 @@ def _feed_team_name(game: Mapping[str, Any], team_number: int) -> str | None:
     return None
 
 
+def _feed_team_logo_id(game: Mapping[str, Any], team_number: int) -> str | None:
+    direct_id = _history_team_logo_id(game.get(f"team{team_number}_logo_id"))
+    if direct_id is not None:
+        return direct_id
+
+    for key in (f"opponent{team_number}", f"team{team_number}"):
+        team = game.get(key)
+        if not isinstance(team, Mapping):
+            continue
+
+        direct_id = _history_team_logo_id(team.get("id"))
+        if direct_id is not None:
+            return direct_id
+
+        opponents = team.get("opps")
+        if isinstance(opponents, Mapping):
+            candidates = (opponents,)
+        elif isinstance(opponents, list):
+            candidates = opponents
+        else:
+            candidates = ()
+        for candidate in candidates:
+            if not isinstance(candidate, Mapping):
+                continue
+            image = candidate.get("image")
+            prefix = "/sfiles/logo_teams/"
+            suffix = ".png"
+            if isinstance(image, str) and image.startswith(prefix) and image.endswith(suffix):
+                logo_id = _history_team_logo_id(
+                    image[len(prefix):-len(suffix)]
+                )
+                if logo_id is not None:
+                    return logo_id
+    return None
+
+
 def _is_finished_game(game: Mapping[str, Any]) -> bool:
     if any(
         game.get(key) is True
@@ -1380,6 +1463,14 @@ class APICollector:
                 f"2.85.{self._championship_id},"
                 f"10.85.{self._championship_id}"
             ),
+        }
+        self._cyber_left_menu_params = {
+            "champIds": str(self._championship_id),
+            "fcountry": "165",
+            "gr": "448",
+            "lng": "fr",
+            "ref": "161",
+            "sportIds": "85",
         }
         self._game_events_params = {
             "cfView": "3",
@@ -1614,130 +1705,123 @@ class APICollector:
         return None
 
     def _fetch_matches_list(self) -> list[dict[str, Any]]:
-        url = f"{self._base_url}{LEFT_MENU_PATH}"
-        try:
-            data = self._request_with_fallback(
-                url,
-                params=self._left_menu_params,
-                timeout=10,
+        for path, params in (
+            (LEFT_MENU_PATH, self._cyber_left_menu_params),
+            (LEGACY_LEFT_MENU_PATH, self._left_menu_params),
+        ):
+            url = f"{self._base_url}{path}"
+            try:
+                data = self._request_with_fallback(
+                    url,
+                    params=params,
+                    timeout=10,
+                )
+            except Exception as exc:
+                logger.warning("Échec du flux de matchs %s : %s", path, exc)
+                continue
+            matches = self._extract_league_matches(
+                data,
+                include_placeholder_names=True,
             )
-            if data is None:
-                return []
-        except Exception as exc:
-            logger.warning("Échec de récupération leftMenuSports via les miroirs : %s", exc)
-            return []
+            if matches:
+                return matches
+        return []
 
-        matches: list[dict[str, Any]] = []
+    def _iter_league_games(self, payload: Any) -> Iterator[Mapping[str, Any]]:
+        if isinstance(payload, Mapping):
+            league = payload.get("liga")
+            league_id = (
+                league.get("id")
+                if isinstance(league, Mapping)
+                else payload.get("id")
+            )
+            games = payload.get("games")
+            if (
+                str(league_id) == str(self._championship_id)
+                and isinstance(games, list)
+            ):
+                yield from (game for game in games if isinstance(game, Mapping))
+            for value in payload.values():
+                yield from self._iter_league_games(value)
+        elif isinstance(payload, list):
+            for item in payload:
+                yield from self._iter_league_games(item)
 
-        def extract_games(node: Any) -> None:
-            if isinstance(node, Mapping):
-                if str(node.get("id")) == str(self._championship_id) and isinstance(node.get("games"), list):
-                    for g in node["games"]:
-                        if not isinstance(g, Mapping) or not g.get("id"):
-                            continue
-                        scores = g.get("scores", {})
-                        timer = scores.get("timer") if isinstance(scores, Mapping) else None
-                        if not isinstance(timer, Mapping):
-                            timer = {}
-                        time_sec = int(timer.get("timeSec", 999))
-                        time_run = bool(timer.get("timeRun", False))
-                        video_ok = isinstance(g.get("video"), Mapping) and g["video"].get("enabled") is True
-                        finished = _is_finished_game(g)
-                        team1 = _feed_team_name(g, 1)
-                        team2 = _feed_team_name(g, 2)
-                        if time_run or video_ok or time_sec <= 240 or finished:
-                            display_team1 = team1 or "Équipe 1"
-                            display_team2 = team2 or "Équipe 2"
-                            match = {
-                                "id": int(g["id"]),
-                                "equipe1": display_team1,
-                                "equipe2": display_team2,
-                                "dopInfo": str(g.get("dopInfo", "")),
-                                "is_live": time_run,
-                                "match_number": str(g.get("dopInfo", "")),
-                                "team1": display_team1,
-                                "team2": display_team2,
-                                "video_enabled": video_ok,
-                                "is_finished": finished,
-                                "status": "FINISHED" if finished else g.get("status", ""),
-                            }
-                            matches.append(match)
-                for v in node.values():
-                    extract_games(v)
-            elif isinstance(node, list):
-                for item in node:
-                    extract_games(item)
-
-        try:
-            extract_games(data)
-            return matches
-        except Exception as exc:
-            logger.error("Erreur réseau leftMenuSports : %s", exc)
-            return []
-
-    async def _poll_league(self, session) -> list[dict[str, Any]]:
-        url = f"{self._base_url}{LEFT_MENU_PATH}"
-        try:
-            payload = await self._fetch_json(session, url, params=self._left_menu_params)
-        except (FeedAccessError, FeedRequestError, InvalidFeedResponseError) as exc:
-            logger.warning("Flux FC24 Penalty indisponible lors du polling : %s", exc)
-            return []
-        if payload is None:
-            return []
+    def _extract_league_matches(
+        self,
+        payload: Any,
+        *,
+        include_placeholder_names: bool = False,
+    ) -> list[dict[str, Any]]:
         matches: list[dict[str, Any]] = []
         seen: set[int] = set()
+        for game in self._iter_league_games(payload):
+            try:
+                game_id = int(game["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if game_id in seen:
+                continue
 
-        def extract_games(node: Any) -> None:
-            if isinstance(node, Mapping):
-                game_entries = node.get("games")
-                if str(node.get("id")) == str(self._championship_id) and isinstance(game_entries, list):
-                    for game in game_entries:
-                        if not isinstance(game, Mapping) or not game.get("id"):
-                            continue
-                        game_id = int(game["id"])
-                        if game_id in seen:
-                            continue
-                        scores = game.get("scores", {})
-                        timer = scores.get("timer") if isinstance(scores, Mapping) else None
-                        if not isinstance(timer, Mapping):
-                            timer = {}
-                        video = game.get("video")
-                        video_enabled = (
-                            isinstance(video, Mapping) and video.get("enabled") is True
-                        )
-                        finished = _is_finished_game(game)
-                        time_sec = timer.get("timeSec", 999)
-                        time_run = bool(timer.get("timeRun", False))
-                        try:
-                            imminent = int(time_sec) <= 240
-                        except (TypeError, ValueError):
-                            imminent = False
-                        if not (time_run or video_enabled or imminent or finished):
-                            continue
-                        seen.add(game_id)
-                        team1 = _feed_team_name(game, 1)
-                        team2 = _feed_team_name(game, 2)
-                        match = {
-                            "id": game_id,
-                            "match_number": str(game.get("dopInfo", "")),
-                            "video_enabled": video_enabled,
-                            "is_live": time_run,
-                            "is_finished": finished,
-                            "status": "FINISHED" if finished else game.get("status", ""),
-                            "statusLineStr": "",
-                        }
-                        if team1 is not None:
-                            match["team1"] = team1
-                        if team2 is not None:
-                            match["team2"] = team2
-                        matches.append(match)
-                for value in node.values():
-                    extract_games(value)
-            elif isinstance(node, list):
-                for item in node:
-                    extract_games(item)
+            scores = game.get("scores")
+            timer = scores.get("timer") if isinstance(scores, Mapping) else None
+            if not isinstance(timer, Mapping):
+                timer = {}
+            try:
+                imminent = int(timer.get("timeSec", 999)) <= 240
+            except (TypeError, ValueError):
+                imminent = False
+            time_run = bool(timer.get("timeRun", False))
+            video = game.get("video")
+            video_enabled = isinstance(video, Mapping) and video.get("enabled") is True
+            finished = _is_finished_game(game)
+            if not (time_run or video_enabled or imminent or finished):
+                continue
 
-        extract_games(payload)
+            seen.add(game_id)
+            team1 = _feed_team_name(game, 1)
+            team2 = _feed_team_name(game, 2)
+            match_number = str(game.get("dopInfo") or game.get("num") or "")
+            match = {
+                "id": game_id,
+                "dopInfo": match_number,
+                "is_live": time_run,
+                "match_number": match_number,
+                "team1_logo_id": _feed_team_logo_id(game, 1),
+                "team2_logo_id": _feed_team_logo_id(game, 2),
+                "video_enabled": video_enabled,
+                "is_finished": finished,
+                "status": "FINISHED" if finished else game.get("status", ""),
+                "statusLineStr": "",
+            }
+            if team1 is not None:
+                match["team1"] = team1
+            if team2 is not None:
+                match["team2"] = team2
+            if include_placeholder_names:
+                match["team1"] = team1 or "Équipe 1"
+                match["team2"] = team2 or "Équipe 2"
+                match["equipe1"] = match["team1"]
+                match["equipe2"] = match["team2"]
+            matches.append(match)
+        return matches
+
+    async def _poll_league(self, session) -> list[dict[str, Any]]:
+        matches: list[dict[str, Any]] = []
+        for path, params in (
+            (LEFT_MENU_PATH, self._cyber_left_menu_params),
+            (LEGACY_LEFT_MENU_PATH, self._left_menu_params),
+        ):
+            url = f"{self._base_url}{path}"
+            try:
+                payload = await self._fetch_json(session, url, params=params)
+            except (FeedAccessError, FeedRequestError, InvalidFeedResponseError) as exc:
+                logger.warning("Flux FC24 Penalty %s indisponible : %s", path, exc)
+                continue
+            matches = self._extract_league_matches(payload)
+            if matches:
+                break
+
         rejected_match_ids: set[int] = set()
         for match in matches:
             try:
@@ -1771,7 +1855,12 @@ class APICollector:
                 or str(league.get("id")) != str(self._championship_id)
             ):
                 continue
-            self._processor.process_game_event(game)
+            game_payload = dict(game)
+            for team_number in (1, 2):
+                logo_id = _feed_team_logo_id(game, team_number)
+                if logo_id is not None:
+                    game_payload[f"team{team_number}_logo_id"] = logo_id
+            self._processor.process_game_event(game_payload)
 
     async def _fetch_and_process_match(self, match: dict[str, Any], session) -> bool:
         url = f"{self._base_url}{GAME_EVENTS_PATH}"
@@ -1790,6 +1879,12 @@ class APICollector:
             payload["team1"] = match["team1"]
         if match.get("team2") and _feed_team_name(payload, 2) is None:
             payload["team2"] = match["team2"]
+        for team_number in (1, 2):
+            logo_id = _feed_team_logo_id(payload, team_number) or _feed_team_logo_id(
+                match, team_number
+            )
+            if logo_id is not None:
+                payload[f"team{team_number}_logo_id"] = logo_id
         if match.get("video_enabled") is not None:
             payload.setdefault("video_enabled", bool(match["video_enabled"]))
         if match.get("is_finished") is True:
@@ -1824,6 +1919,12 @@ class APICollector:
                 payload["team1"] = match["team1"]
             if match.get("team2") and _feed_team_name(payload, 2) is None:
                 payload["team2"] = match["team2"]
+            for team_number in (1, 2):
+                logo_id = _feed_team_logo_id(payload, team_number) or _feed_team_logo_id(
+                    match, team_number
+                )
+                if logo_id is not None:
+                    payload[f"team{team_number}_logo_id"] = logo_id
             self._processor.process_game_event(payload)
             return True
         except Exception as exc:
@@ -1872,3 +1973,8 @@ class LocalFileCollector:
             if _is_fc24_penalty_event(ev):
                 self._processor.process_game_event(ev)
         logger.info("Fichier local traité avec succès")
+
+
+if __name__ == "__main__":
+    import runpy
+    runpy.run_path(str(Path(__file__).with_name("run_all.py")), run_name="__main__")

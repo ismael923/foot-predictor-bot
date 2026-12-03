@@ -20,10 +20,12 @@ from collector import (
     MatchHistoryRepository,
     GAME_EVENTS_PATH,
     LEFT_MENU_PATH,
+    LEGACY_LEFT_MENU_PATH,
     InvalidFeedResponseError,
     LocalFileCollector,
     TOP_GAMES_BY_STAT_PATH,
     _RetryableHTTPStatus,
+    _feed_team_logo_id,
     _iter_game_events,
 )
 
@@ -87,6 +89,7 @@ class MatchHistoryRepositoryTests(unittest.TestCase):
             rows = connection.execute(
                 """
                 SELECT game_id, hour_of_day, status, final_score1, final_score2,
+                       current_score1, current_score2,
                        total_goals, went_to_sudden_death, fav_team, fav_odds,
                        center_total_line, over_odds, under_odds
                 FROM matches_history
@@ -96,7 +99,234 @@ class MatchHistoryRepositoryTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(
             rows[0],
-            ("42", 7, "FINISHED", 6, 5, 11, 1, "Home", 1.7, 8.5, 1.6, 2.1),
+            ("42", 7, "FINISHED", 6, 5, 6, 5, 11, 1, "Home", 1.7, 8.5, 1.6, 2.1),
+        )
+
+    def test_live_scores_are_saved_separately_from_final_scores(self):
+        self._record(
+            {
+                "game_id": 421,
+                "team1": "Home",
+                "team2": "Away",
+                "status": "LIVE",
+                "score1": 4,
+                "score2": 3,
+            }
+        )
+
+        with closing(sqlite3.connect(self.database)) as connection:
+            row = connection.execute(
+                """
+                SELECT current_score1, current_score2, final_score1,
+                       final_score2
+                FROM matches_history
+                WHERE game_id = '421'
+                """
+            ).fetchone()
+
+        self.assertEqual(row, (4, 3, None, None))
+
+    def test_initialization_migrates_current_scores_into_existing_history(self):
+        database = self.database.parent / "legacy.db"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute(
+                """
+                CREATE TABLE matches_history (
+                    game_id TEXT UNIQUE NOT NULL,
+                    match_number TEXT,
+                    team1 TEXT,
+                    team2 TEXT,
+                    hour_of_day INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    final_score1 INTEGER,
+                    final_score2 INTEGER,
+                    total_goals INTEGER,
+                    went_to_sudden_death INTEGER,
+                    fav_team TEXT,
+                    fav_odds REAL,
+                    center_total_line REAL,
+                    over_odds REAL,
+                    under_odds REAL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            connection.commit()
+
+        repository = MatchHistoryRepository(database)
+        repository.close()
+        with closing(sqlite3.connect(database)) as connection:
+            columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(matches_history)")
+            }
+
+        self.assertIn("current_score1", columns)
+        self.assertIn("current_score2", columns)
+
+    def test_team_logo_ids_are_locked_per_team_and_match(self):
+        self._record(
+            {
+                "game_id": 43,
+                "team1": "Home",
+                "team2": "Away",
+                "team1_logo_id": "251219",
+                "team2_logo_id": "735b6400518583439ab031fa4498019b",
+                "status": "LIVE",
+            }
+        )
+        self._record(
+            {
+                "game_id": 43,
+                "team1": "Home",
+                "team2": "Away",
+                "team1_logo_id": "999999",
+                "team2_logo_id": "888888",
+                "status": "LIVE",
+            }
+        )
+        self._record(
+            {
+                "game_id": 44,
+                "team1": "Home",
+                "team2": "Away",
+                "team1_logo_id": "999999",
+                "team2_logo_id": "888888",
+                "status": "LIVE",
+            }
+        )
+
+        with closing(sqlite3.connect(self.database)) as connection:
+            rows = connection.execute(
+                """
+                SELECT game_id, team1_logo_id, team2_logo_id
+                FROM matches_history
+                WHERE game_id IN ('43', '44')
+                ORDER BY game_id
+                """
+            ).fetchall()
+            locked_logos = connection.execute(
+                "SELECT team_name, logo_id FROM team_logo_registry ORDER BY team_name"
+            ).fetchall()
+
+        self.assertEqual(
+            rows,
+            [
+                ("43", "251219", "735b6400518583439ab031fa4498019b"),
+                ("44", "251219", "735b6400518583439ab031fa4498019b"),
+            ],
+        )
+        self.assertEqual(
+            locked_logos,
+            [
+                ("Away", "735b6400518583439ab031fa4498019b"),
+                ("Home", "251219"),
+            ],
+        )
+
+    def test_existing_match_history_seeds_logo_locks(self):
+        self._record(
+            {
+                "game_id": 45,
+                "team1": "Home",
+                "team2": "Away",
+                "team1_logo_id": "251219",
+                "team2_logo_id": "735b6400518583439ab031fa4498019b",
+                "status": "LIVE",
+            }
+        )
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.execute("DELETE FROM team_logo_registry")
+
+        with MatchHistoryRepository(self.database) as repository:
+            repository.record_match(
+                {
+                    "game_id": 46,
+                    "team1": "Home",
+                    "team2": "Away",
+                    "team1_logo_id": "999999",
+                    "team2_logo_id": "888888",
+                    "status": "LIVE",
+                },
+                fav_team="Home",
+                fav_odds=1.7,
+                center_total_line=8.5,
+                over_odds=1.6,
+                under_odds=2.1,
+            )
+
+        with closing(sqlite3.connect(self.database)) as connection:
+            row = connection.execute(
+                """
+                SELECT team1_logo_id, team2_logo_id
+                FROM matches_history
+                WHERE game_id = '46'
+                """
+            ).fetchone()
+
+        self.assertEqual(row, ("251219", "735b6400518583439ab031fa4498019b"))
+
+    def test_migrates_existing_match_history_to_store_team_logo_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            legacy_database = Path(directory) / "legacy.db"
+            with closing(sqlite3.connect(legacy_database)) as connection:
+                connection.execute(
+                    """
+                    CREATE TABLE matches_history (
+                        game_id TEXT UNIQUE NOT NULL,
+                        match_number TEXT,
+                        team1 TEXT,
+                        team2 TEXT,
+                        hour_of_day INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        final_score1 INTEGER,
+                        final_score2 INTEGER,
+                        total_goals INTEGER,
+                        went_to_sudden_death INTEGER,
+                        fav_team TEXT,
+                        fav_odds REAL,
+                        center_total_line REAL,
+                        over_odds REAL,
+                        under_odds REAL,
+                        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+
+            MatchHistoryRepository(legacy_database)
+
+            with closing(sqlite3.connect(legacy_database)) as connection:
+                columns = {
+                    row[1]
+                    for row in connection.execute("PRAGMA table_info(matches_history)")
+                }
+
+        self.assertIn("team1_logo_id", columns)
+        self.assertIn("team2_logo_id", columns)
+
+    def test_extracts_logo_id_from_team_image_path_only(self):
+        team = {"opps": [{"image": "/sfiles/logo_teams/180439.png"}]}
+        self.assertEqual(_feed_team_logo_id({"opponent1": team}, 1), "180439")
+        hashed_team = {
+            "opps": [
+                {
+                    "id": 180069,
+                    "image": (
+                        "/sfiles/logo_teams/"
+                        "735b6400518583439ab031fa4498019b.png"
+                    ),
+                }
+            ]
+        }
+        self.assertEqual(
+            _feed_team_logo_id({"opponent2": hashed_team}, 2),
+            "735b6400518583439ab031fa4498019b",
+        )
+        self.assertIsNone(
+            _feed_team_logo_id(
+                {"opponent1": {"opps": [{"image": "https://example.test/180439.png"}]}},
+                1,
+            )
         )
 
     def test_saves_regulation_market_quotes_and_preserves_prematch_odds(self):
@@ -588,8 +818,14 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
                     "id": 101,
                     "dopInfo": "87",
                     "video": {"enabled": False},
-                    "opponent1": {"fullName": "Real Madrid"},
-                    "opponent2": {"fullName": "Arsenal"},
+                    "opponent1": {
+                        "fullName": "Real Madrid",
+                        "opps": [{"image": "/sfiles/logo_teams/251219.png"}],
+                    },
+                    "opponent2": {
+                        "fullName": "Arsenal",
+                        "opps": [{"image": "/sfiles/logo_teams/180449.png"}],
+                    },
                     "scores": {"timer": {"timeRun": False, "timeSec": 120}},
                 },
                 {
@@ -692,6 +928,8 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first_event["match_number"], "87")
             self.assertEqual(first_event["team1"], "Real Madrid")
             self.assertEqual(first_event["team2"], "Arsenal")
+            self.assertEqual(first_event["team1_logo_id"], "251219")
+            self.assertEqual(first_event["team2_logo_id"], "180449")
             self.assertFalse(first_event["video_enabled"])
             self.assertEqual(second_event["team1"], "Milan")
             self.assertEqual(second_event["team2"], "Ajax")
@@ -818,6 +1056,134 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
             matches = await collector._poll_league(None)
 
         self.assertEqual(matches, [])
+
+    async def test_parses_public_virtual_menu_and_preserves_team_logos(self):
+        collector = APICollector("https://api.example", FakeProcessor())
+        payload = [
+            {
+                "sportId": 85,
+                "ligas": [
+                    {
+                        "liga": {
+                            "id": DEFAULT_CHAMPIONSHIP_ID,
+                            "name": "FC24. Penalty",
+                        },
+                        "games": [
+                            {
+                                "id": 101,
+                                "num": "52",
+                                "opponent1": {
+                                    "fullName": "Arsenal",
+                                    "opps": [
+                                        {
+                                            "image": (
+                                                "/sfiles/logo_teams/251219.png"
+                                            )
+                                        }
+                                    ],
+                                },
+                                "opponent2": {
+                                    "fullName": "Bayern Munich",
+                                    "opps": [
+                                        {
+                                            "id": 180069,
+                                            "image": (
+                                                "/sfiles/logo_teams/"
+                                                "735b6400518583439ab031fa4498019b.png"
+                                            )
+                                        }
+                                    ],
+                                },
+                                "scores": {
+                                    "timer": {"timeRun": True, "timeSec": 42}
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+        with (
+            patch.object(
+                collector,
+                "_fetch_json",
+                new=AsyncMock(return_value=payload),
+            ) as fetch_json,
+            patch.object(
+                collector,
+                "_fetch_and_process_match",
+                new=AsyncMock(return_value=True),
+            ),
+        ):
+            matches = await collector._poll_league(None)
+
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["id"], 101)
+        self.assertEqual(matches[0]["match_number"], "52")
+        self.assertEqual(matches[0]["team1"], "Arsenal")
+        self.assertEqual(matches[0]["team2"], "Bayern Munich")
+        self.assertEqual(matches[0]["team1_logo_id"], "251219")
+        self.assertEqual(
+            matches[0]["team2_logo_id"],
+            "735b6400518583439ab031fa4498019b",
+        )
+        self.assertEqual(
+            fetch_json.await_args.args[1],
+            f"https://api.example{LEFT_MENU_PATH}",
+        )
+        self.assertEqual(
+            fetch_json.await_args.kwargs["params"],
+            {
+                "champIds": str(DEFAULT_CHAMPIONSHIP_ID),
+                "fcountry": "165",
+                "gr": "448",
+                "lng": "fr",
+                "ref": "161",
+                "sportIds": "85",
+            },
+        )
+
+    async def test_falls_back_to_legacy_left_menu_when_virtual_feed_fails(self):
+        collector = APICollector("https://api.example", FakeProcessor())
+        legacy_payload = {
+            "id": DEFAULT_CHAMPIONSHIP_ID,
+            "games": [
+                {
+                    "id": 101,
+                    "opponent1": {"fullName": "Arsenal"},
+                    "opponent2": {"fullName": "Bayern Munich"},
+                    "scores": {"timer": {"timeRun": True}},
+                }
+            ],
+        }
+        with (
+            patch.object(
+                collector,
+                "_fetch_json",
+                new=AsyncMock(
+                    side_effect=[
+                        FeedAccessError("virtual menu unavailable"),
+                        legacy_payload,
+                    ]
+                ),
+            ) as fetch_json,
+            patch.object(
+                collector,
+                "_fetch_and_process_match",
+                new=AsyncMock(return_value=True),
+            ),
+        ):
+            matches = await collector._poll_league(None)
+
+        self.assertEqual([match["id"] for match in matches], [101])
+        self.assertEqual(
+            fetch_json.await_args_list[0].args[1],
+            f"https://api.example{LEFT_MENU_PATH}",
+        )
+        self.assertEqual(
+            fetch_json.await_args_list[1].args[1],
+            f"https://api.example{LEGACY_LEFT_MENU_PATH}",
+        )
 
     async def test_uses_top_games_fallback_for_rejected_fc24_match(self):
         processor = FakeProcessor()

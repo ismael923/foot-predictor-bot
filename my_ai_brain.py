@@ -11,6 +11,9 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from domain_models import SUPPORTED_MATCH_TOTAL_LINES
+from probability_backend import calibrate_probability, fit_calibrators
+
 
 def _load_env_file():
     """Charge le .env du projet avant d'évaluer les seuils.
@@ -62,6 +65,8 @@ def _default_memory():
         "exact_score_total": 0,
         "exact_score_calibration": {},
         "trained_exact_score_predictions": 0,
+        "probability_calibration_version": 0,
+        "probability_calibration": {"markets": {}, "exact_live": None},
         "profitability": {
             "market": "Données insuffisantes",
             "roi_pct": None,
@@ -205,7 +210,11 @@ class TerminatAI:
     """Train compact probability calibrations from completed SQLite matches."""
 
     TRAINING_INTERVAL = 10
-    MIN_MARKET_HISTORY = int(os.getenv("MIN_MARKET_HISTORY", "12"))
+    CALIBRATED_MARKET_GROUPS = frozenset(
+        (1, 2, 14, 15, 17, 62, 1094, 2270, 2867)
+    )
+    LIVE_EXACT_SCORE_CALIBRATION_CATEGORY = 1001
+    MIN_MARKET_HISTORY = max(int(os.getenv("MIN_MARKET_HISTORY", "30")), 30)
     MIN_EXPECTED_VALUE = float(os.getenv("MIN_EXPECTED_VALUE", "1.06"))
     MIN_RELIABLE_MARKET_BETS = 20
     MAX_MATCHUP_BLEND_WEIGHT = 0.40
@@ -216,18 +225,22 @@ class TerminatAI:
     BOOKMAKER_MARGIN = float(os.getenv("BOOKMAKER_MARGIN", "0.095"))
     DE_VIG_METHOD = os.getenv("DE_VIG_METHOD", "multiplicative")
     # Un marché n'est jouable que si l'échantillon historique prouve sa rentabilité.
-    MIN_PROVEN_BETS = int(os.getenv("MIN_PROVEN_BETS", "30"))
-    MIN_PROVEN_ROI_PCT = float(os.getenv("MIN_PROVEN_ROI_PCT", "2.0"))
+    MIN_PROVEN_BETS = max(int(os.getenv("MIN_PROVEN_BETS", "30")), 30)
+    MIN_PROVEN_ROI_PCT = max(float(os.getenv("MIN_PROVEN_ROI_PCT", "2.0")), 2.0)
     # Confiance minimale (proba calibrée) et value minimale exigées.
-    MIN_CONFIDENCE = float(os.getenv("MIN_CONFIDENCE", "0.68"))
-    MIN_VALUE = float(os.getenv("MIN_VALUE", "1.10"))
+    MIN_CONFIDENCE = max(float(os.getenv("MIN_CONFIDENCE", "0.68")), 0.68)
+    MIN_VALUE = max(float(os.getenv("MIN_VALUE", "1.10")), 1.10)
     # Fenêtre de cotes acceptée : en dessous de 1.50 la marge écrase la value.
-    MIN_ODDS = float(os.getenv("MIN_ODDS", "1.50"))
+    MIN_ODDS = max(float(os.getenv("MIN_ODDS", "1.50")), 1.50)
     MAX_ODDS = float(os.getenv("MAX_ODDS", "4.50"))
     # Poids (borné) accordé à la probabilité implicite du bookmaker.
-    MAX_BOOKMAKER_BLEND = 0.65
+    MAX_BOOKMAKER_BLEND = min(
+        float(os.getenv("MAX_BOOKMAKER_BLEND", "0.50")), 0.50
+    )
     # Bruit maximum toléré entre notre estimation et le marché.
-    MAX_EDGE_OVER_MARKET = 0.15
+    MAX_EDGE_OVER_MARKET = min(
+        float(os.getenv("MAX_EDGE_OVER_MARKET", "0.15")), 0.15
+    )
 
     def __init__(self, db_path=None, memory_path=None):
         self.db_path = _project_path("penalty_history.db") if db_path is None else str(db_path)
@@ -264,6 +277,11 @@ class TerminatAI:
             raise ValueError("Structure invalide dans ai_memory.json")
         if not isinstance(memory.get("exact_score_calibration"), dict):
             raise ValueError("Structure invalide dans ai_memory.json : exact_score_calibration")
+        if not isinstance(memory.get("probability_calibration"), dict):
+            raise ValueError("Structure invalide dans ai_memory.json : probability_calibration")
+        memory["probability_calibration"].setdefault("markets", {})
+        memory["probability_calibration"].setdefault("exact_live", None)
+        memory.setdefault("probability_calibration_version", 0)
         return memory
 
     def _read_matches(self):
@@ -448,7 +466,7 @@ class TerminatAI:
             return connection.execute(
                 """
                 SELECT predicted_score1, predicted_score2, odds, phase,
-                       hour_of_day, prediction_status
+                       hour_of_day, prediction_status, probability_pct
                 FROM exact_score_predictions
                 WHERE ai_displayed = 1
                   AND prediction_status IN ('WON', 'LOST')
@@ -529,7 +547,15 @@ class TerminatAI:
             "by_odds": {},
             "by_combination": {},
         }
-        for score1, score2, odds_value, phase, _hour, result in predictions:
+        for (
+            score1,
+            score2,
+            odds_value,
+            phase,
+            _hour,
+            result,
+            _probability_pct,
+        ) in predictions:
             odds = _valid_odds(odds_value)
             if odds is None:
                 continue
@@ -588,6 +614,96 @@ class TerminatAI:
             item["actual_rate"] = item["wins"] / item["count"]
             item["implied_probability"] = item["implied_sum"] / item["count"]
             del item["implied_sum"]
+
+    def _fit_probability_calibration(self, market_rows, exact_score_rows):
+        cohorts = {}
+        for row in market_rows:
+            group_id = row[8]
+            if group_id not in self.CALIBRATED_MARKET_GROUPS:
+                continue
+            cohort_key = (str(row[0]), group_id, _number(row[10]))
+            cohorts.setdefault(cohort_key, []).append(row)
+
+        observations = []
+        for rows in cohorts.values():
+            quotes = [
+                (row, _valid_odds(row[15]))
+                for row in rows
+                if _valid_odds(row[15]) is not None
+            ]
+            sibling_implied = [1 / odds for _, odds in quotes]
+            implied_total = sum(sibling_implied)
+            for row, odds in quotes:
+                implied = 1 / odds
+                if (
+                    len(quotes) >= 2
+                    and 0.95 <= implied_total <= 1.35
+                ):
+                    if self.DE_VIG_METHOD == "power" and implied_total > 1:
+                        exponent = math.log(2) / math.log(implied_total)
+                        fair_total = sum(
+                            probability**exponent
+                            for probability in sibling_implied
+                        )
+                        probability = implied**exponent / fair_total
+                    else:
+                        probability = implied / implied_total
+                else:
+                    probability = implied / (1 + self.BOOKMAKER_MARGIN)
+
+                won = self._settle_regulation_market(
+                    row[8],
+                    row[9],
+                    row[10],
+                    row[11],
+                    row[12],
+                    row[13],
+                    bool(row[14]),
+                    row[2],
+                    row[3],
+                    row[4],
+                    bool(row[5]),
+                    row[16],
+                    row[17],
+                )
+                if isinstance(won, bool):
+                    observations.append((row[8], probability, int(won)))
+
+        for (
+            _score1,
+            _score2,
+            _odds,
+            phase,
+            _hour,
+            result,
+            probability_pct,
+        ) in exact_score_rows:
+            probability = _number(probability_pct)
+            if (
+                str(phase).upper() == "LIVE"
+                and probability is not None
+                and 0 <= probability <= 100
+                and str(result).upper() in ("WON", "LOST")
+            ):
+                observations.append(
+                    (
+                        self.LIVE_EXACT_SCORE_CALIBRATION_CATEGORY,
+                        probability / 100,
+                        int(str(result).upper() == "WON"),
+                    )
+                )
+
+        fitted = fit_calibrators(observations)
+        return {
+            "markets": {
+                str(group_id): model
+                for group_id, model in fitted.items()
+                if group_id in self.CALIBRATED_MARKET_GROUPS
+            },
+            "exact_live": fitted.get(
+                self.LIVE_EXACT_SCORE_CALIBRATION_CATEGORY
+            ),
+        }
 
     def _train(self, matches):
         total_matches = len(matches)
@@ -712,7 +828,8 @@ class TerminatAI:
                 selected_odds - 1 if selected_won else -1
             )
 
-        for row in self._read_regulation_markets():
+        regulation_rows = self._read_regulation_markets()
+        for row in regulation_rows:
             (
                 _game_id,
                 hour,
@@ -812,6 +929,10 @@ class TerminatAI:
         exact_score_calibration = self._train_exact_score_calibration(
             exact_score_predictions
         )
+        probability_calibration = self._fit_probability_calibration(
+            regulation_rows,
+            exact_score_predictions,
+        )
 
         for calibration in hourly.values():
             self._finish_calibrations(calibration)
@@ -878,6 +999,8 @@ class TerminatAI:
             "exact_score_total": sum(exact_scores.values()),
             "exact_score_calibration": exact_score_calibration,
             "trained_exact_score_predictions": len(exact_score_predictions),
+            "probability_calibration_version": 1,
+            "probability_calibration": probability_calibration,
             "profitability": profitability,
         }
 
@@ -1078,22 +1201,17 @@ class TerminatAI:
                 return None
             return adjusted_margin > 0
 
-        if group_id in (17, 15, 62) or (
-            group_id == 19 and event_type in (11273, 11274)
-        ):
-            if group_id == 19:
-                line = TerminatAI._normalized_total_line(threshold)
-            else:
-                line = _number(threshold)
+        if group_id in (17, 15, 62):
+            line = _number(threshold)
             if line is None:
                 return None
             goals = (
                 total_goals
-                if group_id in (17, 19)
+                if group_id == 17
                 else (score1 if group_id == 15 else score2)
             )
-            over_types = {17: 9, 15: 11, 62: 13, 19: 11273}
-            under_types = {17: 10, 15: 12, 62: 14, 19: 11274}
+            over_types = {17: 9, 15: 11, 62: 13}
+            under_types = {17: 10, 15: 12, 62: 14}
             if goals is None:
                 return None
             if goals == line:
@@ -1228,8 +1346,17 @@ class TerminatAI:
             exact_score_training_due = (
                 exact_prediction_count > last_exact_prediction_count
             )
+            probability_calibration_due = (
+                (
+                    count >= self.TRAINING_INTERVAL
+                    or exact_prediction_count >= 100
+                )
+                and self.memory.get("probability_calibration_version") != 1
+            )
             if not force and not (
-                match_training_due or exact_score_training_due
+                match_training_due
+                or exact_score_training_due
+                or probability_calibration_due
             ):
                 return False
 
@@ -1501,6 +1628,25 @@ class TerminatAI:
         if is_live:
             return market_probability
 
+        market_calibration = (
+            self.memory.get("probability_calibration", {})
+            .get("markets", {})
+            .get(str(quote.group_id))
+        )
+        if market_calibration is not None:
+            calibrated = calibrate_probability(
+                market_probability,
+                market_calibration,
+            )
+            delta = calibrated - market_probability
+            return _clamp_probability(
+                market_probability
+                + max(
+                    -self.MAX_EDGE_OVER_MARKET,
+                    min(self.MAX_EDGE_OVER_MARKET, delta),
+                )
+            )
+
         learned = self.memory.get("regulation_markets", {}).get(quote.key)
         if not learned:
             return market_probability
@@ -1769,14 +1915,9 @@ class TerminatAI:
                 ) / len(valid)
                 return rate, len(valid)
             return rate, count
-        elif group_id in (17, 15, 62, 19) and threshold is not None and (
-            event_type in (9, 10, 11, 12, 13, 14, 11273, 11274)
+        elif group_id in (17, 15, 62) and threshold is not None and (
+            event_type in (9, 10, 11, 12, 13, 14)
         ):
-            # Groupe 19 : la ligne réelle est .5 même si le flux l'a tronquée.
-            if group_id == 19:
-                threshold = self._normalized_total_line(threshold)
-                if threshold is None:
-                    return None, 0
             samples = (
                 home_samples
                 if group_id == 15
@@ -1786,7 +1927,7 @@ class TerminatAI:
                 if h2h_samples
                 else home_samples + away_samples
             )
-            over_types = (9, 11, 13, 11273)
+            over_types = (9, 11, 13)
             if group_id == 15:
                 getter = lambda item: item[0]
             elif group_id == 62:
@@ -1949,6 +2090,16 @@ class TerminatAI:
                 empirical = observed.get(score_key, 0) / observed_total
                 weight = observed_total / (observed_total + 50)
                 probability = probability * (1 - weight) + empirical * weight
+            if str(status).upper() == "LIVE":
+                exact_live_calibration = (
+                    self.memory.get("probability_calibration", {})
+                    .get("exact_live")
+                )
+                if exact_live_calibration is not None:
+                    probability = calibrate_probability(
+                        probability,
+                        exact_live_calibration,
+                    )
             probability = _clamp_probability(probability)
             value = probability * odds
             results.append(
@@ -1989,21 +2140,15 @@ class TerminatAI:
                 quote.threshold
             )
         if quote.group_id == 17:
-            return quote.event_type in (9, 10) and TerminatAI._has_half_goal_line(
-                quote.threshold
+            return (
+                quote.event_type in (9, 10)
+                and quote.threshold in SUPPORTED_MATCH_TOTAL_LINES
             )
         if quote.group_id == 19:
             if TerminatAI._is_both_teams_to_score_market(quote):
                 outcome = TerminatAI._normalized_text(quote.outcome_label)
                 return outcome in ("oui", "non", "yes", "no")
-            # Les totaux 1xBet sont des lignes décimales (4.5, 6.5, 7.5...).
-            # Le groupe 19 expose les MÊMES lignes que le groupe 17 : les
-            # cotes sont identiques (6.5 @1.165 en g17 et g19). Le seuil lu
-            # ici peut apparaître entier quand le flux brut est tronqué ; on
-            # le corrige via _normalized_total_line().
-            return quote.event_type in (11273, 11274) and (
-                TerminatAI._normalized_total_line(quote.threshold) is not None
-            )
+            return False
         if quote.group_id == 15:
             return quote.event_type in (11, 12) and TerminatAI._has_standard_line(
                 quote.threshold
@@ -2051,27 +2196,6 @@ class TerminatAI:
             )
         )
 
-    # Correspondance vérifiée en base entre l'index du groupe 19 (11273:X)
-    # et la ligne réelle du marché (cotes identiques au centième) :
-    #   11273:2 -> 4.5   11273:3 -> 6.5   11273:4 -> 7.5
-    #   11273:5 -> 9.5   11273:6 -> 11.5
-    GROUP19_TOTAL_LINES = {2: 4.5, 3: 6.5, 4: 7.5, 5: 9.5, 6: 11.5, 7: 13.5}
-
-    @classmethod
-    def _normalized_total_line(cls, value):
-        """Ligne de total réelle correspondant à un seuil du groupe 19.
-
-        Le groupe 19 (11273/11274) transmet parfois un entier brut au lieu de la
-        vraie ligne décimale. Les tests valident le correctif : un seuil 4 doit
-        être interprété comme 4.5 pour l'évaluation du marché.
-        """
-        threshold = _number(value)
-        if threshold is None or threshold < 0:
-            return None
-        if math.isclose(threshold, round(threshold), abs_tol=1e-9):
-            return threshold + 0.5
-        return threshold if cls._has_half_goal_line(threshold) else None
-
     @staticmethod
     def _has_standard_line(value):
         threshold = _number(value)
@@ -2118,16 +2242,16 @@ class TerminatAI:
         if threshold is None:
             return False
 
-        # ── Totaux globaux (groupe 17 = ligne fixe, groupe 19 = ligne variable) ──
+        # ── Totaux globaux officiels (groupe 17) ────────────────────────────
         #
         # Le total live reste cohérent tant que le score actuel n'a pas déjà
         # dépassé la ligne et que la ligne n'est pas "très au-delà" d'un score
         # encore réaliste. Les tests de validation exigent une tolérance plus large
         # que l'heuristique précédente pour les lignes longues (7.5, 8.5, 9.5).
-        if quote.group_id in (17, 19):
+        if quote.group_id == 17:
             total = score1 + score2
-            is_over = quote.event_type in (9, 11273)
-            is_under = quote.event_type in (10, 11274)
+            is_over = quote.event_type == 9
+            is_under = quote.event_type == 10
             lead = abs(score1 - score2)
 
             if is_over:
@@ -2570,11 +2694,11 @@ class TerminatAI:
             except (ValueError, TypeError):
                 pass
 
-        # Règle 3 : Totaux de buts (groupes 17 et 19)
-        if group_id in (17, 19) and threshold is not None:
+        # Règle 3 : Totaux de buts officiels (groupe 17)
+        if group_id == 17 and threshold is not None:
             try:
                 th = float(threshold)
-                is_over = event_type in (9, 11273) or "Plus" in label
+                is_over = event_type == 9 or "Plus" in label
                 
                 # Récupérer les moyennes historiques
                 h2h = matchup.get("h2h", {}) if isinstance(matchup.get("h2h"), Mapping) else {}
@@ -2632,7 +2756,7 @@ class TerminatAI:
         score1 = int(parsed_game.get("score1", 0) or 0)
         score2 = int(parsed_game.get("score2", 0) or 0)
         if is_live and score1 == 0 and score2 == 0:
-            if group_id in (17, 19) and threshold is not None:
+            if group_id == 17 and threshold is not None:
                 try:
                     th_val = float(threshold)
                     # Seuil <= 5.5 : ces cotes s'écrasent vite après le coup d'envoi
@@ -2675,11 +2799,8 @@ class TerminatAI:
                 return (q.group_id, None)
             if q.group_id == 776:
                 return (776, q.threshold)
-            if q.group_id in (17, 15, 62) or (
-                q.group_id == 19 and q.event_type in (11273, 11274)
-            ):
-                line = TerminatAI._normalized_total_line(q.threshold) if q.group_id == 19 else _number(q.threshold)
-                return (q.group_id, line)
+            if q.group_id in (17, 15, 62):
+                return (q.group_id, _number(q.threshold))
             if q.group_id == 2:
                 return (q.group_id, _number(q.threshold))
             return (q.group_id, _number(q.threshold))
@@ -2754,7 +2875,7 @@ class TerminatAI:
             if getattr(m, "group_id", None) == 1 and getattr(m, "event_type", None) in (1, 3)
         ]
         fav_odds = min((getattr(m, "odds", 99.0) for m in winner_markets), default=None) if winner_markets else None
-        for quote, probability in zip(quotes, calibrated):
+        for index, (quote, probability) in enumerate(zip(quotes, calibrated)):
             is_extra_penalties = bool(
                 getattr(quote, "is_extra_penalties", False)
             )
@@ -2807,6 +2928,16 @@ class TerminatAI:
                     probability = _clamp_probability(
                         probability * (1 - weight) + empirical_rate * weight
                     )
+            market_probability = market_baseline[index]
+            if market_probability is not None:
+                delta = probability - market_probability
+                probability = _clamp_probability(
+                    market_probability
+                    + max(
+                        -self.MAX_EDGE_OVER_MARKET,
+                        min(self.MAX_EDGE_OVER_MARKET, delta),
+                    )
+                )
             value = probability * quote.odds
             if is_extra_penalties:
                 outcome = quote.outcome_label or quote.label
@@ -2824,19 +2955,12 @@ class TerminatAI:
                 )
                 label = f"1X2 : {team}"
             elif (
-                quote.group_id in (17, 19)
+                quote.group_id == 17
                 and threshold is not None
-                and quote.event_type in (9, 10, 11273, 11274)
+                and quote.event_type in (9, 10)
             ):
-                side = (
-                    "Plus de" if quote.event_type in (9, 11273) else "Moins de"
-                )
-                line = (
-                    TerminatAI._normalized_total_line(threshold)
-                    if quote.group_id == 19
-                    else threshold
-                )
-                label = f"Total : {side} {line if line is not None else threshold:g} buts"
+                side = "Plus de" if quote.event_type == 9 else "Moins de"
+                label = f"Total : {side} {threshold:g} buts"
             elif (
                 quote.group_id in (15, 62)
                 and threshold is not None
@@ -2880,6 +3004,13 @@ class TerminatAI:
             # l'historique démontre une perte structurelle (ex. "Moins de X",
             # handicap -1.5) et on n'accepte que la liste blanche validée.
             profitability = self.market_profitability(quote.key)
+            historical_market_bets = int(profitability.get("bets", 0) or 0)
+            historical_market_wins = int(profitability.get("wins", 0) or 0)
+            historical_win_rate = _number(profitability.get("actual_rate"))
+            if historical_win_rate is None and historical_market_bets > 0:
+                historical_win_rate = (
+                    historical_market_wins / historical_market_bets
+                )
             verdict = profitability.get("verdict", "UNKNOWN")
             roi_value = profitability.get("roi_pct")
             # Source de la profitabilité : live_signal = déclencheur de chute de cote.
@@ -2943,6 +3074,25 @@ class TerminatAI:
                 # Ligne extrême (>= 9.5) : scores pairs fréquents (4-2, 5-3, 5-5)
                 elif center_line is not None and center_line >= 9.5:
                     profitability_qualified = False
+            rejection_reasons = []
+            if status not in ("LIVE", "PRE-MATCH"):
+                rejection_reasons.append("phase")
+            if not settleable:
+                rejection_reasons.append("unsettleable")
+            if not valid_odds:
+                rejection_reasons.append("invalid_odds")
+            if not odds_qualified:
+                rejection_reasons.append("odds")
+            if not confidence_qualified:
+                rejection_reasons.append("confidence")
+            if not history_qualified:
+                rejection_reasons.append("history")
+            if not score_coherent:
+                rejection_reasons.append("score")
+            if not value_qualified:
+                rejection_reasons.append("value")
+            if not profitability_qualified:
+                rejection_reasons.append("profitability")
             market_candidates.append(
                 {
                     "market_key": quote.key,
@@ -2953,6 +3103,14 @@ class TerminatAI:
                     "value_per_unit": value - 1,
                     "profitability_verdict": verdict,
                     "historical_roi_pct": profitability.get("roi_pct"),
+                    "historical_market_bets": historical_market_bets,
+                    "historical_market_wins": historical_market_wins,
+                    "historical_win_rate_pct": (
+                        None
+                        if historical_win_rate is None
+                        else historical_win_rate * 100
+                    ),
+                    "rejection_reasons": rejection_reasons,
                     "qualified": (
                         status in ("LIVE", "PRE-MATCH")
                         and settleable
@@ -2990,6 +3148,14 @@ class TerminatAI:
                         if is_extra_penalties
                         else "Les deux équipes marquent"
                         if is_btts_market or quote.group_id == 14
+                        else "Résultat 1X2"
+                        if quote.group_id == 1
+                        else "Double chance"
+                        if quote.group_id == 8
+                        else "Handicap"
+                        if quote.group_id == 2
+                        else "Total équipe"
+                        if quote.group_id in (15, 62)
                         else "Total pair / impair"
                         if quote.group_id == 2270
                         else "Sans encaisser"
@@ -2997,8 +3163,8 @@ class TerminatAI:
                         else "Pénalties équipe"
                         if quote.group_id == 776
                         else "Total buts"
-                        if quote.group_id in (17, 19)
-                        else "Temps réglementaire"
+                        if quote.group_id == 17
+                        else "Autre marché"
                     ),
                     "group_id": quote.group_id,
                     "event_type": quote.event_type,
@@ -3023,7 +3189,10 @@ class TerminatAI:
             for item in market_candidates
             if item["market_type"]
             in (
-                "Temps réglementaire",
+                "Résultat 1X2",
+                "Double chance",
+                "Handicap",
+                "Total équipe",
                 "Total buts",
                 "Pénalités supplémentaires",
                 "Les deux équipes marquent",
@@ -3101,7 +3270,7 @@ class TerminatAI:
                     roi_factor = 0.85
 
             is_win = item.get("group_id") == 1
-            is_tot = item.get("group_id") in (17, 19)
+            is_tot = item.get("group_id") == 17
             mtype = item.get("market_type")
             has_signal = signal_drops is not None and item.get("market_key") in signal_drops
             
@@ -3146,13 +3315,70 @@ class TerminatAI:
                     item["filter2_status"] = f"REJECTED: {reason_filter}"
                     filter2_rejections.append((item.get("label"), reason_filter))
 
+        def _diverse_markets(candidates, limit):
+            selected = []
+            seen_types = set()
+            for candidate in candidates:
+                market_type = candidate.get("market_type")
+                if market_type in seen_types:
+                    continue
+                selected.append(candidate)
+                seen_types.add(market_type)
+                if len(selected) >= limit:
+                    break
+            return selected
+
         decision = (
             validated_candidates[0]
             if (validated_candidates and phase_eligible)
             else None
         )
         approved = decision is not None
-        top_markets = validated_candidates[:3] if phase_eligible else []
+        top_markets = (
+            _diverse_markets(validated_candidates, 4)
+            if phase_eligible
+            else []
+        )
+        indicative_candidates = [
+            item
+            for item in market_candidates
+            if phase_eligible
+            and item["confidence_pct"] >= minimum_confidence * 100
+            and item["odds"] <= self.MAX_ODDS
+            and not {"phase", "unsettleable", "invalid_odds"}.intersection(
+                item["rejection_reasons"]
+            )
+        ]
+        indicative_candidates.sort(
+            key=lambda item: (
+                item["confidence_pct"],
+                item["value"],
+                -item["odds"],
+            ),
+            reverse=True,
+        )
+        indicative_markets = _diverse_markets(
+            [
+                item
+                for item in indicative_candidates
+                if item["market_type"] != "Total pair / impair"
+            ],
+            4,
+        )
+        if len(indicative_markets) < 3:
+            parity_candidate = next(
+                (
+                    item
+                    for item in indicative_candidates
+                    if item["market_type"] == "Total pair / impair"
+                ),
+                None,
+            )
+            if parity_candidate is not None and all(
+                item["market_type"] != parity_candidate["market_type"]
+                for item in indicative_markets
+            ):
+                indicative_markets.append(parity_candidate)
         all_opportunities = sorted(
             market_candidates + exact_scores,
             key=lambda item: (item["confidence_pct"], -item["odds"]),
@@ -3184,9 +3410,7 @@ class TerminatAI:
                 )
                 if approved
                 else (
-                    "Les notifications sont réservées aux matchs LIVE"
-                    if status == "PRE-MATCH"
-                    else "Phase non prise en charge"
+                    "Phase non prise en charge"
                     if not phase_eligible
                     else "Aucun marché réglable disponible"
                     if unfiltered
@@ -3203,6 +3427,7 @@ class TerminatAI:
             "decision": decision,
             "top_opportunities": all_opportunities[:3],
             "top_markets": top_markets,
+            "indicative_markets": indicative_markets,
             "evaluated_markets": market_candidates,
             "top_exact_scores": top_exact_scores,
             "normal_scores": normal_scores,

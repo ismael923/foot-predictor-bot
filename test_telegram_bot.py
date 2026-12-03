@@ -105,14 +105,13 @@ def total_match(game_id: int, odds: float) -> dict:
         "SC": {"FS": {"S1": 2, "S2": 2}},
         "eventGroups": [
             {
-                "groupId": 19,
+                "groupId": 17,
                 "events": [
                     [
                         {
-                            "type": 11273,
-                            "parameter": 4,
+                            "type": 9,
+                            "parameter": 4.5,
                             "cf": odds,
-                            "eventParams": {"params": ["(4)"]},
                         }
                     ]
                 ],
@@ -338,7 +337,7 @@ class OddsSignalTrackerTests(unittest.TestCase):
         tracker.update(total_match(15, 2.0), timestamp=100)
         report = tracker.update(total_match(15, 1.65), timestamp=105)
         self.assertTrue(report.STRONG_SIGNAL)
-        self.assertEqual(report.signals[0].market, "Plus de 4 buts")
+        self.assertEqual(report.signals[0].market, "Plus de 4.5 buts")
 
     def test_send_message_prepends_signal_badge(self):
         report = SignalReport(
@@ -513,6 +512,80 @@ class GameEventProcessorTests(unittest.TestCase):
         self.assertEqual(
             {quote.outcome_label for quote in quotes if quote.is_extra_penalties},
             {"Oui", "Non"},
+        )
+
+    def test_ignores_group_19_synthetic_totals_and_keeps_official_total_line(self):
+        payload = game_event(72, odds=9.0)
+        payload["eventGroups"].append(
+            {
+                "groupId": 17,
+                "events": [[
+                    {"type": 9, "parameter": 8.5, "cf": 1.665},
+                    {"type": 10, "parameter": 8.5, "cf": 2.08},
+                ]],
+            }
+        )
+
+        analysis = analyze_game_event(parse_game_event(payload))
+
+        self.assertIsNone(analysis.balanced_total)
+        self.assertTrue(
+            any(
+                quote.group_id == 17
+                and quote.event_type == 9
+                and quote.threshold == 8.5
+                and quote.odds == 1.665
+                for quote in analysis.regulation_markets
+            )
+        )
+        self.assertFalse(
+            any(
+                quote.group_id == 19
+                and quote.event_type in (11273, 11274)
+                for quote in analysis.regulation_markets
+            )
+        )
+
+        flat_analysis = analyze_game_event(
+            parse_game_event(
+                {
+                    "id": 73,
+                    "nonStarted": True,
+                    "scores": {
+                        "scoreOpp1": 0,
+                        "scoreOpp2": 0,
+                        "timer": {"timeRun": False, "timeSec": 60},
+                    },
+                    "events": [
+                        {
+                            "groupId": 19,
+                            "type": 11273,
+                            "parameter": 4,
+                            "cf": 1.665,
+                        },
+                        {
+                            "groupId": 17,
+                            "type": 9,
+                            "parameter": 8.5,
+                            "cf": 1.665,
+                        },
+                        {
+                            "groupId": 17,
+                            "type": 10,
+                            "parameter": 8.5,
+                            "cf": 2.08,
+                        },
+                    ],
+                }
+            )
+        )
+        self.assertIsNone(flat_analysis.balanced_total)
+        self.assertFalse(
+            any(
+                quote.group_id == 19
+                and quote.event_type in (11273, 11274)
+                for quote in flat_analysis.regulation_markets
+            )
         )
 
     def test_detects_extra_penalties_from_numeric_binary_market_ids(self):
@@ -935,6 +1008,19 @@ class GameEventProcessorTests(unittest.TestCase):
             format_prediction_message(parsed, analysis),
         )
 
+    def test_parse_game_event_preserves_valid_team_logo_ids(self):
+        payload = game_event(46, odds=9.0)
+        payload["team1_logo_id"] = "735b6400518583439ab031fa4498019b"
+        payload["team2_logo_id"] = "invalid"
+
+        parsed = parse_game_event(payload)
+
+        self.assertEqual(
+            parsed["team1_logo_id"],
+            "735b6400518583439ab031fa4498019b",
+        )
+        self.assertIsNone(parsed["team2_logo_id"])
+
     def test_parse_game_event_assigns_default_team_names_when_missing(self):
         payload = {
             "id": 88,
@@ -1208,10 +1294,13 @@ class GameEventProcessorTests(unittest.TestCase):
                 },
                 "decision": {
                     "market_type": "Temps réglementaire",
-                    "label": "Total Home (3.5) Plus",
+                    "label": "Plus de 4.5 buts",
                     "odds": 1.8,
                     "confidence_pct": 60.0,
                     "value": 1.08,
+                    "historical_market_bets": 100,
+                    "historical_market_wins": 72,
+                    "historical_win_rate_pct": 72.0,
                 },
                 "top_markets": [
                     {
@@ -1219,6 +1308,7 @@ class GameEventProcessorTests(unittest.TestCase):
                         "odds": 1.8,
                         "confidence_pct": 60.0,
                         "value": 1.08,
+                        "market_type": "Total équipe",
                     }
                 ],
                 "top_exact_scores": [],
@@ -1227,12 +1317,20 @@ class GameEventProcessorTests(unittest.TestCase):
 
         self.assertIn("📊 CONFRONTATIONS DIRECTES", message)
         self.assertIn("1 matchs · score moyen 4.0 - 3.0", message)
+
         self.assertIn("🧠 DÉCISION IA", message)
-        self.assertIn("<b>👉 Total Home (3.5) Plus</b>\n✅ Cote : @1.8", message)
-        self.assertIn("Confiance : 60.0%", message)
+        self.assertIn("Réussite historique de ce marché : 72.0% (72/100)", message)
+        self.assertIn("<b>👉 Plus de 4.5 buts</b>\n✅ Cote : @1.8", message)
+        self.assertIn(
+            "Estimation hybride (cotes + historique) : 60.0%", message
+        )
         self.assertNotIn("CHOIX CONTRADICTOIRE", message)
         self.assertNotIn("🧠 IA TERMINATAI", message)
-        self.assertLess(message.index("DÉCISION IA"), message.index("COTES 1X2"))
+        self.assertIn("✅ AUTRES MARCHÉS VALIDÉS", message)
+        self.assertLess(
+            message.index("DÉCISION IA"),
+            message.index("AUTRES MARCHÉS VALIDÉS"),
+        )
         self.assertLess(
             message.index("CONFRONTATIONS DIRECTES"), message.index("TENDANCE")
         )
@@ -1324,7 +1422,10 @@ class GameEventProcessorTests(unittest.TestCase):
             )
             self.assertIn("🔴 LIVE · Score : 1 - 0", sender.call_args.args[0])
             self.assertIn("🧠 DÉCISION IA", sender.call_args.args[0])
-            self.assertIn("🎯 À MISER", sender.call_args.args[0])
+            self.assertIn(
+                "⚠️ Filtres passés, pari non garanti",
+                sender.call_args.args[0],
+            )
             self.assertNotIn("indicatif non filtré", sender.call_args.args[0])
             finished = game_event(
                 94, odds=9.0, live=False, score=(2, 0)
@@ -1435,7 +1536,8 @@ class GameEventProcessorTests(unittest.TestCase):
 
         self.assertIn("🔴 LIVE · Score : 2 - 1", message)
         self.assertNotIn("ALERTE MORT SUBITE", message)
-        self.assertIn("<b>🌐 TOTAL 8.5</b>\n<b>Moins de 8.5</b>\n@2.2 (55.0%)", message)
+        self.assertNotIn("TOTAL 8.5", message)
+        self.assertNotIn("Moins de 8.5", message)
         self.assertIn("Recommandé : <b>Oui</b>", message)
         self.assertIn("🔥 SCORES PROLONGÉS", message)
         self.assertIn("🥇 6-5", message)
@@ -1731,8 +1833,8 @@ class GameEventProcessorTests(unittest.TestCase):
         )
         self.assertEqual(len(sent_messages), 1)
         self.assertIn("PRE-MATCH", sent_messages[0])
-        self.assertIn("✅ Pari validé par Terminat-AI", sent_messages[0])
-        self.assertIn("🎯 À MISER", sent_messages[0])
+        self.assertIn("📊 Sélection retenue par Terminat-AI", sent_messages[0])
+        self.assertIn("⚠️ Filtres passés, pari non garanti", sent_messages[0])
         self.assertNotIn("indicatif non filtré", sent_messages[0])
         brain.review_and_approve.assert_called_once()
 
@@ -1891,6 +1993,9 @@ class GameEventProcessorTests(unittest.TestCase):
         brain.review_and_approve.return_value = {
             "approved": False,
             "reason": "Aucun marché qualifié",
+            "evaluated_markets": [
+                {"rejection_reasons": ["value", "profitability"]}
+            ],
         }
         brain.maybe_train.return_value = False
         tracker = unittest.mock.Mock()
@@ -1901,13 +2006,21 @@ class GameEventProcessorTests(unittest.TestCase):
             sender=sender, tracker=tracker, ai_brain=brain
         )
 
-        self.assertFalse(
-            processor.process_game_event(
-                game_event(241, odds=9.0, time_sec=120, live=True)
+        with patch.object(telegram_bot.logger, "info") as log_info:
+            self.assertFalse(
+                processor.process_game_event(
+                    game_event(241, odds=9.0, time_sec=120, live=True)
+                )
             )
-        )
+            self.assertFalse(
+                processor.process_game_event(
+                    game_event(241, odds=9.0, time_sec=120, live=True)
+                )
+            )
 
-        brain.review_and_approve.assert_called_once()
+        self.assertEqual(log_info.call_count, 1)
+        self.assertIn("Aucun marché qualifié", log_info.call_args.args[3])
+        self.assertEqual(brain.review_and_approve.call_count, 2)
         self.assertEqual(
             brain.review_and_approve.call_args.args[0]["game_id"], 241
         )
@@ -1917,6 +2030,44 @@ class GameEventProcessorTests(unittest.TestCase):
         )
         self.assertFalse(brain.review_and_approve.call_args.kwargs["unfiltered"])
         sender.assert_not_called()
+
+    def test_sends_indicative_market_shortlist_once_per_phase(self):
+        sender = unittest.mock.Mock()
+        brain = unittest.mock.Mock()
+        brain.review_and_approve.return_value = {
+            "approved": False,
+            "reason": "Aucun marché ne satisfait les seuils LIVE",
+            "indicative_markets": [
+                {
+                    "market_type": "Les deux équipes marquent",
+                    "label": "Oui",
+                    "odds": 1.4,
+                    "confidence_pct": 75.0,
+                    "value": 1.05,
+                    "rejection_reasons": ["odds", "value"],
+                }
+            ],
+        }
+        brain.maybe_train.return_value = False
+        processor = GameEventProcessor(sender=sender, ai_brain=brain)
+
+        self.assertTrue(
+            processor.process_game_event(
+                game_event(243, odds=9.0, time_sec=120, live=True)
+            )
+        )
+        self.assertFalse(
+            processor.process_game_event(
+                game_event(243, odds=9.0, time_sec=120, live=True)
+            )
+        )
+
+        sender.assert_called_once()
+        self.assertIn(
+            "OPTIONS INDICATIVES — NON VALIDÉES",
+            sender.call_args.args[0],
+        )
+        self.assertIn("value attendue insuffisante", sender.call_args.args[0])
 
     def test_rejected_live_signal_is_snapshotted_and_settled(self):
         from collector import MatchHistoryRepository
@@ -2004,8 +2155,12 @@ class GameEventProcessorTests(unittest.TestCase):
             "🏟 <b>ÉQUIPE LOCALE vs ÉQUIPE VISITEUSE</b>",
             sent_messages[0][0],
         )
-        self.assertIn("✅ Pari validé par Terminat-AI", sent_messages[0][0])
-        self.assertIn("🎯 À MISER", sent_messages[0][0])
+        self.assertIn(
+            "📊 Sélection retenue par Terminat-AI", sent_messages[0][0]
+        )
+        self.assertIn(
+            "⚠️ Filtres passés, pari non garanti", sent_messages[0][0]
+        )
         self.assertNotIn("indicatif non filtré", sent_messages[0][0])
 
         high_score_processor = GameEventProcessor(
@@ -2083,6 +2238,37 @@ class GameEventProcessorTests(unittest.TestCase):
         self.assertNotIn("5-4 │", message)
         self.assertNotIn("@34", message)
 
+    def test_formats_unvalidated_alternatives_as_indicative_not_approved(self):
+        message = format_prediction_message(
+            {
+                "game_id": 243,
+                "status": "PRE-MATCH",
+                "team1": "Home",
+                "team2": "Away",
+            },
+            GameAnalysis(exact_scores=(), balanced_total=None),
+            ai_review={
+                "approved": False,
+                "indicative_markets": [
+                    {
+                        "market_type": "Total buts",
+                        "label": "Plus de 4.5 buts",
+                        "odds": 1.4,
+                        "confidence_pct": 72.0,
+                        "value": 1.01,
+                        "rejection_reasons": ["odds", "value"],
+                    }
+                ],
+            },
+        )
+
+        self.assertIn("OPTIONS INDICATIVES — NON VALIDÉES", message)
+        self.assertIn("Total buts", message)
+        self.assertIn("Plus de 4.5 buts @1.4", message)
+        self.assertIn("estimation 72.0%", message)
+        self.assertIn("cote hors filtre, value attendue insuffisante", message)
+        self.assertIn("Aucun pari fiable validé", message)
+
     def test_formats_live_message_with_the_requested_layout(self):
         analysis = GameAnalysis(
             exact_scores=(
@@ -2136,15 +2322,19 @@ class GameEventProcessorTests(unittest.TestCase):
         self.assertTrue(message.startswith("🔴 LIVE · Score : 1 - 1"))
         self.assertIn("🏟 <b>BAYERN MUNICH vs JUVENTUS</b>\n#55 · ID 770428836", message)
         self.assertIn("<b>⚽ COTES 1X2</b>", message)
-        self.assertIn("<b>🌐 TOTAL 3</b>\n<b>Plus de 3</b>", message)
-        self.assertIn("<b>🏠 TOTAL Bayern Munich (3.5)</b>\n<b>Plus</b>", message)
-        self.assertIn("<b>✈️ TOTAL Juventus (2.5)</b>\n<b>Moins</b>", message)
+        self.assertNotIn("TOTAL 3</b>", message)
+        self.assertIn(
+            "<b>🏠 TOTAL ÉQUIPE Bayern Munich (3.5)</b>\n<b>Plus</b>", message
+        )
+        self.assertIn(
+            "<b>✈️ TOTAL ÉQUIPE Juventus (2.5)</b>\n<b>Moins</b>", message
+        )
         self.assertIn("<b>Oui</b> @2.1", message)
         self.assertIn("Recommandé : <b>Oui</b>", message)
         self.assertIn("<b>🎯 SCORES EXACTS VALIDÉS</b>", message)
         self.assertIn("<b>📈 TENDANCE · 15 DERNIERS MATCHS</b>", message)
-        self.assertLess(message.index("COTES 1X2"), message.index("TOTAL 3"))
-        self.assertLess(message.index("TOTAL 3"), message.index("PÉNALITÉS"))
+        self.assertLess(message.index("COTES 1X2"), message.index("TOTAL ÉQUIPE"))
+        self.assertLess(message.index("TOTAL ÉQUIPE"), message.index("PÉNALITÉS"))
         self.assertLess(
             message.index("PÉNALITÉS"), message.index("SCORES EXACTS VALIDÉS")
         )
@@ -2213,8 +2403,12 @@ class GameEventProcessorTests(unittest.TestCase):
 
         self.assertEqual(len(sent_messages), 1)
         self.assertFalse(sent_messages[0][1].STRONG_SIGNAL)
-        self.assertIn("✅ Pari validé par Terminat-AI", sent_messages[0][0])
-        self.assertIn("🎯 À MISER", sent_messages[0][0])
+        self.assertIn(
+            "📊 Sélection retenue par Terminat-AI", sent_messages[0][0]
+        )
+        self.assertIn(
+            "⚠️ Filtres passés, pari non garanti", sent_messages[0][0]
+        )
         self.assertNotIn("indicatif non filtré", sent_messages[0][0])
 
 

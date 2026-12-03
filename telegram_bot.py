@@ -15,9 +15,9 @@ import socket
 import sqlite3
 import time
 import unicodedata
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -27,6 +27,22 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import aiohttp
+
+from domain_models import (
+    CycleStatistics,
+    ExactScorePrediction,
+    ExtraPenaltiesPrediction,
+    GameAnalysis,
+    MarketProbability,
+    MarketQuote,
+    MatchDeliveryState,
+    OddsSample,
+    OddsSignal,
+    SignalReport,
+    SUPPORTED_MATCH_TOTAL_LINES,
+    TeamTotalPrediction,
+    TotalBalance,
+)
 
 TELEGRAM_API = "https://api.telegram.org"
 logger = logging.getLogger(__name__)
@@ -89,123 +105,13 @@ def _read_positive_setting(name: str, default: float) -> float:
 SIGNAL_DROP_PCT = _read_positive_setting("SIGNAL_DROP_PCT", 15.0)
 SIGNAL_WINDOW_SEC = _read_positive_setting("SIGNAL_WINDOW_SEC", 15.0)
 TELEGRAM_COMMANDS = [
-    {"command": "pause", "description": "Mettre les alertes en pause"},
-    {"command": "resume", "description": "Reprendre les alertes"},
-    {"command": "status", "description": "Voir l'état du bot"},
+    {"command": "start", "description": "Vérifier la connexion avec le bot"},
+    {"command": "status", "description": "Voir l'état du bot et des matchs"},
     {"command": "stats", "description": "Voir les statistiques des matchs"},
     {"command": "ai", "description": "Voir l'apprentissage de TerminatAI"},
+    {"command": "pause", "description": "Mettre les alertes en pause"},
+    {"command": "resume", "description": "Reprendre les alertes"},
 ]
-
-
-@dataclass(frozen=True)
-class OddsSample:
-    timestamp: float
-    odds: float
-
-
-@dataclass(frozen=True)
-class OddsSignal:
-    game_id: str
-    market: str
-    old_odds: float
-    current_odds: float
-    drop_pct: float
-    market_key: str = ""
-
-
-@dataclass(frozen=True)
-class SignalReport:
-    signals: tuple[OddsSignal, ...]
-
-    @property
-    def STRONG_SIGNAL(self) -> bool:
-        return bool(self.signals)
-
-
-@dataclass(frozen=True)
-class MarketQuote:
-    key: str
-    label: str
-    group_id: int
-    event_type: int
-    odds: float
-    threshold: float | None = None
-    score: tuple[int, int] | None = None
-    is_center: bool = False
-    group_label: str = ""
-    outcome_label: str = ""
-    is_extra_penalties: bool = False
-
-
-@dataclass(frozen=True)
-class ExactScorePrediction:
-    score: tuple[int, int]
-    odds: float
-    probability_pct: float
-
-
-@dataclass(frozen=True)
-class TotalBalance:
-    threshold: float
-    over_odds: float
-    under_odds: float
-    over_probability_pct: float
-    under_probability_pct: float
-    selected_side: str
-    selected_odds: float
-    selected_probability_pct: float
-
-
-@dataclass(frozen=True)
-class MarketProbability:
-    group_id: int
-    event_type: int
-    label: str
-    odds: float
-    probability_pct: float
-
-
-@dataclass(frozen=True)
-class TeamTotalPrediction:
-    team_number: int
-    threshold: float
-    selected_side: str
-    selected_odds: float
-
-
-@dataclass(frozen=True)
-class ExtraPenaltiesPrediction:
-    yes_odds: float
-    no_odds: float
-    likely_outcome: str
-    likely_odds: float
-
-
-@dataclass(frozen=True)
-class GameAnalysis:
-    exact_scores: tuple[ExactScorePrediction, ...]
-    balanced_total: TotalBalance | None
-    market_probabilities: tuple[MarketProbability, ...] = ()
-    team_totals: tuple[TeamTotalPrediction, ...] = ()
-    extra_penalties: ExtraPenaltiesPrediction | None = None
-    regulation_markets: tuple[MarketQuote, ...] = ()
-
-
-@dataclass(frozen=True)
-class CycleStatistics:
-    regime: str = "CYCLE MIXTE"
-    recent_count: int = 0
-    recent_sudden_death_pct: float = 0.0
-    recent_average_goals: float | None = None
-    current_hour: int = 0
-    hour_match_count: int = 0
-    hour_sudden_death_pct: float = 0.0
-
-
-@dataclass
-class MatchDeliveryState:
-    prematch_alert_sent: bool = False
-    live_alert_sent: bool = False
 
 
 def _as_int(value: Any) -> int | None:
@@ -259,6 +165,22 @@ def _match_team_name(
         if name is not None:
             return name
     return fallback
+
+
+def _match_team_logo_id(data: Mapping[str, Any], team_number: int) -> str | None:
+    value = data.get(f"team{team_number}_logo_id")
+    if isinstance(value, bool):
+        return None
+    logo_id = str(value) if isinstance(value, (str, int)) else ""
+    if not logo_id.isascii():
+        return None
+    if logo_id.isdigit() and len(logo_id) <= 12:
+        return logo_id
+    if len(logo_id) == 32 and all(
+        character in "0123456789abcdefABCDEF" for character in logo_id
+    ):
+        return logo_id
+    return None
 
 
 def _as_finite_float(value: Any) -> float | None:
@@ -599,24 +521,9 @@ def _extract_markets(
                     )
                 )
             elif group_id == 19 and event_type in (11273, 11274):
-                if threshold is None:
-                    continue
-                side = "Plus de" if event_type == 11273 else "Moins de"
-                threshold_label = (
-                    str(int(threshold)) if threshold.is_integer() else f"{threshold:g}"
-                )
-                markets.append(
-                    MarketQuote(
-                        key=f"total:{event_type}:{threshold:g}",
-                        label=f"{side} {threshold_label} buts",
-                        group_id=group_id,
-                        event_type=event_type,
-                        odds=odds,
-                        threshold=threshold,
-                        is_center=is_center,
-                        group_label=group_label,
-                    )
-                )
+                # Ignorer le groupe 19 (index 1xbet corrompu produisant de faux totaux comme 4.5).
+                # Les seuls vrais totaux officiels de 1xBet sont dans le groupe 17 (6.5, 7.5, 8.5, etc.).
+                continue
             elif group_id == 19:
                 parity_market = bool(
                     re.search(
@@ -832,6 +739,8 @@ def _extract_flat_markets(match: Mapping[str, Any]) -> list[MarketQuote]:
         threshold = _event_threshold(event)
         group_label = _market_text(event.get("group", {})) if isinstance(event.get("group"), Mapping) else ""
         event_label = _market_text(event).strip()
+        if group_id == 19 and event_type in (11273, 11274):
+            continue
         is_extra_penalties = _is_extra_penalties_market(
             f"{group_label} {event_label}"
         )
@@ -991,6 +900,8 @@ def parse_game_event(data: Mapping[str, Any]) -> dict[str, Any]:
             "gameId": game_id,
             "team1": str(team1),
             "team2": str(team2),
+            "team1_logo_id": _match_team_logo_id(data, 1),
+            "team2_logo_id": _match_team_logo_id(data, 2),
             "status": status,
             "is_finished": is_finished,
             "statusLineStr": data.get(
@@ -1057,6 +968,8 @@ def _parse_flat_match(data: Mapping[str, Any]) -> dict[str, Any]:
             "gameId": game_id,
             "team1": str(team1),
             "team2": str(team2),
+            "team1_logo_id": _match_team_logo_id(data, 1),
+            "team2_logo_id": _match_team_logo_id(data, 2),
             "status": status,
             "is_finished": is_finished,
             "statusLineStr": scores.get(
@@ -1133,6 +1046,8 @@ def analyze_game_event(match: Mapping[str, Any]) -> GameAnalysis:
         elif quote.is_extra_penalties and quote.outcome_label in ("Oui", "Non"):
             extra_penalties_outcomes[quote.outcome_label] = quote
         elif quote.group_id == 17 and quote.threshold is not None:
+            if quote.threshold not in SUPPORTED_MATCH_TOTAL_LINES:
+                continue
             total_type = {9: 11273, 10: 11274}.get(quote.event_type)
             if total_type is not None:
                 totals.setdefault((17, quote.threshold), {})[total_type] = quote
@@ -1602,15 +1517,47 @@ async def _handle_telegram_update(
     if not isinstance(message, Mapping):
         return
     chat = message.get("chat")
-    if not isinstance(chat, Mapping) or str(chat.get("id")) != authorized_chat_id:
+    if not isinstance(chat, Mapping):
         return
+    incoming_chat_id = str(chat.get("id"))
 
     text = message.get("text")
     if not isinstance(text, str) or not text.startswith("/"):
         return
     command = text.split(maxsplit=1)[0].split("@", maxsplit=1)[0].lower()
 
-    if command == "/pause":
+    if incoming_chat_id != authorized_chat_id:
+        logger.warning(
+            "Message reçu d'un chat ID non autorisé : %s (autorisé: %s)",
+            incoming_chat_id,
+            authorized_chat_id,
+        )
+        reply = (
+            f"⚠️ Votre Chat ID est : {incoming_chat_id}\n\n"
+            f"Ce chat n'est pas encore synchronisé avec le bot.\n"
+            f"Dans votre fichier .env sur votre PC, remplacez par :\n"
+            f"TELEGRAM_CHAT_ID={incoming_chat_id}"
+        )
+        try:
+            await _send_telegram_text(session, token, incoming_chat_id, reply)
+        except Exception:
+            pass
+        return
+
+    if command in ("/start", "/help"):
+        reply = (
+            "⚽ Bonjour ! Le bot Terminat-AI (Foot Predictor FC24) est connecté et actif !\n\n"
+            "✅ Votre compte Telegram est parfaitement synchronisé.\n"
+            "📡 Surveillance continue des matchs FC24 Penalty en cours...\n"
+            "🎯 Vous recevrez automatiquement les alertes de paris dès qu'une opportunité est détectée.\n\n"
+            "Commandes disponibles :\n"
+            "/status - État du bot et matchs analysés\n"
+            "/stats - Statistiques de réussite et historique\n"
+            "/ai - État du cerveau IA Terminat-AI\n"
+            "/pause - Mettre en pause les alertes\n"
+            "/resume - Réactiver les alertes"
+        )
+    elif command == "/pause":
         processor.is_paused = True
         reply = "⏸️ Alertes mises en pause. Envoyez /resume pour reprendre."
     elif command == "/resume":
@@ -1654,6 +1601,19 @@ async def _run_command_listener(processor: "GameEventProcessor") -> None:
                 try:
                     await _register_telegram_commands(session, token)
                     commands_registered = True
+                    try:
+                        await _send_telegram_text(
+                            session,
+                            token,
+                            chat_id,
+                            "🚀 Terminat-AI connecté avec succès !\n\n"
+                            "⚽ Surveillance FC24 Penalty en cours.\n"
+                            "📊 Les notifications de paris arriveront ici dès qu'une opportunité sera validée.\n\n"
+                            "Tapez /status ou /start pour tester à tout moment.",
+                        )
+                        logger.info("Notification de démarrage envoyée sur Telegram à %s", chat_id)
+                    except Exception as notify_err:
+                        logger.warning("Notification Telegram de démarrage non envoyée : %s", notify_err)
                 except (
                     aiohttp.ClientError,
                     asyncio.TimeoutError,
@@ -1812,6 +1772,24 @@ def format_prediction_message(
         filtered.sort(key=lambda prediction: prediction.probability_pct, reverse=True)
         return filtered[:3]
 
+    def _market_history_summary(market: Mapping[str, Any]) -> str | None:
+        bets = market.get("historical_market_bets")
+        wins = market.get("historical_market_wins")
+        rate = market.get("historical_win_rate_pct")
+        if (
+            not isinstance(bets, int)
+            or isinstance(bets, bool)
+            or bets <= 0
+            or not isinstance(wins, int)
+            or isinstance(wins, bool)
+            or wins < 0
+            or wins > bets
+        ):
+            return None
+        if not isinstance(rate, (int, float)) or not math.isfinite(float(rate)):
+            rate = wins / bets * 100
+        return f"{float(rate):.1f}% ({wins}/{bets})"
+
     lines: list[str] = []
     if signal is not None and signal.STRONG_SIGNAL:
         largest_drop = max(item.drop_pct for item in signal.signals)
@@ -1833,45 +1811,65 @@ def format_prediction_message(
         lines.append("🧠 DÉCISION IA")
         decision = ai_review.get("decision")
         if isinstance(decision, Mapping):
-            label = str(decision.get("label", ""))
-            odds = decision.get("odds")
-            confidence = decision.get("confidence_pct")
-            lines.append(f"<b>👉 {escape(label)}</b>")
-            if isinstance(odds, (int, float)) and math.isfinite(float(odds)):
-                lines.append(f"✅ Cote : @{float(odds):g}")
-            if isinstance(confidence, (int, float)) and math.isfinite(float(confidence)):
-                lines.append(f"Confiance : {float(confidence):.1f}%")
+            threshold = decision.get("threshold")
+            if (
+                decision.get("group_id") == 17
+                and threshold not in SUPPORTED_MATCH_TOTAL_LINES
+            ):
+                lines.append("❌ Aucun pari fiable validé")
+            else:
+                label = str(decision.get("label", ""))
+                odds = decision.get("odds")
+                confidence = decision.get("confidence_pct")
+                lines.append(f"<b>👉 {escape(label)}</b>")
+                if isinstance(odds, (int, float)) and math.isfinite(float(odds)):
+                    lines.append(f"✅ Cote : @{float(odds):g}")
+                if isinstance(confidence, (int, float)) and math.isfinite(float(confidence)):
+                    lines.append(
+                        "Estimation hybride (cotes + historique) : "
+                        f"{float(confidence):.1f}%"
+                    )
+                history_summary = _market_history_summary(decision)
+                if history_summary:
+                    lines.append(f"Réussite historique de ce marché : {history_summary}")
         else:
             lines.append("❌ Aucun pari fiable validé")
         lines.append("")
 
     if ai_review is not None and ai_review.get("approved") is True:
-        lines.append("✅ Pari validé par Terminat-AI")
-        lines.append("🛡️ Double Filtre Validé : Sûr via analyses passées")
-        lines.append("🎯 À MISER")
+        lines.append("📊 Sélection retenue par Terminat-AI")
+        lines.append("⚠️ Filtres passés, pari non garanti")
+        lines.append("📌 Sélection IA (risque présent)")
         lines.append("")
 
     top_markets = []
+    decision_key = None
     if ai_review is not None:
         top_markets = [
             market
             for market in (ai_review.get("top_markets") or [])
             if isinstance(market, Mapping)
+            and not (
+                market.get("group_id") == 17
+                and market.get("threshold") not in SUPPORTED_MATCH_TOTAL_LINES
+            )
         ]
-    if analysis.market_probabilities or top_markets:
+        decision = ai_review.get("decision")
+        if isinstance(decision, Mapping):
+            decision_key = decision.get("market_key")
+    if any(
+        item.group_id == 1 for item in analysis.market_probabilities
+    ):
         lines.append("<b>⚽ COTES 1X2</b>")
         favorite = None
         rendered_items: list[tuple[str, float]] = []
         for item in analysis.market_probabilities:
+            if item.group_id != 1:
+                continue
             rendered_items.append((str(item.label), float(item.odds)))
             if item.group_id == 1 and item.event_type in {1, 3}:
                 if favorite is None or item.odds < favorite.odds:
                     favorite = item
-        for market in top_markets:
-            label = str(market.get("label") or "")
-            odds = market.get("odds")
-            if label and isinstance(odds, (int, float)):
-                rendered_items.append((label, float(odds)))
         if favorite is not None:
             lines.append(f"<b>{escape(favorite.label)}</b> ⭐ Favori")
             lines.append(f"@{favorite.odds:g}")
@@ -1881,7 +1879,103 @@ def format_prediction_message(
             lines.append(f"{escape(label)} @ {odds:g}")
         lines.append("")
 
-    if analysis.balanced_total is not None:
+    if ai_review is not None and ai_review.get("approved") is True:
+        validated_alternatives = [
+            market
+            for market in top_markets
+            if decision_key is None or market.get("market_key") != decision_key
+        ]
+        if validated_alternatives:
+            lines.append("<b>✅ AUTRES MARCHÉS VALIDÉS</b>")
+            for market in validated_alternatives:
+                market_type = escape(str(market.get("market_type") or "Marché"))
+                label = escape(str(market.get("label") or ""))
+                odds = market.get("odds")
+                confidence = market.get("confidence_pct")
+                if (
+                    not isinstance(odds, (int, float))
+                    or not math.isfinite(float(odds))
+                    or not label
+                ):
+                    continue
+                entry = f"• <b>{market_type}</b> — {label} @{float(odds):g}"
+                if isinstance(confidence, (int, float)) and math.isfinite(
+                    float(confidence)
+                ):
+                    entry += f" · {float(confidence):.1f}% estimés"
+                history_summary = _market_history_summary(market)
+                if history_summary:
+                    entry += f" · historique {history_summary}"
+                lines.append(entry)
+            lines.append("")
+    elif ai_review is not None:
+        indicative_markets = [
+            market
+            for market in (ai_review.get("indicative_markets") or [])
+            if isinstance(market, Mapping)
+            and not (
+                market.get("group_id") == 17
+                and market.get("threshold") not in SUPPORTED_MATCH_TOTAL_LINES
+            )
+        ]
+        if indicative_markets:
+            reason_labels = {
+                "odds": "cote hors filtre",
+                "confidence": "confiance sous le seuil",
+                "history": "historique insuffisant",
+                "score": "score live incohérent",
+                "value": "value attendue insuffisante",
+                "profitability": "rentabilité non validée",
+            }
+            lines.append("<b>🧭 OPTIONS INDICATIVES — NON VALIDÉES</b>")
+            lines.append(
+                "Marchés réels disponibles; estimations non garanties et "
+                "aucune option ci-dessous n'est un ticket validé."
+            )
+            for market in indicative_markets:
+                market_type = escape(str(market.get("market_type") or "Marché"))
+                label = escape(str(market.get("label") or ""))
+                odds = market.get("odds")
+                confidence = market.get("confidence_pct")
+                if (
+                    not isinstance(odds, (int, float))
+                    or not math.isfinite(float(odds))
+                    or not label
+                ):
+                    continue
+                entry = f"• <b>{market_type}</b> — {label} @{float(odds):g}"
+                if isinstance(confidence, (int, float)) and math.isfinite(
+                    float(confidence)
+                ):
+                    entry += f" · estimation {float(confidence):.1f}%"
+                value = market.get("value")
+                if isinstance(value, (int, float)) and math.isfinite(float(value)):
+                    entry += f" · value x{float(value):.2f}"
+                lines.append(entry)
+                rejection_reasons = market.get("rejection_reasons", ())
+                reasons = [
+                    reason_labels[reason]
+                    for reason in rejection_reasons
+                    if isinstance(reason, str) and reason in reason_labels
+                ] if isinstance(rejection_reasons, (list, tuple)) else []
+                filter_status = market.get("filter2_status")
+                if isinstance(filter_status, str) and filter_status.startswith(
+                    "REJECTED:"
+                ):
+                    reasons.append(
+                        "second filtre: "
+                        + escape(filter_status[9:].strip())
+                    )
+                if reasons:
+                    lines.append("  Non validé : " + ", ".join(reasons))
+                else:
+                    lines.append("  Non validé par la sélection stricte.")
+            lines.append("")
+
+    if (
+        analysis.balanced_total is not None
+        and analysis.balanced_total.threshold in SUPPORTED_MATCH_TOTAL_LINES
+    ):
         total = analysis.balanced_total
         regime_upper = str(cycle_stats.regime).upper()
         selected_side = total.selected_side
@@ -1905,7 +1999,10 @@ def format_prediction_message(
     for team_total in analysis.team_totals:
         team_name = team1_name if team_total.team_number == 1 else team2_name
         emoji = "🏠" if team_total.team_number == 1 else "✈️"
-        lines.append(f"<b>{emoji} TOTAL {escape(team_name)} ({team_total.threshold:g})</b>")
+        lines.append(
+            f"<b>{emoji} TOTAL ÉQUIPE {escape(team_name)} "
+            f"({team_total.threshold:g})</b>"
+        )
         lines.append(f"<b>{team_total.selected_side}</b>")
         lines.append("")
 
@@ -1991,6 +2088,9 @@ class GameEventProcessor:
             else bool(single_prediction_per_match)
         )
         self._delivery_state: dict[str, MatchDeliveryState] = {}
+        self._last_rejection_summaries: dict[
+            tuple[str, str], tuple[tuple[str, int], ...]
+        ] = {}
         self.is_paused = False
         self._processed_match_ids: set[str] = set()
 
@@ -2111,6 +2211,8 @@ class GameEventProcessor:
 
         phase = match["status"]
         if phase == "FINISHED":
+            self._last_rejection_summaries.pop((game_id, "LIVE"), None)
+            self._last_rejection_summaries.pop((game_id, "PRE-MATCH"), None)
             return False
 
         if phase not in ("PRE-MATCH", "LIVE"):
@@ -2192,6 +2294,33 @@ class GameEventProcessor:
             return False
         review = dict(review)
         review["unfiltered"] = False
+        if review.get("approved") is not True:
+            rejection_counts = Counter()
+            for market in review.get("evaluated_markets", []):
+                if not isinstance(market, Mapping):
+                    continue
+                reasons = market.get("rejection_reasons", ())
+                if isinstance(reasons, (list, tuple)):
+                    rejection_counts.update(
+                        reason for reason in reasons if isinstance(reason, str)
+                    )
+                filter_status = market.get("filter2_status")
+                if isinstance(filter_status, str) and filter_status.startswith(
+                    "REJECTED:"
+                ):
+                    rejection_counts["second_filter"] += 1
+            summary = tuple(sorted(rejection_counts.items()))
+            summary_key = (game_id, phase)
+            if self._last_rejection_summaries.get(summary_key) != summary:
+                self._last_rejection_summaries[summary_key] = summary
+                logger.info(
+                    "Aucun pronostic admissible pour %s (%s): %s; %d marchés évalués; motifs=%s",
+                    game_id,
+                    phase,
+                    review.get("reason", "raison indisponible"),
+                    len(review.get("evaluated_markets", [])),
+                    dict(summary),
+                )
         for market in review.get("evaluated_markets", []):
             if not isinstance(market, Mapping):
                 continue
@@ -2222,11 +2351,34 @@ class GameEventProcessor:
             if isinstance(decision_key, str)
             else None
         )
-        if (
-            self.is_paused
-            or review.get("approved") is not True
-            or not isinstance(decision, Mapping)
+        if self.is_paused:
+            return False
+        if review.get("approved") is not True or not isinstance(
+            decision, Mapping
         ):
+            analysis_sent = (
+                state.live_analysis_sent
+                if is_live
+                else state.prematch_analysis_sent
+            )
+            if (
+                review.get("approved") is not True
+                and review.get("indicative_markets")
+                and not analysis_sent
+            ):
+                message = self._format_prediction(
+                    match, analysis, review, signal
+                )
+                send_result = self._sender(message, signal)
+                if send_result is False:
+                    raise RuntimeError(
+                        "L'envoi de l'analyse indicative Telegram a échoué"
+                    )
+                if is_live:
+                    state.live_analysis_sent = True
+                else:
+                    state.prematch_analysis_sent = True
+                return True
             return False
 
         message = self._format_prediction(match, analysis, review, signal)

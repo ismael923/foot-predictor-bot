@@ -9,6 +9,20 @@ import sys
 import subprocess
 import time
 import signal
+import socket
+
+def get_free_port(preferred_port: int) -> int:
+    """Vérifie si le port est libre, sinon trouve un port libre disponible."""
+    port = preferred_port
+    while port < preferred_port + 50:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("0.0.0.0", port))
+                return port
+            except OSError:
+                port += 1
+    return preferred_port
 
 def main():
     print("🚀 Démarrage du système unifié Terminat-AI (Bot + Web)...")
@@ -24,9 +38,17 @@ def main():
     # Petit délai pour laisser le bot initialiser la base si besoin
     time.sleep(2)
     
-    # 2. Démarrer le Serveur Web
-    port = os.environ.get("PORT", "8080")
-    print(f"🌐 Lancement du Serveur Web sur le port {port}...")
+    # 2. Démarrer le Serveur Web (avec port libre automatique)
+    desired_port = int(os.environ.get("PORT", "8080"))
+    actual_port = get_free_port(desired_port)
+    env["PORT"] = str(actual_port)
+    
+    if actual_port != desired_port:
+        print(f"ℹ️ Le port {desired_port} était occupé, basculement automatique sur le port {actual_port}.")
+    
+    print(f"🌐 Lancement du Serveur Web sur le port {actual_port}...")
+    print(f"👉 Sur votre PC : http://localhost:{actual_port}")
+    print(f"👉 Sur votre téléphone : http://192.168.1.5:{actual_port}")
     web_proc = subprocess.Popen([python_exe, "-u", "web_server.py"], env=env)
     
     def handle_exit(signum, frame):
