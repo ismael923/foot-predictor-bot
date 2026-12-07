@@ -135,7 +135,7 @@ INDEX_HTML = """<!DOCTYPE html>
 <html lang="fr">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="theme-color" content="#080b11">
@@ -1462,6 +1462,19 @@ INDEX_HTML = """<!DOCTYPE html>
         .table-responsive {
             -webkit-overflow-scrolling: touch;
         }
+
+        body > *:not(script) {
+            width: 100%;
+            max-width: 1680px;
+            min-width: 0;
+            margin-inline: auto;
+        }
+
+        @media (max-width: 480px) {
+            .brand-info { min-width: 0; }
+            .brand-info h1 { flex-wrap: wrap; }
+            .table-responsive { max-width: 100%; }
+        }
     </style>
 </head>
 <body>
@@ -2144,11 +2157,13 @@ LOGIN_HTML = """<!DOCTYPE html>
         * { box-sizing: border-box; }
         body {
             min-height: 100vh;
+            min-height: 100svh;
             margin: 0;
             display: grid;
             place-items: center;
             padding: 24px;
-            overflow: hidden;
+            overflow-x: hidden;
+            overflow-y: auto;
             background:
                 radial-gradient(ellipse at 18% 16%, rgba(35, 101, 190, .22), transparent 38%),
                 radial-gradient(ellipse at 85% 82%, rgba(13, 184, 133, .14), transparent 36%),
@@ -2191,14 +2206,27 @@ LOGIN_HTML = """<!DOCTYPE html>
         .intro { margin: 10px 0 27px; color: #9cadc3; line-height: 1.55; font-size: .92rem; }
         .field { margin: 0 0 18px; }
         label { display: block; margin-bottom: 8px; color: #d7e1ef; font-size: .84rem; font-weight: 600; }
+        .password-field { position: relative; }
         input {
             width: 100%; height: 48px; padding: 0 14px; border-radius: 10px;
             border: 1px solid rgba(154, 177, 207, .2); outline: none;
             background: rgba(5, 14, 26, .72); color: #f2f7ff; font: inherit;
             transition: border-color .2s, box-shadow .2s;
         }
+        input[type="password"] { padding-right: 54px; }
         input::placeholder { color: #657990; }
         input:focus { border-color: #42d4a7; box-shadow: 0 0 0 3px rgba(66, 212, 167, .13); }
+        .password-toggle {
+            position: absolute; top: 50%; right: 6px; width: 38px; height: 38px;
+            display: grid; place-items: center; transform: translateY(-50%);
+            border: 0; border-radius: 8px; color: #93a6bf; background: transparent; cursor: pointer;
+        }
+        .password-toggle:hover { color: #72f2c3; background: rgba(114, 242, 195, .08); }
+        .password-toggle:focus-visible { outline: 2px solid #42d4a7; outline-offset: 1px; }
+        .password-toggle svg { width: 20px; height: 20px; }
+        .password-toggle .icon-eye-off { display: none; }
+        .password-toggle[aria-pressed="true"] .icon-eye { display: none; }
+        .password-toggle[aria-pressed="true"] .icon-eye-off { display: block; }
         .submit {
             width: 100%; height: 49px; margin-top: 6px; border: 0; border-radius: 10px;
             color: #061a17; background: linear-gradient(100deg, #62e5b5, #39c99e);
@@ -2222,6 +2250,7 @@ LOGIN_HTML = """<!DOCTYPE html>
             .login-card { padding: 30px 24px; border-radius: 18px; }
             h2 { font-size: 1.62rem; }
         }
+        @media (max-height: 520px) { body { place-items: start center; } }
     </style>
 </head>
 <body>
@@ -2245,13 +2274,30 @@ LOGIN_HTML = """<!DOCTYPE html>
             </div>
             <div class="field">
                 <label for="password">Mot de passe</label>
-                <input id="password" name="password" type="password" autocomplete="current-password"
-                       placeholder="Votre mot de passe" required>
+                <div class="password-field">
+                    <input id="password" name="password" type="password" autocomplete="current-password"
+                           placeholder="Votre mot de passe" required>
+                    <button class="password-toggle" id="togglePassword" type="button"
+                            aria-label="Afficher le mot de passe" aria-controls="password" aria-pressed="false">
+                        <svg class="icon-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                        <svg class="icon-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 3 18 18"></path><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"></path><path d="M9.9 5.2A10.7 10.7 0 0 1 12 5c6.4 0 10 7 10 7a15.7 15.7 0 0 1-3.1 3.8"></path><path d="M6.2 6.2C3.5 8 2 12 2 12s3.6 7 10 7a10.7 10.7 0 0 0 4-.8"></path></svg>
+                    </button>
+                </div>
             </div>
             <button class="submit" type="submit">Se connecter</button>
         </form>
         <div class="security-note"><span class="security-dot"></span> Connexion sécurisée</div>
     </main>
+    <script>
+        const passwordInput = document.getElementById("password");
+        const passwordToggle = document.getElementById("togglePassword");
+        passwordToggle.addEventListener("click", () => {
+            const isVisible = passwordInput.type === "text";
+            passwordInput.type = isVisible ? "password" : "text";
+            passwordToggle.setAttribute("aria-pressed", String(!isVisible));
+            passwordToggle.setAttribute("aria-label", isVisible ? "Afficher le mot de passe" : "Masquer le mot de passe");
+        });
+    </script>
 </body>
 </html>
 """

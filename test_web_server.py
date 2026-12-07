@@ -33,6 +33,15 @@ class DashboardAuthenticationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(login_page.status, 200)
         self.assertIn("Espace privé", await login_page.text())
 
+    def test_dashboard_and_login_support_mobile_and_password_visibility_toggle(self):
+        self.assertNotIn("user-scalable=no", web_server.INDEX_HTML)
+        self.assertIn("max-width: 1680px", web_server.INDEX_HTML)
+        self.assertIn("@media (max-width: 480px)", web_server.INDEX_HTML)
+        self.assertIn("overflow-y: auto", web_server.LOGIN_HTML)
+        self.assertIn('id="togglePassword"', web_server.LOGIN_HTML)
+        self.assertIn('aria-controls="password"', web_server.LOGIN_HTML)
+        self.assertIn('passwordInput.type = isVisible ? "password" : "text";', web_server.LOGIN_HTML)
+
     def test_logo_renderer_accepts_numeric_and_hashed_assets(self):
         self.assertIn(
             "return /^[0-9]{1,12}$/.test(value) || /^[a-f0-9]{32}$/i.test(value);",
