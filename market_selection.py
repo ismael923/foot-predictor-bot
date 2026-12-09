@@ -77,7 +77,7 @@ def shortlist_market_candidates(
     # Préserver la diversité des types de marché (éviter 24 lignes de totaux identiques)
     by_group: dict[Any, list[Mapping[str, Any]]] = {}
     for item in ranked:
-        group_key = item.get("group_id") or item.get("market_type") or "other"
+        group_key = item.get("market_type") or item.get("group_id") or "other"
         by_group.setdefault(group_key, []).append(item)
 
     diversified: list[Mapping[str, Any]] = []
@@ -219,8 +219,11 @@ def build_market_selection_prompt(
             "BTTS Oui exige un but de chaque équipe, BTTS Non signifie qu'au moins "
             "une équipe ne marque pas, et un but contre son camp compte pour l'équipe "
             "créditée. Le score exact et le score de mi-temps utilisent leur période "
-            "respective. Ne sélectionne pas cartons ou buteurs sans données et règles "
-            "de règlement fiables. N'invente pas les marchés absents des candidats.\n"
+            "respective. Les cartons jaunes ne sont admissibles qu'avec des statistiques "
+            "récentes suffisantes et un fixture API-Football vérifié; VAR exige également "
+            "un fixture vérifié et les deux cotes Oui/Non. Ces marchés sont réglés sur "
+            "les événements de la période réglementaire (90 minutes et arrêts de jeu), "
+            "sans prolongation. N'invente pas les marchés absents des candidats.\n"
             "Le signal model_ou_prediction doit être présent dans le contexte de "
             "chaque candidat football et être pris en compte comme élément de "
             "cohérence de l'analyse. Il fournit une probabilité directe uniquement "

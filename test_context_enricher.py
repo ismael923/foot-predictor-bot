@@ -1,6 +1,7 @@
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import Mock
+import os
+from unittest.mock import Mock, patch
 
 from context_enricher import (
     MultiSportContextEnricher,
@@ -10,6 +11,86 @@ from context_enricher import (
 
 
 class MultiSportContextEnricherTests(unittest.TestCase):
+    def test_api_football_finished_context_maps_regulation_cards_and_var(self):
+        fixture_response = Mock(status_code=200)
+        fixture_response.json.return_value = {
+            "response": [
+                {
+                    "fixture": {"id": 1234},
+                    "teams": {
+                        "home": {"id": 10, "name": "Paris FC"},
+                        "away": {"id": 20, "name": "Marseille"},
+                    },
+                }
+            ]
+        }
+        injuries_response = Mock(status_code=200)
+        injuries_response.json.return_value = {"response": []}
+        events_response = Mock(status_code=200)
+        events_response.json.return_value = {
+            "response": [
+                {
+                    "type": "Card",
+                    "detail": "Yellow Card",
+                    "time": {"elapsed": 22},
+                    "team": {"id": 20},
+                },
+                {
+                    "type": "Card",
+                    "detail": "Yellow Card",
+                    "time": {"elapsed": 45},
+                    "team": {"id": 10},
+                },
+                {
+                    "type": "Card",
+                    "detail": "Yellow Card",
+                    "time": {"elapsed": 91},
+                    "team": {"id": 20},
+                },
+                {"type": "Var", "time": {"elapsed": 88}},
+                {"type": "Var", "time": {"elapsed": 94}},
+            ]
+        }
+
+        with patch.dict(os.environ, {"API_FOOTBALL_KEY": "test-key"}):
+            enricher = MultiSportContextEnricher()
+        enricher._session.get = Mock(
+            side_effect=[
+                fixture_response,
+                injuries_response,
+                events_response,
+            ]
+        )
+
+        context = enricher.build_football_api_context(
+            {
+                "team1": "Marseille",
+                "team2": "Paris FC",
+                "startTs": datetime(
+                    2026, 12, 3, 12, tzinfo=timezone.utc
+                ).timestamp(),
+                "status": "FINISHED",
+            }
+        )
+
+        self.assertIsNotNone(context)
+        self.assertEqual(context["yellow_cards"], {"team1": 1, "team2": 1})
+        self.assertTrue(context["yellow_cards_verified"])
+        self.assertTrue(context["var_verified"])
+        self.assertTrue(context["var_intervention"])
+
+    def test_api_football_without_a_key_is_disabled(self):
+        with patch.dict(os.environ, {}, clear=True):
+            enricher = MultiSportContextEnricher()
+        enricher._session.get = Mock()
+
+        self.assertIsNone(
+            enricher.build_football_api_context(
+                {"team1": "Home", "team2": "Away"}
+            )
+        )
+        enricher._session.get.assert_not_called()
+
     def test_links_xbet_basketball_match_to_reversed_espn_event(self):
         enricher = MultiSportContextEnricher()
         event = {

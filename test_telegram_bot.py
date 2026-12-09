@@ -908,6 +908,82 @@ class GameEventProcessorTests(unittest.TestCase):
             {"Oui", "Non"},
         )
 
+    def test_extracts_card_and_var_markets_only_with_fixture_and_real_lines(self):
+        payload = game_event(73, odds=9.0)
+        payload["team1"] = "Home"
+        payload["team2"] = "Away"
+        payload["status"] = "PRE-MATCH"
+        payload["external_context"] = {
+            "api_football": {"fixture_id": 1234}
+        }
+        payload["eventGroups"].extend(
+            [
+                {
+                    "groupId": 901,
+                    "name": "Total cartons jaunes du match",
+                    "events": [[
+                        {
+                            "type": 9,
+                            "parameter": 3.5,
+                            "name": "Plus de 3.5",
+                            "cf": 1.85,
+                        },
+                        {
+                            "type": 10,
+                            "parameter": 3.5,
+                            "name": "Moins de 3.5",
+                            "cf": 1.95,
+                        },
+                    ]],
+                },
+                {
+                    "groupId": 902,
+                    "name": "Cartons jaunes Home",
+                    "events": [[
+                        {
+                            "type": 11,
+                            "parameter": 1.5,
+                            "name": "Plus de 1.5",
+                            "cf": 1.8,
+                        },
+                        {
+                            "type": 12,
+                            "parameter": 1.5,
+                            "name": "Moins de 1.5",
+                            "cf": 2.0,
+                        },
+                    ]],
+                },
+                {
+                    "groupId": 903,
+                    "name": "Intervention VAR",
+                    "events": [[
+                        {"type": 180, "name": "Oui", "cf": 1.7},
+                        {"type": 181, "name": "Non", "cf": 2.1},
+                    ]],
+                },
+            ]
+        )
+
+        quotes = telegram_bot._extract_markets(payload)
+        markets = {quote.key: quote for quote in quotes}
+
+        self.assertIn("yellow-cards:match:over:3.5", markets)
+        self.assertIn("yellow-cards:match:under:3.5", markets)
+        self.assertIn("yellow-cards:team1:over:1.5", markets)
+        self.assertIn("var:yes", markets)
+        self.assertIn("var:no", markets)
+        self.assertEqual(markets["var:yes"].odds, 1.7)
+
+        payload.pop("external_context")
+        unavailable_quotes = telegram_bot._extract_markets(payload)
+        self.assertFalse(
+            any(
+                quote.key.startswith(("yellow-cards:", "var:"))
+                for quote in unavailable_quotes
+            )
+        )
+
     def test_ignores_group_19_synthetic_totals_and_keeps_official_total_line(self):
         payload = game_event(72, odds=9.0)
         payload["eventGroups"].append(

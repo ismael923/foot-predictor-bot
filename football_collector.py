@@ -218,6 +218,7 @@ class RealFootballCollector:
         ] = {}
         self._statistics_fetches_this_cycle = 0
         self._pending_result_last_checked: dict[str, float] = {}
+        self._card_var_last_checked: dict[str, float] = {}
         self._live_score_last_checked: dict[str, float] = {}
         self._livescore_date_last_checked: dict[str, float] = {}
         self._espn_results_client: Any | None = None
@@ -225,7 +226,7 @@ class RealFootballCollector:
             FootballContextProvider() if self._football_features_enabled else None
         )
         self._context_enricher = None
-        if self._expected_sport_id in ("3", "4", "5"):
+        if self._expected_sport_id in ("1", "3", "4", "5"):
             from context_enricher import MultiSportContextEnricher
 
             self._context_enricher = MultiSportContextEnricher()
@@ -993,9 +994,122 @@ class RealFootballCollector:
                 normalized.get("game_id", normalized.get("id")),
                 exc_info=True,
             )
+        if (
+            self._expected_sport_id == "1"
+            and self._context_enricher is not None
+            and os.getenv("API_FOOTBALL_KEY", "").strip()
+        ):
+            try:
+                api_context = self._context_enricher.build_football_api_context(
+                    normalized
+                )
+                if isinstance(api_context, dict):
+                    context["api_football"] = api_context
+            except Exception:
+                logger.debug(
+                    "Contexte API-Football indisponible pour %s",
+                    normalized.get("game_id", normalized.get("id")),
+                    exc_info=True,
+                )
         if context:
             normalized["external_context"] = context
         return normalized
+
+    def _poll_pending_card_var_results(self) -> int:
+        get_pending = getattr(
+            self._processor, "get_pending_card_var_matches", None
+        )
+        process_finished = getattr(
+            self._processor, "process_finished_game_event", None
+        )
+        if (
+            not callable(get_pending)
+            or not callable(process_finished)
+            or self._context_enricher is None
+            or not os.getenv("API_FOOTBALL_KEY", "").strip()
+        ):
+            return 0
+
+        pending_matches = get_pending(limit=100)
+        if not isinstance(pending_matches, list):
+            return 0
+
+        now = time.monotonic()
+        checked = 0
+        for pending in pending_matches:
+            if not isinstance(pending, Mapping):
+                continue
+            game_id = str(pending.get("game_id") or "")
+            team1 = str(pending.get("team1") or "").strip()
+            team2 = str(pending.get("team2") or "").strip()
+            score1 = pending.get("score1")
+            score2 = pending.get("score2")
+            if (
+                not game_id
+                or not team1
+                or not team2
+                or self._card_var_last_checked.get(game_id, 0)
+                > now - PENDING_RESULT_CHECK_INTERVAL_SEC
+                or isinstance(score1, bool)
+                or not isinstance(score1, int)
+                or isinstance(score2, bool)
+                or not isinstance(score2, int)
+            ):
+                continue
+            self._card_var_last_checked[game_id] = now
+            match = {
+                "game_id": game_id,
+                "team1": team1,
+                "team2": team2,
+                "score1": score1,
+                "score2": score2,
+                "start_ts": pending.get("start_ts"),
+                "status": "FINISHED",
+                "is_finished": True,
+            }
+            try:
+                api_context = self._context_enricher.build_football_api_context(
+                    match
+                )
+            except Exception:
+                logger.debug(
+                    "Rattrapage des cartons/VAR indisponible pour %s",
+                    game_id,
+                    exc_info=True,
+                )
+                continue
+            if (
+                not isinstance(api_context, Mapping)
+                or api_context.get("events_verified") is not True
+            ):
+                continue
+            match.update(
+                {
+                    "id": game_id,
+                    "gameId": game_id,
+                    "sport_id": pending.get("sport_id") or 1,
+                    "_sport_id": pending.get("sport_id") or 1,
+                    "sport_name": pending.get("sport_name") or "Football",
+                    "opponent1": {"fullName": team1},
+                    "opponent2": {"fullName": team2},
+                    "scores": {
+                        "scoreOpp1": score1,
+                        "scoreOpp2": score2,
+                        "timer": {"timeRun": False},
+                    },
+                    "external_context": {"api_football": dict(api_context)},
+                }
+            )
+            try:
+                process_finished(match)
+                checked += 1
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Rattrapage des cartons/VAR invalide pour %s",
+                    game_id,
+                    exc_info=True,
+                )
+        return checked
 
     def _poll_livescore_pending_results(
         self, pending_matches: list[dict[str, Any]]
@@ -1159,6 +1273,7 @@ class RealFootballCollector:
                 match.setdefault("id", game_id)
                 normalized = self._normalize_match(match)
                 if normalized.get("status") == "FINISHED":
+                    normalized = self._attach_external_context(normalized)
                     if process_finished(normalized):
                         processed += 1
                 elif (
@@ -1208,8 +1323,10 @@ class RealFootballCollector:
             match.update(detail)
             match.setdefault("id", game_id)
             normalized = self._normalize_match(match)
-            if normalized.get("status") == "FINISHED" and process_finished(normalized):
-                processed += 1
+            if normalized.get("status") == "FINISHED":
+                normalized = self._attach_external_context(normalized)
+                if process_finished(normalized):
+                    processed += 1
         if not self._football_features_enabled:
             return processed
         processed += self._poll_livescore_pending_results(pending_matches)
@@ -1227,11 +1344,11 @@ class RealFootballCollector:
             ValueError,
         ) as exc:
             logger.warning("Flux 1xBet indisponible : %s", exc)
-            return (
-                self._poll_unlisted_pending_results(set())
-                if self._football_features_enabled
-                else 0
-            )
+            if not self._football_features_enabled:
+                return 0
+            processed = self._poll_unlisted_pending_results(set())
+            self._poll_pending_card_var_results()
+            return processed
 
         # Compteurs de diagnostic pour comprendre le filtrage
         total_raw = len(payload) if isinstance(payload, list) else 1
@@ -1348,6 +1465,7 @@ class RealFootballCollector:
                 processed += 1
         if self._football_features_enabled:
             processed += self._poll_unlisted_pending_results(active_game_ids)
+            self._poll_pending_card_var_results()
         return processed
 
     async def run(self) -> None:

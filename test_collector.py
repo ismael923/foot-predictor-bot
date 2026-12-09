@@ -88,6 +88,115 @@ class MatchHistoryRepositoryTests(unittest.TestCase):
 
         self.assertEqual(status, "WON")
 
+    def test_card_and_var_tickets_settle_from_verified_api_football_events(self):
+        game_id = "cards-var-settlement"
+        match = {
+            "game_id": game_id,
+            "team1": "Home",
+            "team2": "Away",
+            "status": "PRE-MATCH",
+        }
+        decisions = (
+            ("yellow-cards:match:over:2.5", "Cartons jaunes : Plus de 2.5", 9, 2.5),
+            ("yellow-cards:team1:under:1.5", "Cartons jaunes Home : Moins de 1.5", 12, 1.5),
+            ("var:yes", "VAR : Oui", 180, None),
+            ("var:no", "VAR : Non", 181, None),
+        )
+        for market_key, label, event_type, threshold in decisions:
+            decision = {
+                "market_key": market_key,
+                "label": label,
+                "group_id": 901,
+                "event_type": event_type,
+                "threshold": threshold,
+                "odds": 1.9,
+                "confidence_pct": 65.0,
+            }
+            self.assertTrue(self.repository.reserve_sent_prediction(match, decision))
+            self.repository.mark_prediction_sent(
+                game_id, "PRE-MATCH", market_key
+            )
+
+        self.assertEqual(
+            self.repository.settle_sent_predictions(
+                {
+                    "game_id": game_id,
+                    "status": "FINISHED",
+                    "score1": 1,
+                    "score2": 0,
+                    "external_context": {
+                        "api_football": {
+                            "yellow_cards_verified": True,
+                            "yellow_cards": {"team1": 1, "team2": 2},
+                            "var_verified": True,
+                            "var_intervention": True,
+                        }
+                    },
+                }
+            ),
+            4,
+        )
+        with closing(sqlite3.connect(self.database)) as connection:
+            statuses = connection.execute(
+                """
+                SELECT market_key, prediction_status
+                FROM sent_predictions
+                WHERE game_id = ?
+                ORDER BY market_key
+                """,
+                (game_id,),
+            ).fetchall()
+
+        self.assertEqual(
+            statuses,
+            [
+                ("var:no", "LOST"),
+                ("var:yes", "WON"),
+                ("yellow-cards:match:over:2.5", "WON"),
+                ("yellow-cards:team1:under:1.5", "WON"),
+            ],
+        )
+
+    def test_card_and_var_tickets_remain_pending_without_verified_results(self):
+        game_id = "cards-var-unverified"
+        match = {
+            "game_id": game_id,
+            "team1": "Home",
+            "team2": "Away",
+            "status": "PRE-MATCH",
+        }
+        decision = {
+            "market_key": "yellow-cards:match:over:2.5",
+            "label": "Cartons jaunes : Plus de 2.5",
+            "group_id": 901,
+            "event_type": 9,
+            "threshold": 2.5,
+            "odds": 1.9,
+            "confidence_pct": 65.0,
+        }
+        self.assertTrue(self.repository.reserve_sent_prediction(match, decision))
+        self.repository.mark_prediction_sent(
+            game_id, "PRE-MATCH", decision["market_key"]
+        )
+
+        self.assertEqual(
+            self.repository.settle_sent_predictions(
+                {
+                    "game_id": game_id,
+                    "status": "FINISHED",
+                    "score1": 1,
+                    "score2": 0,
+                }
+            ),
+            0,
+        )
+        with closing(sqlite3.connect(self.database)) as connection:
+            status = connection.execute(
+                "SELECT prediction_status FROM sent_predictions WHERE game_id = ?",
+                (game_id,),
+            ).fetchone()[0]
+        self.assertEqual(status, "PENDING")
+
     def test_group_19_btts_uses_market_identity_not_sudden_death_codes(self):
         selections = (
             ("btts:180:Oui", 180, "Les deux équipes marquent : Oui", 1, 1),
@@ -389,6 +498,42 @@ class MatchHistoryRepositoryTests(unittest.TestCase):
 
         self.assertEqual([match["game_id"] for match in matches], ["422"])
         self.assertEqual(matches[0]["team1"], "Live Home")
+
+    def test_lists_finished_matches_with_pending_card_or_var_predictions(self):
+        game_id = "finished-card-pending"
+        prematch = {
+            "game_id": game_id,
+            "team1": "Finished Home",
+            "team2": "Finished Away",
+            "status": "PRE-MATCH",
+        }
+        decision = {
+            "market_key": "yellow-cards:match:over:3.5",
+            "label": "Cartons jaunes : Plus de 3.5",
+            "group_id": 901,
+            "event_type": 9,
+            "threshold": 3.5,
+            "odds": 1.9,
+            "confidence_pct": 65.0,
+        }
+        self.assertTrue(self.repository.reserve_sent_prediction(prematch, decision))
+        self.repository.mark_prediction_sent(
+            game_id, "PRE-MATCH", decision["market_key"]
+        )
+        self._record(
+            {
+                **prematch,
+                "status": "FINISHED",
+                "score1": 2,
+                "score2": 1,
+            }
+        )
+
+        pending = self.repository.get_pending_card_var_matches()
+
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["game_id"], game_id)
+        self.assertEqual((pending[0]["score1"], pending[0]["score2"]), (2, 1))
 
     def test_reconciles_reversed_livescore_teams_and_preserves_known_final_score(self):
         self._record(

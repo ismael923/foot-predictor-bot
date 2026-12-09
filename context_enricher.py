@@ -190,59 +190,204 @@ class MultiSportContextEnricher:
         team2 = str(match.get("team2") or "").strip()
         if not team1 or not team2:
             return None
-        cache_key = f"apifb:{team1.casefold()}:{team2.casefold()}"
-        cached = self._get_cached(cache_key)
-        if cached is not None:
-            return cached
-
         start_ts = match.get("startTs", match.get("start_ts"))
         try:
-            date_str = datetime.fromtimestamp(float(start_ts), tz=timezone.utc).strftime("%Y-%m-%d")
+            date_str = datetime.fromtimestamp(
+                float(start_ts), tz=timezone.utc
+            ).strftime("%Y-%m-%d")
         except (TypeError, ValueError, OSError, OverflowError):
             date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        cache_key = (
+            f"apifb:{date_str}:{team1.casefold()}:{team2.casefold()}"
+        )
+        is_finished = (
+            str(match.get("status") or "").upper() == "FINISHED"
+            or match.get("is_finished") is True
+        )
+        cached = self._get_cached(cache_key)
+        if cached is not None and (
+            not is_finished or cached.get("events_verified") is True
+        ):
+            return cached
 
         headers = {"x-apisports-key": self._api_football_key}
         try:
-            resp = self._session.get(
-                f"{self._api_football_base}/fixtures",
-                params={"date": date_str},
-                headers=headers,
-                timeout=8,
-            )
-            if resp.status_code != 200:
-                return None
-            fixtures = (resp.json() or {}).get("response") or []
-            matched_fixture = None
-            for fx in fixtures:
-                teams = fx.get("teams") or {}
-                h_name = str((teams.get("home") or {}).get("name") or "")
-                a_name = str((teams.get("away") or {}).get("name") or "")
-                if (
-                    team_names_match(team1, h_name) and team_names_match(team2, a_name)
-                ) or (
-                    team_names_match(team1, a_name) and team_names_match(team2, h_name)
-                ):
-                    matched_fixture = fx
-                    break
-            if not matched_fixture:
-                return None
-            fixture_id = (matched_fixture.get("fixture") or {}).get("id")
-            injuries_resp = self._session.get(
-                f"{self._api_football_base}/injuries",
-                params={"fixture": fixture_id},
-                headers=headers,
-                timeout=8,
-            )
-            injuries = (
-                (injuries_resp.json() or {}).get("response") or []
-                if injuries_resp.status_code == 200
-                else []
-            )
-            result = {
-                "source": "API-Football",
-                "fixture_id": fixture_id,
-                "injuries": injuries[:12],
-            }
+            if cached is not None and cached.get("fixture_id") is not None:
+                result = dict(cached)
+                fixture_id = cached["fixture_id"]
+                matched_fixture = None
+            else:
+                resp = self._session.get(
+                    f"{self._api_football_base}/fixtures",
+                    params={"date": date_str},
+                    headers=headers,
+                    timeout=8,
+                )
+                if resp.status_code != 200:
+                    return None
+                fixtures = (resp.json() or {}).get("response") or []
+                matched_fixture = None
+                for fx in fixtures:
+                    teams = fx.get("teams") or {}
+                    h_name = str((teams.get("home") or {}).get("name") or "")
+                    a_name = str((teams.get("away") or {}).get("name") or "")
+                    if (
+                        team_names_match(team1, h_name)
+                        and team_names_match(team2, a_name)
+                    ) or (
+                        team_names_match(team1, a_name)
+                        and team_names_match(team2, h_name)
+                    ):
+                        matched_fixture = fx
+                        break
+                if not matched_fixture:
+                    return None
+                fixture_id = (matched_fixture.get("fixture") or {}).get("id")
+                if fixture_id is None:
+                    return None
+                injuries_resp = self._session.get(
+                    f"{self._api_football_base}/injuries",
+                    params={"fixture": fixture_id},
+                    headers=headers,
+                    timeout=8,
+                )
+                injuries = (
+                    (injuries_resp.json() or {}).get("response") or []
+                    if injuries_resp.status_code == 200
+                    else []
+                )
+                api_teams = matched_fixture.get("teams") or {}
+                home_team = api_teams.get("home") or {}
+                away_team = api_teams.get("away") or {}
+                home_name = str(home_team.get("name") or "")
+                away_name = str(away_team.get("name") or "")
+                team1_is_home = (
+                    True
+                    if team_names_match(team1, home_name)
+                    else False
+                    if team_names_match(team1, away_name)
+                    else None
+                )
+                result = {
+                    "source": "API-Football",
+                    "fixture_id": fixture_id,
+                    "injuries": injuries[:12],
+                    "home_team_id": home_team.get("id"),
+                    "away_team_id": away_team.get("id"),
+                    "team1_is_home": team1_is_home,
+                }
+
+            if is_finished:
+                events_resp = self._session.get(
+                    f"{self._api_football_base}/fixtures/events",
+                    params={"fixture": fixture_id},
+                    headers=headers,
+                    timeout=8,
+                )
+                if events_resp.status_code == 200:
+                    events = (events_resp.json() or {}).get("response")
+                    if isinstance(events, list):
+                        home_id = result.get("home_team_id")
+                        away_id = result.get("away_team_id")
+                        team1_is_home = result.get("team1_is_home")
+                        if (
+                            home_id is None
+                            or away_id is None
+                            or team1_is_home is None
+                        ):
+                            fixture_resp = self._session.get(
+                                f"{self._api_football_base}/fixtures",
+                                params={"id": fixture_id},
+                                headers=headers,
+                                timeout=8,
+                            )
+                            if fixture_resp.status_code == 200:
+                                fixture_rows = (
+                                    (fixture_resp.json() or {}).get("response")
+                                    or []
+                                )
+                                if fixture_rows:
+                                    api_teams = (
+                                        fixture_rows[0].get("teams") or {}
+                                    )
+                                    home_team = api_teams.get("home") or {}
+                                    away_team = api_teams.get("away") or {}
+                                    home_id = home_team.get("id")
+                                    away_id = away_team.get("id")
+                                    home_name = str(home_team.get("name") or "")
+                                    away_name = str(away_team.get("name") or "")
+                                    if team_names_match(team1, home_name):
+                                        team1_is_home = True
+                                    elif team_names_match(team1, away_name):
+                                        team1_is_home = False
+
+                        yellow_cards = {"team1": 0, "team2": 0}
+                        var_intervention = False
+                        has_unmapped_yellow_card = False
+                        yellow_cards_verified = True
+                        var_verified = True
+                        for item in events:
+                            if not isinstance(item, Mapping):
+                                continue
+                            event_time = item.get("time")
+                            elapsed = (
+                                event_time.get("elapsed")
+                                if isinstance(event_time, Mapping)
+                                else None
+                            )
+                            try:
+                                elapsed_minute = int(elapsed)
+                            except (TypeError, ValueError):
+                                elapsed_minute = None
+                            event_type = str(item.get("type") or "").casefold()
+                            detail = str(item.get("detail") or "").casefold()
+                            is_yellow_card = (
+                                event_type == "card" and "yellow" in detail
+                            )
+                            if event_type == "var":
+                                if elapsed_minute is None:
+                                    var_verified = False
+                                elif elapsed_minute <= 90:
+                                    var_intervention = True
+                            if not is_yellow_card:
+                                continue
+                            if elapsed_minute is None:
+                                yellow_cards_verified = False
+                                continue
+                            if elapsed_minute > 90:
+                                continue
+                            team = item.get("team")
+                            team_id = (
+                                team.get("id")
+                                if isinstance(team, Mapping)
+                                else None
+                            )
+                            if (
+                                home_id is None
+                                or away_id is None
+                                or team1_is_home is None
+                                or team_id not in (home_id, away_id)
+                            ):
+                                has_unmapped_yellow_card = True
+                                continue
+                            is_team1 = (
+                                team_id == home_id
+                                if team1_is_home
+                                else team_id == away_id
+                            )
+                            yellow_cards["team1" if is_team1 else "team2"] += 1
+                        result.update(
+                            {
+                                "events_verified": True,
+                                "yellow_cards_verified": (
+                                    yellow_cards_verified
+                                    and not has_unmapped_yellow_card
+                                ),
+                                "yellow_cards": yellow_cards,
+                                "var_verified": var_verified,
+                                "var_intervention": var_intervention,
+                            }
+                        )
             return self._set_cached(cache_key, result)
         except Exception as exc:
             logger.debug("API-Football indisponible: %s", exc)

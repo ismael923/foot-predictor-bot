@@ -1323,6 +1323,75 @@ class TerminatAITests(unittest.TestCase):
         )
         self.assertTrue(brain._is_settleable_regulation_market(model_quote))
 
+    def test_card_and_var_markets_require_supported_settlement_keys(self):
+        brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
+        for market_key, event_type, threshold in (
+            ("yellow-cards:match:over:4.5", 9, 4.5),
+            ("yellow-cards:team1:under:2.5", 12, 2.5),
+            ("var:yes", 180, None),
+            ("var:no", 181, None),
+        ):
+            quote = MarketQuote(
+                market_key,
+                market_key,
+                901,
+                event_type,
+                1.9,
+                threshold,
+            )
+            self.assertTrue(brain._is_settleable_regulation_market(quote))
+
+        unsupported = MarketQuote(
+            "yellow-cards:team3:over:4.5",
+            "Unsupported cards scope",
+            901,
+            9,
+            1.9,
+            4.5,
+        )
+        self.assertFalse(brain._is_settleable_regulation_market(unsupported))
+
+    def test_card_probability_uses_recent_samples_and_handles_push_lines(self):
+        brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
+        match = {
+            "match_statistics": {
+                "recent_form": {
+                    "sample_matches": {"team1": 5, "team2": 4},
+                    "team1": {"yellow_cards": 2.0},
+                    "team2": {"yellow_cards": 2.5},
+                }
+            }
+        }
+        over = MarketQuote(
+            "yellow-cards:match:over:4.5",
+            "Over 4.5",
+            901,
+            9,
+            1.9,
+            4.5,
+        )
+        under_integer = MarketQuote(
+            "yellow-cards:team1:under:2",
+            "Under 2",
+            901,
+            12,
+            1.9,
+            2.0,
+        )
+
+        over_probability = brain._yellow_card_probability(match, over)
+        under_probability = brain._yellow_card_probability(
+            match, under_integer
+        )
+
+        self.assertIsNotNone(over_probability)
+        self.assertGreater(over_probability, 0)
+        self.assertLess(over_probability, 1)
+        self.assertIsNotNone(under_probability)
+        self.assertGreater(under_probability, 0)
+        self.assertLess(under_probability, 1)
+        self.assertIsNone(brain._yellow_card_probability({}, over))
+
     def test_model_ou_probability_drives_the_25_market_candidate(self):
         brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
         analysis = GameAnalysis(

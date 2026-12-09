@@ -1007,6 +1007,48 @@ class MatchHistoryRepository:
             for row in rows
         ]
 
+    def get_pending_card_var_matches(
+        self, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("La limite des matchs à régler doit être positive")
+        with closing(self._connect(self.db_path, timeout=5)) as connection:
+            rows = connection.execute(
+                """
+                SELECT m.game_id, m.team1, m.team2, m.current_score1,
+                       m.current_score2, m.start_ts, m.sport_id, m.sport_name
+                FROM matches_history AS m
+                WHERE UPPER(m.status) = 'FINISHED'
+                  AND EXISTS (
+                    SELECT 1
+                    FROM sent_predictions AS p
+                    WHERE p.game_id = m.game_id
+                      AND p.delivery_status = 'SENT'
+                      AND p.prediction_status = 'PENDING'
+                      AND (
+                        p.market_key LIKE 'yellow-cards:%'
+                        OR p.market_key IN ('var:yes', 'var:no')
+                      )
+                  )
+                ORDER BY m.updated_at DESC, m.game_id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "game_id": row[0],
+                "team1": row[1],
+                "team2": row[2],
+                "score1": row[3],
+                "score2": row[4],
+                "start_ts": row[5],
+                "sport_id": row[6],
+                "sport_name": row[7],
+            }
+            for row in rows
+        ]
+
     def record_livescore_event(
         self, event: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -1974,6 +2016,24 @@ class MatchHistoryRepository:
         game_id = match.get("game_id", match.get("gameId", match.get("id")))
         if score1 is None or score2 is None or game_id is None:
             raise ValueError("Score final invalide pour le règlement du ticket")
+        external_context = match.get("external_context")
+        api_context = (
+            external_context.get("api_football")
+            if isinstance(external_context, Mapping)
+            else None
+        )
+        yellow_cards = (
+            api_context.get("yellow_cards")
+            if isinstance(api_context, Mapping)
+            and api_context.get("yellow_cards_verified") is True
+            else None
+        )
+        var_intervention = (
+            api_context.get("var_intervention")
+            if isinstance(api_context, Mapping)
+            and api_context.get("var_verified") is True
+            else None
+        )
 
         with closing(self._connect(self.db_path, timeout=5)) as connection, connection:
             predictions = connection.execute(
@@ -1985,7 +2045,7 @@ class MatchHistoryRepository:
                 """,
                 (str(game_id),),
             ).fetchall()
-            updates = [
+            settlement_updates = [
                 (
                     self._prediction_result(
                         group_id,
@@ -1995,6 +2055,8 @@ class MatchHistoryRepository:
                         score2,
                         market_key=market_key,
                         market_label=market_label,
+                        yellow_cards=yellow_cards,
+                        var_intervention=var_intervention,
                     ),
                     score1,
                     score2,
@@ -2008,6 +2070,11 @@ class MatchHistoryRepository:
                     event_type,
                     threshold,
                 ) in predictions
+            ]
+            updates = [
+                update
+                for update in settlement_updates
+                if update[0] is not None
             ]
             connection.executemany(
                 """
@@ -2027,7 +2094,7 @@ class MatchHistoryRepository:
                 """,
                 (str(game_id),),
             ).fetchall()
-            groq_updates = [
+            groq_settlement_updates = [
                 (
                     self._prediction_result(
                         group_id,
@@ -2036,6 +2103,8 @@ class MatchHistoryRepository:
                         score1,
                         score2,
                         market_key=market_key,
+                        yellow_cards=yellow_cards,
+                        var_intervention=var_intervention,
                     ),
                     score1,
                     score2,
@@ -2050,6 +2119,11 @@ class MatchHistoryRepository:
                     event_type,
                     threshold,
                 ) in groq_predictions
+            ]
+            groq_updates = [
+                update
+                for update in groq_settlement_updates
+                if update[0] is not None
             ]
             connection.executemany(
                 """
@@ -2071,7 +2145,47 @@ class MatchHistoryRepository:
         score2: int,
         market_key: str | None = None,
         market_label: str | None = None,
-    ) -> str:
+        yellow_cards: Mapping[str, Any] | None = None,
+        var_intervention: bool | None = None,
+    ) -> str | None:
+        normalized_key = (market_key or "").casefold()
+        if normalized_key.startswith("yellow-cards:"):
+            if not isinstance(yellow_cards, Mapping):
+                return None
+            parts = normalized_key.split(":")
+            if len(parts) != 4 or parts[1] not in {"match", "team1", "team2"}:
+                return None
+            if parts[2] not in {"over", "under"}:
+                return None
+            try:
+                line = float(parts[3])
+            except ValueError:
+                return None
+            if not math.isfinite(line) or line < 0:
+                return None
+            if parts[1] == "match":
+                card_count = _history_int(yellow_cards.get("team1"))
+                second_team_count = _history_int(yellow_cards.get("team2"))
+                if card_count is None or second_team_count is None:
+                    return None
+                card_count += second_team_count
+            else:
+                card_count = _history_int(yellow_cards.get(parts[1]))
+                if card_count is None:
+                    return None
+            if card_count == line:
+                return "VOID"
+            won = card_count > line if parts[2] == "over" else card_count < line
+            return "WON" if won else "LOST"
+        if normalized_key in {"var:yes", "var:no"}:
+            if not isinstance(var_intervention, bool):
+                return None
+            predicted_intervention = normalized_key == "var:yes"
+            return (
+                "WON"
+                if var_intervention == predicted_intervention
+                else "LOST"
+            )
         if group_id == 1:
             won = {
                 1: score1 > score2,

@@ -525,6 +525,12 @@ def _market_family(market: Any) -> str | None:
     if not isinstance(market, Mapping):
         return None
 
+    market_key = str(market.get("market_key") or market.get("key") or "")
+    if market_key.startswith("yellow-cards:"):
+        return "Cartons jaunes"
+    if market_key.startswith("var:"):
+        return "VAR Oui/Non"
+
     market_type = market.get("market_type")
     if isinstance(market_type, str) and market_type.strip():
         return market_type.strip()
@@ -567,6 +573,143 @@ def _yes_no_outcome(event: Mapping[str, Any], index: int) -> str:
     return "Oui" if index == 0 else "Non"
 
 
+def _api_football_fixture_available(match: Mapping[str, Any]) -> bool:
+    external_context = match.get("external_context")
+    api_context = (
+        external_context.get("api_football")
+        if isinstance(external_context, Mapping)
+        else None
+    )
+    return (
+        isinstance(api_context, Mapping)
+        and api_context.get("fixture_id") is not None
+    )
+
+
+def _is_card_var_label(group_label: str, event_label: str) -> bool:
+    text = _normalize_market_text(f"{group_label} {event_label}")
+    return bool(
+        re.search(
+            r"\bvar\b|video assistant referee|yellow cards?|cartons? jaunes?|"
+            r"red cards?|cartons? rouges?",
+            text,
+        )
+    )
+
+
+def _extract_card_var_quote(
+    match: Mapping[str, Any],
+    group_id: int | None,
+    event_type: int | None,
+    threshold: float | None,
+    odds: float,
+    is_center: bool,
+    group_label: str,
+    event_label: str,
+) -> MarketQuote | None:
+    """Reconnaît seulement les marchés de cartons/VAR réglables par API-Football."""
+    status = str(match.get("status") or "").upper()
+    if (
+        _detect_match_sport(match) != "football"
+        or status != "PRE-MATCH"
+        or not _api_football_fixture_available(match)
+    ):
+        return None
+
+    text = _normalize_market_text(f"{group_label} {event_label}")
+    if re.search(r"\bvar\b|video assistant referee", text):
+        words = set(re.findall(r"[a-z]+", _normalize_market_text(event_label)))
+        if words.intersection({"yes", "oui"}):
+            outcome = "yes"
+        elif words.intersection({"no", "non"}):
+            outcome = "no"
+        elif event_type in (180, 2210):
+            outcome = "yes"
+        elif event_type in (181, 2211):
+            outcome = "no"
+        else:
+            return None
+        outcome_label = "Oui" if outcome == "yes" else "Non"
+        return MarketQuote(
+            key=f"var:{outcome}",
+            label=f"VAR : {outcome_label}",
+            group_id=group_id or 0,
+            event_type=180 if outcome == "yes" else 181,
+            odds=odds,
+            is_center=is_center,
+            group_label="Intervention VAR",
+            outcome_label=outcome_label,
+        )
+
+    if not re.search(r"\byellow cards?\b|\bcartons? jaunes?\b", text):
+        return None
+    if re.search(r"\bred cards?\b|\bcartons? rouges?\b", text):
+        return None
+    if threshold is None:
+        return None
+
+    team1_name = _normalize_market_text(str(match.get("team1") or ""))
+    team2_name = _normalize_market_text(str(match.get("team2") or ""))
+    mentions_team1 = bool(team1_name and team1_name in text)
+    mentions_team2 = bool(team2_name and team2_name in text)
+    team_number: int | None = None
+    if event_type in (11, 12) or group_id == 15:
+        team_number = 1
+    elif event_type in (13, 14) or group_id == 62:
+        team_number = 2
+    elif mentions_team1 != mentions_team2:
+        team_number = 1 if mentions_team1 else 2
+
+    is_over = event_type in (9, 11, 13)
+    is_under = event_type in (10, 12, 14)
+    if not is_over and not is_under:
+        if re.search(r"\b(over|plus de|superieur|more)\b", text):
+            is_over = True
+        elif re.search(r"\b(under|moins de|inferieur|less)\b", text):
+            is_under = True
+    if not is_over and not is_under:
+        return None
+
+    side = "over" if is_over else "under"
+    if team_number == 1:
+        normalized_type = 11 if is_over else 12
+        scope = "team1"
+        team_name = str(match.get("team1") or "Équipe 1")
+        label = f"Total cartons jaunes {team_name}"
+    elif team_number == 2:
+        normalized_type = 13 if is_over else 14
+        scope = "team2"
+        team_name = str(match.get("team2") or "Équipe 2")
+        label = f"Total cartons jaunes {team_name}"
+    else:
+        normalized_type = 9 if is_over else 10
+        scope = "match"
+        label = "Total cartons jaunes du match"
+    side_label = "Plus de" if is_over else "Moins de"
+    return MarketQuote(
+        key=f"yellow-cards:{scope}:{side}:{threshold:g}",
+        label=f"{label} : {side_label} {threshold:g}",
+        group_id=group_id or 0,
+        event_type=normalized_type,
+        odds=odds,
+        threshold=threshold,
+        is_center=is_center,
+        group_label=label,
+        outcome_label=side_label,
+    )
+
+
+def _keep_complete_var_markets(markets: list[MarketQuote]) -> list[MarketQuote]:
+    var_outcomes = {
+        quote.outcome_label.casefold()
+        for quote in markets
+        if quote.key.startswith("var:")
+    }
+    if {"oui", "non"} <= var_outcomes:
+        return markets
+    return [quote for quote in markets if not quote.key.startswith("var:")]
+
+
 def _is_blocked_or_unreadable(event: Mapping[str, Any]) -> bool:
     if event.get("blocked") is True:
         return True
@@ -576,8 +719,15 @@ def _is_blocked_or_unreadable(event: Mapping[str, Any]) -> bool:
 
 def _unique_market_keys(markets: list[MarketQuote]) -> list[MarketQuote]:
     occurrences: dict[str, int] = {}
+    seen_card_var_markets: set[str] = set()
     unique_markets = []
     for market in markets:
+        if market.key.startswith(("yellow-cards:", "var:")):
+            if market.key in seen_card_var_markets:
+                continue
+            seen_card_var_markets.add(market.key)
+            unique_markets.append(market)
+            continue
         occurrences[market.key] = occurrences.get(market.key, 0) + 1
         if occurrences[market.key] > 1:
             market = replace(
@@ -766,6 +916,22 @@ def _extract_markets(
                 numeric_extra_penalties_outcome = (
                     "Oui" if event_type == 2210 else "Non"
                 )
+
+            special_market = _extract_card_var_quote(
+                match,
+                group_id,
+                event_type,
+                threshold,
+                odds,
+                is_center,
+                group_label,
+                event_label,
+            )
+            if special_market is not None:
+                markets.append(special_market)
+                continue
+            if _is_card_var_label(group_label, event_label):
+                continue
 
             if is_labeled_extra_penalties or numeric_extra_penalties_outcome:
                 if numeric_extra_penalties_outcome is not None:
@@ -1075,7 +1241,7 @@ def _extract_markets(
                         outcome_label=outcome_label,
                     )
                 )
-    return _unique_market_keys(markets)
+    return _keep_complete_var_markets(_unique_market_keys(markets))
 
 
 def _extract_flat_markets(match: Mapping[str, Any]) -> list[MarketQuote]:
@@ -1102,6 +1268,21 @@ def _extract_flat_markets(match: Mapping[str, Any]) -> list[MarketQuote]:
         threshold = _event_threshold(event)
         group_label = _market_text(event.get("group", {})) if isinstance(event.get("group"), Mapping) else ""
         event_label = _market_text(event).strip()
+        special_market = _extract_card_var_quote(
+            match,
+            group_id,
+            event_type,
+            threshold,
+            odds,
+            event.get("isCenter") is True,
+            group_label,
+            event_label,
+        )
+        if special_market is not None:
+            markets.append(special_market)
+            continue
+        if _is_card_var_label(group_label, event_label):
+            continue
         if group_id in (77, 776, 1094):
             continue
         if group_id == 19 and event_type in (11273, 11274):
@@ -1176,7 +1357,7 @@ def _extract_flat_markets(match: Mapping[str, Any]) -> list[MarketQuote]:
                 ),
             )
         )
-    return _unique_market_keys(markets)
+    return _keep_complete_var_markets(_unique_market_keys(markets))
 
 
 def _live_score(match: Mapping[str, Any]) -> tuple[bool, tuple[int, int] | None]:
@@ -4383,6 +4564,13 @@ class GameEventProcessor:
         if self._history_repository is None:
             return []
         return self._history_repository.get_unsettled_matches(limit)
+
+    def get_pending_card_var_matches(
+        self, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        if self._history_repository is None:
+            return []
+        return self._history_repository.get_pending_card_var_matches(limit)
 
     def process_finished_game_event(self, data: Mapping[str, Any]) -> bool:
         if not isinstance(data, Mapping):

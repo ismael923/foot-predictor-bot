@@ -802,6 +802,50 @@ class RealFootballCollectorTests(unittest.TestCase):
         )
         self.assertIs(result["external_context"], context)
 
+    def test_retries_finished_card_var_results_when_api_events_become_available(self):
+        processor = Mock()
+        processor.get_pending_card_var_matches.return_value = [
+            {
+                "game_id": "finished-cards",
+                "team1": "Home",
+                "team2": "Away",
+                "score1": 1,
+                "score2": 0,
+                "start_ts": 1_798_761_600,
+                "sport_id": 1,
+                "sport_name": "Football",
+            }
+        ]
+        collector = RealFootballCollector(
+            "https://1xbet.sn/service-api/main-line-feed/v3/games1x2",
+            processor=processor,
+            expected_sport_id="1",
+        )
+        context = {
+            "fixture_id": 1234,
+            "events_verified": True,
+            "yellow_cards_verified": True,
+            "yellow_cards": {"team1": 2, "team2": 1},
+            "var_verified": True,
+            "var_intervention": True,
+        }
+        collector._context_enricher = Mock()
+        collector._context_enricher.build_football_api_context.return_value = (
+            context
+        )
+
+        with patch.dict("os.environ", {"API_FOOTBALL_KEY": "test-key"}):
+            checked = collector._poll_pending_card_var_results()
+
+        self.assertEqual(checked, 1)
+        finished_match = processor.process_finished_game_event.call_args.args[0]
+        self.assertEqual(finished_match["game_id"], "finished-cards")
+        self.assertEqual(
+            finished_match["external_context"]["api_football"],
+            context,
+        )
+        self.assertEqual(finished_match["scores"]["scoreOpp1"], 1)
+
     def test_nonfootball_poll_passes_context_into_analysis(self):
         processor = Mock()
         collector = RealFootballCollector(
