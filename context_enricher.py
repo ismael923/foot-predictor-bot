@@ -206,7 +206,17 @@ class MultiSportContextEnricher:
         )
         cached = self._get_cached(cache_key)
         if cached is not None and (
-            not is_finished or cached.get("events_verified") is True
+            not is_finished
+            or (
+                cached.get("events_verified") is True
+                and isinstance(
+                    cached.get("fixture_statistics_verified"), Mapping
+                )
+                and all(
+                    cached["fixture_statistics_verified"].get(metric) is True
+                    for metric in ("corners", "fouls")
+                )
+            )
         ):
             return cached
 
@@ -388,6 +398,119 @@ class MultiSportContextEnricher:
                                 "var_intervention": var_intervention,
                             }
                         )
+                statistics_verified = {"corners": False, "fouls": False}
+                fixture_statistics = {
+                    "corners": {"team1": None, "team2": None},
+                    "fouls": {"team1": None, "team2": None},
+                }
+                statistics_resp = self._session.get(
+                    f"{self._api_football_base}/fixtures/statistics",
+                    params={"fixture": fixture_id},
+                    headers=headers,
+                    timeout=8,
+                )
+                if statistics_resp.status_code == 200:
+                    statistics_rows = (
+                        (statistics_resp.json() or {}).get("response")
+                    )
+                    if isinstance(statistics_rows, list):
+                        home_id = result.get("home_team_id")
+                        away_id = result.get("away_team_id")
+                        team1_is_home = result.get("team1_is_home")
+                        if (
+                            home_id is None
+                            or away_id is None
+                            or team1_is_home is None
+                        ):
+                            fixture_resp = self._session.get(
+                                f"{self._api_football_base}/fixtures",
+                                params={"id": fixture_id},
+                                headers=headers,
+                                timeout=8,
+                            )
+                            if fixture_resp.status_code == 200:
+                                fixture_rows = (
+                                    (fixture_resp.json() or {}).get("response")
+                                    or []
+                                )
+                                if fixture_rows:
+                                    api_teams = (
+                                        fixture_rows[0].get("teams") or {}
+                                    )
+                                    home_team = api_teams.get("home") or {}
+                                    away_team = api_teams.get("away") or {}
+                                    home_id = home_team.get("id")
+                                    away_id = away_team.get("id")
+                                    home_name = str(home_team.get("name") or "")
+                                    away_name = str(away_team.get("name") or "")
+                                    if team_names_match(team1, home_name):
+                                        team1_is_home = True
+                                    elif team_names_match(team1, away_name):
+                                        team1_is_home = False
+
+                        team_statistics: dict[Any, dict[str, int]] = {}
+                        for row in statistics_rows:
+                            if not isinstance(row, Mapping):
+                                continue
+                            team = row.get("team")
+                            team_id = (
+                                team.get("id")
+                                if isinstance(team, Mapping)
+                                else None
+                            )
+                            raw_statistics = row.get("statistics")
+                            if team_id is None or not isinstance(
+                                raw_statistics, list
+                            ):
+                                continue
+                            parsed_statistics: dict[str, int] = {}
+                            for item in raw_statistics:
+                                if not isinstance(item, Mapping):
+                                    continue
+                                stat_name = str(item.get("type") or "").casefold()
+                                metric = {
+                                    "corner kicks": "corners",
+                                    "corners": "corners",
+                                    "fouls": "fouls",
+                                }.get(stat_name)
+                                value = _safe_float(item.get("value"))
+                                if (
+                                    metric is not None
+                                    and value is not None
+                                    and value >= 0
+                                    and value.is_integer()
+                                ):
+                                    parsed_statistics[metric] = int(value)
+                            team_statistics[team_id] = parsed_statistics
+
+                        if (
+                            home_id is not None
+                            and away_id is not None
+                            and team1_is_home is not None
+                        ):
+                            team1_id = home_id if team1_is_home else away_id
+                            team2_id = away_id if team1_is_home else home_id
+                            for metric in ("corners", "fouls"):
+                                team1_value = team_statistics.get(
+                                    team1_id, {}
+                                ).get(metric)
+                                team2_value = team_statistics.get(
+                                    team2_id, {}
+                                ).get(metric)
+                                fixture_statistics[metric] = {
+                                    "team1": team1_value,
+                                    "team2": team2_value,
+                                }
+                                statistics_verified[metric] = (
+                                    team1_value is not None
+                                    and team2_value is not None
+                                )
+                result.update(
+                    {
+                        "fixture_statistics": fixture_statistics,
+                        "fixture_statistics_verified": statistics_verified,
+                    }
+                )
             return self._set_cached(cache_key, result)
         except Exception as exc:
             logger.debug("API-Football indisponible: %s", exc)

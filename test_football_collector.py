@@ -824,6 +824,10 @@ class RealFootballCollectorTests(unittest.TestCase):
         context = {
             "fixture_id": 1234,
             "events_verified": True,
+            "fixture_statistics_verified": {
+                "corners": True,
+                "fouls": True,
+            },
             "yellow_cards_verified": True,
             "yellow_cards": {"team1": 2, "team2": 1},
             "var_verified": True,

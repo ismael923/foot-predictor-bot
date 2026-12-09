@@ -1392,6 +1392,42 @@ class TerminatAITests(unittest.TestCase):
         self.assertLess(under_probability, 1)
         self.assertIsNone(brain._yellow_card_probability({}, over))
 
+    def test_corner_and_foul_market_eligibility_uses_recent_team_averages(self):
+        brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
+        match = {
+            "match_statistics": {
+                "recent_form": {
+                    "sample_matches": {"team1": 5, "team2": 4},
+                    "team1": {"corners": 4.5, "fouls": 12.0},
+                    "team2": {"corners": 5.5, "fouls": 15.0},
+                }
+            }
+        }
+        quotes = (
+            MarketQuote("corners:match:over:9.5", "Corners over", 901, 9, 1.9, 9.5),
+            MarketQuote("corners:team1:under:4.5", "Team corners under", 901, 12, 1.9, 4.5),
+            MarketQuote("fouls:team2:over:14.5", "Team fouls over", 901, 13, 1.9, 14.5),
+        )
+
+        for quote in quotes:
+            with self.subTest(market_key=quote.key):
+                self.assertTrue(brain._is_settleable_regulation_market(quote))
+                probability = brain._stat_market_probability(match, quote)
+                self.assertIsNotNone(probability)
+                self.assertGreater(probability, 0)
+                self.assertLess(probability, 1)
+
+        self.assertIsNone(
+            brain._stat_market_probability(
+                {"match_statistics": {"recent_form": {
+                    "sample_matches": {"team1": 2, "team2": 4},
+                    "team1": {"corners": 4.5},
+                    "team2": {"corners": 5.5},
+                }}},
+                quotes[0],
+            )
+        )
+
     def test_model_ou_probability_drives_the_25_market_candidate(self):
         brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
         analysis = GameAnalysis(

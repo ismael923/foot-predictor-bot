@@ -1027,6 +1027,8 @@ class MatchHistoryRepository:
                       AND p.prediction_status = 'PENDING'
                       AND (
                         p.market_key LIKE 'yellow-cards:%'
+                        OR p.market_key LIKE 'corners:%'
+                        OR p.market_key LIKE 'fouls:%'
                         OR p.market_key IN ('var:yes', 'var:no')
                       )
                   )
@@ -2034,6 +2036,16 @@ class MatchHistoryRepository:
             and api_context.get("var_verified") is True
             else None
         )
+        fixture_statistics = (
+            api_context.get("fixture_statistics")
+            if isinstance(api_context, Mapping)
+            else None
+        )
+        fixture_statistics_verified = (
+            api_context.get("fixture_statistics_verified")
+            if isinstance(api_context, Mapping)
+            else None
+        )
 
         with closing(self._connect(self.db_path, timeout=5)) as connection, connection:
             predictions = connection.execute(
@@ -2057,6 +2069,8 @@ class MatchHistoryRepository:
                         market_label=market_label,
                         yellow_cards=yellow_cards,
                         var_intervention=var_intervention,
+                        fixture_statistics=fixture_statistics,
+                        fixture_statistics_verified=fixture_statistics_verified,
                     ),
                     score1,
                     score2,
@@ -2105,6 +2119,8 @@ class MatchHistoryRepository:
                         market_key=market_key,
                         yellow_cards=yellow_cards,
                         var_intervention=var_intervention,
+                        fixture_statistics=fixture_statistics,
+                        fixture_statistics_verified=fixture_statistics_verified,
                     ),
                     score1,
                     score2,
@@ -2147,6 +2163,8 @@ class MatchHistoryRepository:
         market_label: str | None = None,
         yellow_cards: Mapping[str, Any] | None = None,
         var_intervention: bool | None = None,
+        fixture_statistics: Mapping[str, Any] | None = None,
+        fixture_statistics_verified: Mapping[str, Any] | None = None,
     ) -> str | None:
         normalized_key = (market_key or "").casefold()
         if normalized_key.startswith("yellow-cards:"):
@@ -2176,6 +2194,42 @@ class MatchHistoryRepository:
             if card_count == line:
                 return "VOID"
             won = card_count > line if parts[2] == "over" else card_count < line
+            return "WON" if won else "LOST"
+        if normalized_key.startswith(("corners:", "fouls:")):
+            parts = normalized_key.split(":")
+            metric = parts[0]
+            if (
+                len(parts) != 4
+                or parts[1] not in {"match", "team1", "team2"}
+                or parts[2] not in {"over", "under"}
+                or not isinstance(fixture_statistics, Mapping)
+                or not isinstance(fixture_statistics_verified, Mapping)
+                or fixture_statistics_verified.get(metric) is not True
+            ):
+                return None
+            try:
+                line = float(parts[3])
+            except ValueError:
+                return None
+            if not math.isfinite(line) or line < 0:
+                return None
+            metric_statistics = fixture_statistics.get(metric)
+            if not isinstance(metric_statistics, Mapping):
+                return None
+            first_count = _history_int(metric_statistics.get("team1"))
+            second_count = _history_int(metric_statistics.get("team2"))
+            if first_count is None or second_count is None:
+                return None
+            count = (
+                first_count + second_count
+                if parts[1] == "match"
+                else first_count
+                if parts[1] == "team1"
+                else second_count
+            )
+            if count == line:
+                return "VOID"
+            won = count > line if parts[2] == "over" else count < line
             return "WON" if won else "LOST"
         if normalized_key in {"var:yes", "var:no"}:
             if not isinstance(var_intervention, bool):

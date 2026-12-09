@@ -51,6 +51,25 @@ class MultiSportContextEnricherTests(unittest.TestCase):
                 {"type": "Var", "time": {"elapsed": 94}},
             ]
         }
+        statistics_response = Mock(status_code=200)
+        statistics_response.json.return_value = {
+            "response": [
+                {
+                    "team": {"id": 10, "name": "Paris FC"},
+                    "statistics": [
+                        {"type": "Corner Kicks", "value": 6},
+                        {"type": "Fouls", "value": 11},
+                    ],
+                },
+                {
+                    "team": {"id": 20, "name": "Marseille"},
+                    "statistics": [
+                        {"type": "Corner Kicks", "value": 9},
+                        {"type": "Fouls", "value": 13},
+                    ],
+                },
+            ]
+        }
 
         with patch.dict(os.environ, {"API_FOOTBALL_KEY": "test-key"}):
             enricher = MultiSportContextEnricher()
@@ -59,6 +78,7 @@ class MultiSportContextEnricherTests(unittest.TestCase):
                 fixture_response,
                 injuries_response,
                 events_response,
+                statistics_response,
             ]
         )
 
@@ -78,6 +98,17 @@ class MultiSportContextEnricherTests(unittest.TestCase):
         self.assertTrue(context["yellow_cards_verified"])
         self.assertTrue(context["var_verified"])
         self.assertTrue(context["var_intervention"])
+        self.assertEqual(
+            context["fixture_statistics"],
+            {
+                "corners": {"team1": 9, "team2": 6},
+                "fouls": {"team1": 13, "team2": 11},
+            },
+        )
+        self.assertEqual(
+            context["fixture_statistics_verified"],
+            {"corners": True, "fouls": True},
+        )
 
     def test_api_football_without_a_key_is_disabled(self):
         with patch.dict(os.environ, {}, clear=True):

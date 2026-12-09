@@ -528,6 +528,10 @@ def _market_family(market: Any) -> str | None:
     market_key = str(market.get("market_key") or market.get("key") or "")
     if market_key.startswith("yellow-cards:"):
         return "Cartons jaunes"
+    if market_key.startswith("corners:"):
+        return "Corners"
+    if market_key.startswith("fouls:"):
+        return "Fautes"
     if market_key.startswith("var:"):
         return "VAR Oui/Non"
 
@@ -586,18 +590,19 @@ def _api_football_fixture_available(match: Mapping[str, Any]) -> bool:
     )
 
 
-def _is_card_var_label(group_label: str, event_label: str) -> bool:
+def _is_stat_market_label(group_label: str, event_label: str) -> bool:
     text = _normalize_market_text(f"{group_label} {event_label}")
     return bool(
         re.search(
             r"\bvar\b|video assistant referee|yellow cards?|cartons? jaunes?|"
-            r"red cards?|cartons? rouges?",
+            r"red cards?|cartons? rouges?|\bcorners?\b|corner kicks?|"
+            r"\bfouls?\b|\bfautes?\b",
             text,
         )
     )
 
 
-def _extract_card_var_quote(
+def _extract_stat_market_quote(
     match: Mapping[str, Any],
     group_id: int | None,
     event_type: int | None,
@@ -607,7 +612,7 @@ def _extract_card_var_quote(
     group_label: str,
     event_label: str,
 ) -> MarketQuote | None:
-    """Reconnaît seulement les marchés de cartons/VAR réglables par API-Football."""
+    """Reconnaît les marchés statistiques réglables par API-Football."""
     status = str(match.get("status") or "").upper()
     if (
         _detect_match_sport(match) != "football"
@@ -641,9 +646,18 @@ def _extract_card_var_quote(
             outcome_label=outcome_label,
         )
 
-    if not re.search(r"\byellow cards?\b|\bcartons? jaunes?\b", text):
-        return None
-    if re.search(r"\bred cards?\b|\bcartons? rouges?\b", text):
+    if re.search(r"\byellow cards?\b|\bcartons? jaunes?\b", text):
+        if re.search(r"\bred cards?\b|\bcartons? rouges?\b", text):
+            return None
+        metric = "yellow-cards"
+        metric_label = "cartons jaunes"
+    elif re.search(r"\bcorner kicks?\b|\bcorners?\b", text):
+        metric = "corners"
+        metric_label = "corners"
+    elif re.search(r"\bfouls?\b|\bfautes?\b", text):
+        metric = "fouls"
+        metric_label = "fautes"
+    else:
         return None
     if threshold is None:
         return None
@@ -653,12 +667,16 @@ def _extract_card_var_quote(
     mentions_team1 = bool(team1_name and team1_name in text)
     mentions_team2 = bool(team2_name and team2_name in text)
     team_number: int | None = None
-    if event_type in (11, 12) or group_id == 15:
+    if event_type in (11, 12):
         team_number = 1
-    elif event_type in (13, 14) or group_id == 62:
+    elif event_type in (13, 14):
         team_number = 2
     elif mentions_team1 != mentions_team2:
         team_number = 1 if mentions_team1 else 2
+    elif re.search(r"\b(team|equipe)\s*1\b|\bhome\b|\bdomicile\b", text):
+        team_number = 1
+    elif re.search(r"\b(team|equipe)\s*2\b|\baway\b|\bexterieur\b", text):
+        team_number = 2
 
     is_over = event_type in (9, 11, 13)
     is_under = event_type in (10, 12, 14)
@@ -675,19 +693,19 @@ def _extract_card_var_quote(
         normalized_type = 11 if is_over else 12
         scope = "team1"
         team_name = str(match.get("team1") or "Équipe 1")
-        label = f"Total cartons jaunes {team_name}"
+        label = f"Total {metric_label} {team_name}"
     elif team_number == 2:
         normalized_type = 13 if is_over else 14
         scope = "team2"
         team_name = str(match.get("team2") or "Équipe 2")
-        label = f"Total cartons jaunes {team_name}"
+        label = f"Total {metric_label} {team_name}"
     else:
         normalized_type = 9 if is_over else 10
         scope = "match"
-        label = "Total cartons jaunes du match"
+        label = f"Total {metric_label} du match"
     side_label = "Plus de" if is_over else "Moins de"
     return MarketQuote(
-        key=f"yellow-cards:{scope}:{side}:{threshold:g}",
+        key=f"{metric}:{scope}:{side}:{threshold:g}",
         label=f"{label} : {side_label} {threshold:g}",
         group_id=group_id or 0,
         event_type=normalized_type,
@@ -719,13 +737,15 @@ def _is_blocked_or_unreadable(event: Mapping[str, Any]) -> bool:
 
 def _unique_market_keys(markets: list[MarketQuote]) -> list[MarketQuote]:
     occurrences: dict[str, int] = {}
-    seen_card_var_markets: set[str] = set()
+    seen_stat_markets: set[str] = set()
     unique_markets = []
     for market in markets:
-        if market.key.startswith(("yellow-cards:", "var:")):
-            if market.key in seen_card_var_markets:
+        if market.key.startswith(
+            ("yellow-cards:", "corners:", "fouls:", "var:")
+        ):
+            if market.key in seen_stat_markets:
                 continue
-            seen_card_var_markets.add(market.key)
+            seen_stat_markets.add(market.key)
             unique_markets.append(market)
             continue
         occurrences[market.key] = occurrences.get(market.key, 0) + 1
@@ -917,7 +937,7 @@ def _extract_markets(
                     "Oui" if event_type == 2210 else "Non"
                 )
 
-            special_market = _extract_card_var_quote(
+            special_market = _extract_stat_market_quote(
                 match,
                 group_id,
                 event_type,
@@ -930,7 +950,7 @@ def _extract_markets(
             if special_market is not None:
                 markets.append(special_market)
                 continue
-            if _is_card_var_label(group_label, event_label):
+            if _is_stat_market_label(group_label, event_label):
                 continue
 
             if is_labeled_extra_penalties or numeric_extra_penalties_outcome:
@@ -1268,7 +1288,7 @@ def _extract_flat_markets(match: Mapping[str, Any]) -> list[MarketQuote]:
         threshold = _event_threshold(event)
         group_label = _market_text(event.get("group", {})) if isinstance(event.get("group"), Mapping) else ""
         event_label = _market_text(event).strip()
-        special_market = _extract_card_var_quote(
+        special_market = _extract_stat_market_quote(
             match,
             group_id,
             event_type,
@@ -1281,7 +1301,7 @@ def _extract_flat_markets(match: Mapping[str, Any]) -> list[MarketQuote]:
         if special_market is not None:
             markets.append(special_market)
             continue
-        if _is_card_var_label(group_label, event_label):
+        if _is_stat_market_label(group_label, event_label):
             continue
         if group_id in (77, 776, 1094):
             continue

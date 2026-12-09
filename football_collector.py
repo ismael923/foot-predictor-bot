@@ -1078,9 +1078,23 @@ class RealFootballCollector:
                     exc_info=True,
                 )
                 continue
+            statistics_verified = (
+                api_context.get("fixture_statistics_verified")
+                if isinstance(api_context, Mapping)
+                else None
+            )
+            has_verified_statistics = isinstance(
+                statistics_verified, Mapping
+            ) and any(
+                statistics_verified.get(metric) is True
+                for metric in ("corners", "fouls")
+            )
             if (
                 not isinstance(api_context, Mapping)
-                or api_context.get("events_verified") is not True
+                or (
+                    api_context.get("events_verified") is not True
+                    and not has_verified_statistics
+                )
             ):
                 continue
             match.update(

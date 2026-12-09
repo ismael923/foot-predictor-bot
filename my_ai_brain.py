@@ -143,6 +143,10 @@ def _market_rotation_family(group_id, market_key=None, market_label=None):
         return "Pénalités supplémentaires"
     if key.startswith("yellow-cards:"):
         return "Cartons jaunes"
+    if key.startswith("corners:"):
+        return "Corners"
+    if key.startswith("fouls:"):
+        return "Fautes"
     if key.startswith("var:"):
         return "VAR"
     return {
@@ -2309,18 +2313,28 @@ class TerminatAI:
     @staticmethod
     def _is_settleable_regulation_market(quote):
         market_key = str(getattr(quote, "key", "")).casefold()
-        if market_key.startswith("yellow-cards:"):
+        if market_key.startswith(
+            ("yellow-cards:", "corners:", "fouls:")
+        ):
             parts = market_key.split(":")
             key_threshold = _number(parts[3]) if len(parts) == 4 else None
             threshold = _number(getattr(quote, "threshold", None))
+            expected_event_types = {
+                "match": (9, 10),
+                "team1": (11, 12),
+                "team2": (13, 14),
+            }
             return (
                 len(parts) == 4
+                and parts[0] in {"yellow-cards", "corners", "fouls"}
                 and parts[1] in {"match", "team1", "team2"}
                 and parts[2] in {"over", "under"}
                 and key_threshold is not None
                 and key_threshold >= 0
                 and threshold is not None
                 and threshold >= 0
+                and threshold <= 100
+                and quote.event_type in expected_event_types[parts[1]]
                 and TerminatAI._has_standard_line(threshold)
             )
         if market_key in {"var:yes", "var:no"}:
@@ -2385,8 +2399,16 @@ class TerminatAI:
 
     @staticmethod
     def _yellow_card_probability(match, quote):
+        return TerminatAI._stat_market_probability(match, quote)
+
+    @staticmethod
+    def _stat_market_probability(match, quote):
         parts = str(getattr(quote, "key", "")).casefold().split(":")
-        if len(parts) != 4 or parts[0] != "yellow-cards":
+        if len(parts) != 4 or parts[0] not in {
+            "yellow-cards",
+            "corners",
+            "fouls",
+        }:
             return None
         statistics = match.get("match_statistics")
         recent_form = (
@@ -2408,9 +2430,14 @@ class TerminatAI:
         team2 = recent_form.get("team2")
         if not isinstance(team1, Mapping) or not isinstance(team2, Mapping):
             return None
-        average1 = _number(team1.get("yellow_cards"))
-        average2 = _number(team2.get("yellow_cards"))
-        if average1 is None or average2 is None or min(average1, average2) < 0:
+        average1 = _number(team1.get(parts[0].replace("-", "_")))
+        average2 = _number(team2.get(parts[0].replace("-", "_")))
+        if (
+            average1 is None
+            or average2 is None
+            or min(average1, average2) < 0
+            or max(average1, average2) > 100
+        ):
             return None
         if parts[1] == "team1":
             expected_cards = average1
@@ -2421,7 +2448,7 @@ class TerminatAI:
         else:
             return None
         line = _number(quote.threshold)
-        if line is None or line < 0:
+        if line is None or line < 0 or line > 100:
             return None
 
         upper_limit = int(math.floor(line))
@@ -3364,10 +3391,12 @@ class TerminatAI:
         # Cotes soeurs (même marché, même ligne) : nécessaires pour dévigoriser.
         def _quote_cohort_key(q):
             market_key = str(getattr(q, "key", "")).casefold()
-            if market_key.startswith("yellow-cards:"):
+            if market_key.startswith(
+                ("yellow-cards:", "corners:", "fouls:")
+            ):
                 parts = market_key.split(":")
                 if len(parts) == 4:
-                    return ("yellow-cards", parts[1], _number(q.threshold))
+                    return (parts[0], parts[1], _number(q.threshold))
             if market_key in {"var:yes", "var:no"}:
                 return ("var", None)
             if self._is_extra_penalties_market(q):
@@ -3486,13 +3515,15 @@ class TerminatAI:
         fav_odds = min((getattr(m, "odds", 99.0) for m in winner_markets), default=None) if winner_markets else None
         for index, (quote, probability) in enumerate(zip(quotes, calibrated)):
             is_yellow_cards = quote.key.startswith("yellow-cards:")
+            is_corners_or_fouls = quote.key.startswith(("corners:", "fouls:"))
+            is_stat_market = is_yellow_cards or is_corners_or_fouls
             is_var_market = quote.key.startswith("var:")
-            card_probability = (
-                self._yellow_card_probability(parsed_game, quote)
-                if is_yellow_cards
+            stat_probability = (
+                self._stat_market_probability(parsed_game, quote)
+                if is_stat_market
                 else None
             )
-            if is_yellow_cards and card_probability is None:
+            if is_stat_market and stat_probability is None:
                 continue
             model_probability = (
                 model_ou_probabilities.get(quote.event_type)
@@ -3526,14 +3557,14 @@ class TerminatAI:
                 if average_goals is None or average_goals < 4.2:
                     continue
 
-            if is_yellow_cards or is_var_market:
+            if is_stat_market or is_var_market:
                 historical_probability, historical_count = None, 0
             else:
                 historical_probability, historical_count = self._matchup_probability(
                     quote, matchup, team1, team2
                 )
-            if card_probability is not None:
-                probability = card_probability
+            if stat_probability is not None:
+                probability = stat_probability
             elif model_probability is not None:
                 probability = model_probability
             else:
@@ -3564,7 +3595,7 @@ class TerminatAI:
             market_probability = market_baseline[index]
             if (
                 _compute_contextual_adjustment is not None
-                and not is_yellow_cards
+                and not is_stat_market
                 and not is_var_market
             ):
                 ctx_adj, _ = _compute_contextual_adjustment(
@@ -3582,7 +3613,7 @@ class TerminatAI:
                     )
                 )
             value = probability * quote.odds
-            if is_yellow_cards or is_var_market:
+            if is_stat_market or is_var_market:
                 label = str(quote.label)
             elif is_extra_penalties:
                 outcome = quote.outcome_label or quote.label
@@ -3880,6 +3911,10 @@ class TerminatAI:
                     "market_type": (
                         "Cartons jaunes"
                         if is_yellow_cards
+                        else "Corners"
+                        if quote.key.startswith("corners:")
+                        else "Fautes"
+                        if quote.key.startswith("fouls:")
                         else "VAR Oui/Non"
                         if is_var_market
                         else "Pénalités supplémentaires"
@@ -3939,6 +3974,8 @@ class TerminatAI:
                 "Total équipe",
                 "Total buts",
                 "Cartons jaunes",
+                "Corners",
+                "Fautes",
                 "VAR Oui/Non",
                 "Pénalités supplémentaires",
                 "Les deux équipes marquent",

@@ -962,6 +962,48 @@ class GameEventProcessorTests(unittest.TestCase):
                         {"type": 181, "name": "Non", "cf": 2.1},
                     ]],
                 },
+                {
+                    "groupId": 904,
+                    "name": "Total corners du match",
+                    "events": [[
+                        {
+                            "type": 9,
+                            "parameter": 9.5,
+                            "name": "Plus de 9.5",
+                            "cf": 1.85,
+                        },
+                        {
+                            "type": 10,
+                            "parameter": 9.5,
+                            "name": "Moins de 9.5",
+                            "cf": 1.95,
+                        },
+                    ]],
+                },
+                {
+                    "groupId": 905,
+                    "name": "Corners Home",
+                    "events": [[
+                        {
+                            "type": 11,
+                            "parameter": 4.5,
+                            "name": "Plus de 4.5",
+                            "cf": 1.8,
+                        }
+                    ]],
+                },
+                {
+                    "groupId": 906,
+                    "name": "Fautes Away",
+                    "events": [[
+                        {
+                            "type": 14,
+                            "parameter": 12.5,
+                            "name": "Moins de 12.5",
+                            "cf": 2.0,
+                        }
+                    ]],
+                },
             ]
         )
 
@@ -973,13 +1015,19 @@ class GameEventProcessorTests(unittest.TestCase):
         self.assertIn("yellow-cards:team1:over:1.5", markets)
         self.assertIn("var:yes", markets)
         self.assertIn("var:no", markets)
+        self.assertIn("corners:match:over:9.5", markets)
+        self.assertIn("corners:match:under:9.5", markets)
+        self.assertIn("corners:team1:over:4.5", markets)
+        self.assertIn("fouls:team2:under:12.5", markets)
         self.assertEqual(markets["var:yes"].odds, 1.7)
 
         payload.pop("external_context")
         unavailable_quotes = telegram_bot._extract_markets(payload)
         self.assertFalse(
             any(
-                quote.key.startswith(("yellow-cards:", "var:"))
+                quote.key.startswith(
+                    ("yellow-cards:", "corners:", "fouls:", "var:")
+                )
                 for quote in unavailable_quotes
             )
         )

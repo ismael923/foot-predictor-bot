@@ -197,6 +197,45 @@ class MatchHistoryRepositoryTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual(status, "PENDING")
 
+    def test_corner_and_foul_totals_settle_from_verified_fixture_statistics(self):
+        statistics = {
+            "corners": {"team1": 5, "team2": 6},
+            "fouls": {"team1": 10, "team2": 15},
+        }
+        verified = {"corners": True, "fouls": True}
+        cases = (
+            ("corners:match:over:9.5", "WON"),
+            ("corners:team1:over:5", "VOID"),
+            ("corners:team2:under:5.5", "LOST"),
+            ("fouls:match:over:24.5", "WON"),
+            ("fouls:team2:under:14", "LOST"),
+        )
+        for market_key, expected in cases:
+            result = MatchHistoryRepository._prediction_result(
+                901,
+                9,
+                None,
+                1,
+                0,
+                market_key=market_key,
+                fixture_statistics=statistics,
+                fixture_statistics_verified=verified,
+            )
+            self.assertEqual(result, expected, market_key)
+
+        self.assertIsNone(
+            MatchHistoryRepository._prediction_result(
+                901,
+                9,
+                None,
+                1,
+                0,
+                market_key="corners:match:over:9.5",
+                fixture_statistics=statistics,
+                fixture_statistics_verified={"corners": False, "fouls": True},
+            )
+        )
+
     def test_group_19_btts_uses_market_identity_not_sudden_death_codes(self):
         selections = (
             ("btts:180:Oui", 180, "Les deux équipes marquent : Oui", 1, 1),
@@ -519,6 +558,20 @@ class MatchHistoryRepositoryTests(unittest.TestCase):
         self.assertTrue(self.repository.reserve_sent_prediction(prematch, decision))
         self.repository.mark_prediction_sent(
             game_id, "PRE-MATCH", decision["market_key"]
+        )
+        corner_decision = {
+            **decision,
+            "market_key": "corners:match:over:9.5",
+            "label": "Corners : Plus de 9.5",
+            "group_id": 901,
+            "event_type": 9,
+            "threshold": 9.5,
+        }
+        self.assertTrue(
+            self.repository.reserve_sent_prediction(prematch, corner_decision)
+        )
+        self.repository.mark_prediction_sent(
+            game_id, "PRE-MATCH", corner_decision["market_key"]
         )
         self._record(
             {
