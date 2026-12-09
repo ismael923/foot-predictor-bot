@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
@@ -129,6 +130,9 @@ def game_event(
     score: tuple[int, int] = (0, 0),
     exact_scores: list[tuple[int, int, float]] | None = None,
 ) -> dict:
+    start_ts = datetime.now(timezone.utc) + timedelta(hours=2)
+    if live:
+        start_ts -= timedelta(hours=3)
     if exact_scores is None:
         exact_scores = [(4, 3, odds)]
     outcomes = [[], []]
@@ -147,6 +151,7 @@ def game_event(
         )
     return {
         "id": game_id,
+        "startTs": int(start_ts.timestamp()),
         "nonStarted": not live,
         "statusLineStr": "Début dans 2 minutes",
         "timer": {"timeRun": live, "timeSec": time_sec},
@@ -193,6 +198,9 @@ def flat_match(
 ) -> dict:
     return {
         "id": game_id,
+        "startTs": int(
+            (datetime.now(timezone.utc) + timedelta(hours=2)).timestamp()
+        ),
         "opponent1": {"fullName": "Équipe locale"},
         "opponent2": {"fullName": "Équipe visiteuse"},
         "scores": {
@@ -267,7 +275,7 @@ class OddsSignalTrackerTests(unittest.TestCase):
         )
         self.assertEqual(
             [command["command"] for command in request["json"]["commands"]],
-            ["pause", "resume", "status", "stats", "ai"],
+            ["start", "status", "stats", "ai", "pause", "resume"],
         )
 
     def test_get_updates_uses_telegram_long_poll_and_offset(self):
@@ -358,6 +366,392 @@ class OddsSignalTrackerTests(unittest.TestCase):
 
 
 class GameEventProcessorTests(unittest.TestCase):
+    def test_match_start_timestamp_accepts_iso_and_millisecond_values(self):
+        kickoff = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+        expected = int(kickoff.timestamp())
+
+        self.assertEqual(
+            telegram_bot._match_start_timestamp({"startTs": kickoff.isoformat()}),
+            expected,
+        )
+        self.assertEqual(
+            telegram_bot._match_start_timestamp({"startTs": expected * 1000}),
+            expected,
+        )
+        self.assertIsNone(
+            telegram_bot._match_start_timestamp({"startTs": "invalid"})
+        )
+
+    def test_football_ou_model_uses_only_prematch_football_25_line(self):
+        model = unittest.mock.Mock()
+        model.predict.return_value = {
+            "status": "ok",
+            "over_25_probability": 0.7,
+            "under_25_probability": 0.3,
+        }
+        processor = GameEventProcessor(football_ou_model=model)
+        event = flat_match(5000, over_odds=1.9)
+        event["_sport_id"] = "1"
+        event["opponent1"] = {"fullName": "Arsenal"}
+        event["opponent2"] = {"fullName": "Chelsea"}
+        match = parse_game_event(event)
+
+        prediction = processor._predict_football_ou(
+            match,
+            analyze_game_event(match),
+            "PRE-MATCH",
+        )
+
+        self.assertEqual(prediction["status"], "ok")
+        model.predict.assert_called_once()
+        self.assertEqual(model.predict.call_args.kwargs["over_odds"], 1.9)
+        self.assertEqual(model.predict.call_args.kwargs["under_odds"], 1.8)
+        self.assertEqual(model.predict.call_args.kwargs["home_team"], "Arsenal")
+
+        model.reset_mock()
+        event["_sport_id"] = "3"
+        other_sport_match = parse_game_event(event)
+        self.assertIsNone(
+            processor._predict_football_ou(
+                other_sport_match,
+                analyze_game_event(other_sport_match),
+                "PRE-MATCH",
+            )
+        )
+        model.predict.assert_not_called()
+
+    def test_game_event_review_receives_model_prediction(self):
+        model = unittest.mock.Mock()
+        model.predict.return_value = {
+            "status": "ok",
+            "over_25_probability": 0.7,
+            "under_25_probability": 0.3,
+        }
+        history_repository = unittest.mock.Mock()
+        history_repository.get_reserved_predictions.return_value = []
+        history_repository.get_recent_sent_markets.return_value = []
+        processor = GameEventProcessor(
+            football_ou_model=model,
+            history_repository=history_repository,
+        )
+        review = {
+            "approved": False,
+            "reason": "Aucun marché qualifié",
+            "evaluated_markets": [],
+        }
+        processor._review_prediction = unittest.mock.Mock(return_value=review)
+        event = game_event(5003, odds=9.0)
+        event["_sport_id"] = "1"
+        event["liga"] = {"name": "Ligue des champions de l'UEFA"}
+        event["external_context"] = {
+            "league_name": "Ligue des champions de l'UEFA",
+            "weather": {
+                "conditions": "Ensoleillé",
+                "temperature_c": 12.0,
+                "precipitation_probability_pct": 2.0,
+                "wind_kmh": 1.1,
+            },
+            "teams": {
+                "team1": {
+                    "standing": {"rank": 24},
+                    "injuries": [{"name": "Joueur absent"}],
+                },
+                "team2": {"standing": {"rank": 33}, "injuries": []},
+            },
+        }
+        event["match_statistics"] = {
+            "recent_form": {
+                "team1": {"goals": 2.0, "yellow_cards": 3.0},
+                "team2": {"goals": 1.0, "yellow_cards": 3.0},
+            }
+        }
+        event["opponent1"] = {"fullName": "Villarreal"}
+        event["opponent2"] = {"fullName": "Sabah Baku"}
+        event["eventGroups"].append(
+            {
+                "groupId": 17,
+                "events": [
+                    [
+                        {"type": 9, "parameter": 2.5, "cf": 1.9},
+                        {"type": 10, "parameter": 2.5, "cf": 1.9},
+                    ]
+                ],
+            }
+        )
+
+        with patch("telegram_bot.log_rejected_match_report") as rejected_report:
+            processor.process_game_event(event)
+
+        model.predict.assert_called_once()
+        saved_review = rejected_report.call_args.args[1]
+        self.assertEqual(
+            saved_review["football_ou_prediction"]["over_25_probability"],
+            0.7,
+        )
+        prediction_match = processor._review_prediction.call_args.args[0]
+        self.assertEqual(
+            prediction_match["football_ou_prediction"]["over_25_probability"],
+            0.7,
+        )
+        prediction_analysis = processor._review_prediction.call_args.args[1]
+        self.assertTrue(
+            any(quote.is_model_ou for quote in prediction_analysis.regulation_markets)
+        )
+        persisted_review = history_repository.record_ai_analysis.call_args.args[1]
+        self.assertIn(
+            "• Compétition : Ligue des champions de l'UEFA",
+            persisted_review["dashboard_context_lines"],
+        )
+        self.assertTrue(
+            any("Forme/Bilan : Villarreal (#24) vs Sabah Baku (#33)" in line
+                for line in persisted_review["dashboard_context_lines"])
+        )
+        self.assertTrue(
+            any("Absences : Villarreal : Joueur absent" in line
+                for line in persisted_review["dashboard_context_lines"])
+        )
+        self.assertTrue(
+            any("Météo : Ensoleillé" in line for line in persisted_review["dashboard_context_lines"])
+        )
+        self.assertTrue(
+            any("Moy. buts récents" in line for line in persisted_review["dashboard_context_lines"])
+        )
+        self.assertTrue(
+            any("Cartons jaunes/match : 3.0 vs 3.0" in line
+                for line in persisted_review["dashboard_context_lines"])
+        )
+
+    def test_telegram_message_shows_model_probability_as_indicative(self):
+        message = format_prediction_message(
+            {
+                "game_id": 5001,
+                "status": "PRE-MATCH",
+                "startTs": int(
+                    (datetime.now(timezone.utc) + timedelta(hours=2)).timestamp()
+                ),
+                "team1": "Arsenal",
+                "team2": "Chelsea",
+            },
+            GameAnalysis(exact_scores=(), balanced_total=None),
+            ai_review={
+                "football_ou_prediction": {
+                    "status": "ok",
+                    "over_25_probability": 0.7,
+                    "under_25_probability": 0.3,
+                }
+            },
+        )
+
+        self.assertIn("MODÈLE FOOTBALL · OVER/UNDER 2.5", message)
+        self.assertIn("Plus de 2,5 : 70.0%", message)
+        self.assertIn("indépendante des filtres de ticket", message)
+
+    def test_telegram_message_keeps_model_25_decision_as_a_ticket(self):
+        message = format_prediction_message(
+            {
+                "game_id": 5004,
+                "status": "PRE-MATCH",
+                "startTs": int(
+                    (datetime.now(timezone.utc) + timedelta(hours=2)).timestamp()
+                ),
+                "team1": "Arsenal",
+                "team2": "Chelsea",
+            },
+            GameAnalysis(exact_scores=(), balanced_total=None),
+            ai_review={
+                "approved": True,
+                "decision": {
+                    "market_key": "total:9:2.5",
+                    "label": "Total : Plus de 2.5 buts",
+                    "group_id": 17,
+                    "event_type": 9,
+                    "threshold": 2.5,
+                    "model_ou": True,
+                    "odds": 1.9,
+                    "confidence_pct": 65.0,
+                },
+                "football_ou_prediction": {
+                    "status": "ok",
+                    "over_25_probability": 0.7,
+                    "under_25_probability": 0.3,
+                },
+            },
+        )
+
+        self.assertIn("Total : Plus de 2.5 buts", message)
+        self.assertNotIn("Aucun pari fiable validé", message)
+
+    def test_rejected_report_includes_the_independent_model_forecast(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            report_path = Path(temp_dir) / "rejected.txt"
+            log_path = Path(temp_dir) / "rejected.log"
+
+            telegram_bot.log_rejected_match_report(
+                {
+                    "game_id": 5002,
+                    "status": "PRE-MATCH",
+                    "team1": "Arsenal",
+                    "team2": "Chelsea",
+                },
+                {
+                    "reason": "Aucun marché qualifié",
+                    "football_ou_prediction": {
+                        "status": "ok",
+                        "over_25_probability": 0.7,
+                        "under_25_probability": 0.3,
+                    },
+                },
+                report_path=report_path,
+                log_path=log_path,
+            )
+
+            report = report_path.read_text(encoding="utf-8")
+
+        self.assertIn("Prévision indépendante du modèle O/U 2.5", report)
+        self.assertIn("Over 70.0% / Under 30.0%", report)
+
+    def test_azure_analysis_receives_match_facts_and_is_added_to_telegram(self):
+        generator = unittest.mock.Mock(return_value="Forme & risques vérifiés.")
+        processor = GameEventProcessor(ai_analysis_generator=generator)
+        match = {
+            "game_id": 5001,
+            "status": "PRE-MATCH",
+            "sport_name": "Football",
+            "startTs": 1763402400,
+            "liga": {"name": "Premier League"},
+            "team1": "Arsenal",
+            "team2": "Chelsea",
+            "external_context": {
+                "teams": {
+                    "team1": {"record": "8-1-2", "recent_matches": [{"outcome": "W"}]},
+                    "team2": {"record": "5-3-3", "injuries": [{"name": "Joueur absent"}]},
+                }
+            },
+            "match_statistics": {
+                "head_to_head": {"matches_played": 4},
+                "recent_form": {"team1": {"goals": 2.1}},
+            },
+        }
+        analysis = GameAnalysis(
+            exact_scores=(),
+            balanced_total=None,
+            market_probabilities=(
+                MarketProbability(
+                    group_id=1,
+                    event_type=1,
+                    label="Arsenal gagne",
+                    odds=1.6,
+                    probability_pct=62.5,
+                ),
+            ),
+        )
+        review = {
+            "approved": True,
+            "decision": {
+                "label": "Arsenal gagne",
+                "odds": 1.6,
+                "confidence_pct": 70.0,
+            },
+            "football_ou_prediction": {
+                "status": "ok",
+                "over_25_probability": 0.7,
+                "under_25_probability": 0.3,
+                "model_features": {"elo_diff": 60.0},
+            },
+            "matchup": {
+                "team1": {"matches": 5, "win_rate_pct": 80.0},
+                "h2h": {"matches_played": 4},
+            },
+        }
+
+        message = processor._format_prediction(
+            match, analysis, review, SignalReport(())
+        )
+
+        data = generator.call_args.args[0]
+        self.assertEqual(data["competition"], "Premier League")
+        self.assertEqual(data["compétition"], "Premier League")
+        self.assertEqual(data["date"], 1763402400)
+        self.assertEqual(data["domicile"]["name"], "Arsenal")
+        self.assertEqual(data["exterieur"]["name"], "Chelsea")
+        self.assertEqual(data["forme_récente"]["domicile"], [{"outcome": "W"}])
+        self.assertEqual(
+            data["absences_connues"]["exterieur"],
+            [{"name": "Joueur absent"}],
+        )
+        self.assertIn("recent_form", data["statistiques_clés"])
+        self.assertEqual(data["équipes"]["team1"]["contexte_externe"]["record"], "8-1-2")
+        self.assertEqual(data["confrontations_directes"]["matches_played"], 4)
+        self.assertEqual(
+            data["probabilités_calculées"][0]["probabilité_calculée_pct"],
+            62.5,
+        )
+        self.assertEqual(
+            data["prévision_modèle_ou_football"]["over_25_probability"],
+            0.7,
+        )
+        self.assertIn("Forme &amp; risques vérifiés.", message)
+
+    def test_prediction_window_accepts_only_future_matches_today_and_tomorrow_utc(self):
+        now = datetime(2026, 1, 1, 23, 30, tzinfo=timezone.utc)
+
+        def match_at(kickoff: datetime, status: str = "PRE-MATCH") -> dict:
+            return {
+                "status": status,
+                "startTs": int(kickoff.timestamp()),
+            }
+
+        self.assertTrue(
+            telegram_bot._is_upcoming_prediction_match(
+                match_at(datetime(2026, 1, 1, 23, 59, tzinfo=timezone.utc)),
+                now,
+            )
+        )
+        self.assertTrue(
+            telegram_bot._is_upcoming_prediction_match(
+                match_at(datetime(2026, 1, 2, 23, 59, tzinfo=timezone.utc)),
+                now,
+            )
+        )
+        self.assertFalse(
+            telegram_bot._is_upcoming_prediction_match(
+                match_at(datetime(2026, 1, 3, 0, 0, tzinfo=timezone.utc)),
+                now,
+            )
+        )
+        self.assertFalse(
+            telegram_bot._is_upcoming_prediction_match(
+                match_at(datetime(2026, 1, 1, 23, 29, tzinfo=timezone.utc)),
+                now,
+            )
+        )
+        self.assertFalse(
+            telegram_bot._is_upcoming_prediction_match(
+                match_at(
+                    datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc),
+                    status="LIVE",
+                ),
+                now,
+            )
+        )
+        self.assertFalse(
+            telegram_bot._is_upcoming_prediction_match({"status": "PRE-MATCH"}, now)
+        )
+
+    def test_process_game_event_does_not_predict_for_a_past_kickoff(self):
+        sender = unittest.mock.Mock()
+        brain = approving_ai()
+        processor = GameEventProcessor(sender=sender, ai_brain=brain)
+        event = game_event(2300, odds=9.0)
+        event["startTs"] = int(
+            (datetime.now(timezone.utc) - timedelta(hours=1)).timestamp()
+        )
+
+        self.assertFalse(processor.process_game_event(event))
+
+        brain.review_and_approve.assert_not_called()
+        sender.assert_not_called()
+
     def test_records_and_settles_exact_score_candidates_from_match_events(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             from collector import MatchHistoryRepository
@@ -588,6 +982,43 @@ class GameEventProcessorTests(unittest.TestCase):
             )
         )
 
+    def test_does_not_generate_exact_score_predictions_for_first_half_markets(self):
+        payload = game_event(73, odds=9.0)
+        payload["subGamesForMainGame"] = [
+            {
+                "period": 1,
+                "subGameName": "First half",
+                "eventGroups": [
+                    {
+                        "groupId": 136,
+                        "events": [
+                            [
+                                {
+                                    "type": 731,
+                                    "cf": 2.42,
+                                    "eventParams": {"params": [1, 0]},
+                                }
+                            ],
+                            [
+                                {
+                                    "type": 731,
+                                    "cf": 3.1,
+                                    "eventParams": {"params": [0, 0]},
+                                }
+                            ],
+                        ],
+                    }
+                ],
+            }
+        ]
+
+        analysis = analyze_game_event(parse_game_event(payload))
+
+        self.assertFalse(hasattr(analysis, "half_time_exact_scores"))
+        self.assertFalse(
+            any(quote.group_id == 136 for quote in analysis.regulation_markets)
+        )
+
     def test_detects_extra_penalties_from_numeric_binary_market_ids(self):
         payload = game_event(73, odds=9.0)
         payload["eventGroups"].append(
@@ -710,6 +1141,37 @@ class GameEventProcessorTests(unittest.TestCase):
                 ).fetchone()
             self.assertEqual(saved_quote, (None,))
 
+    def test_record_live_game_event_updates_score_without_sending_prediction(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            from collector import MatchHistoryRepository
+
+            repository = MatchHistoryRepository(Path(temp_dir) / "history.db")
+            sender = unittest.mock.Mock()
+            processor = GameEventProcessor(
+                sender=sender,
+                history_repository=repository,
+            )
+            event = game_event(
+                875,
+                odds=9.0,
+                live=True,
+                time_sec=1800,
+                score=(2, 1),
+            )
+
+            self.assertTrue(processor.record_live_game_event(event))
+
+            with closing(sqlite3.connect(repository.db_path)) as connection:
+                row = connection.execute(
+                    """
+                    SELECT status, current_score1, current_score2
+                    FROM matches_history
+                    WHERE game_id = '875'
+                    """
+                ).fetchone()
+            self.assertEqual(row, ("LIVE", 2, 1))
+            sender.assert_not_called()
+
     def test_prematch_sends_one_unfiltered_ticket_and_keeps_history(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             from collector import MatchHistoryRepository
@@ -737,7 +1199,7 @@ class GameEventProcessorTests(unittest.TestCase):
                 )
             )
             sender.assert_called_once()
-            brain.review_and_approve.assert_called_once()
+            self.assertEqual(brain.review_and_approve.call_count, 2)
             with closing(sqlite3.connect(repository.db_path)) as connection:
                 status = connection.execute(
                     "SELECT status FROM matches_history WHERE game_id = '73'"
@@ -746,6 +1208,63 @@ class GameEventProcessorTests(unittest.TestCase):
             self.assertFalse(repository.has_sent_prediction(73, "LIVE"))
 
         self.assertEqual(status, ("PRE-MATCH",))
+
+    def test_espn_fallback_reuses_1xbet_match_identity_and_sends_once(self):
+        from collector import MatchHistoryRepository
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = MatchHistoryRepository(Path(temp_dir) / "history.db")
+            kickoff = int(
+                (datetime.now(timezone.utc) + timedelta(hours=2)).timestamp()
+            )
+            primary_match = {
+                **game_event("xbet-match", odds=9.0),
+                "team1": "Home",
+                "team2": "Away",
+                "_source": "1xbet",
+                "_sport_id": 1,
+                "startTs": kickoff,
+                "status": "PRE-MATCH",
+            }
+            repository.record_match(
+                primary_match,
+                fav_team=None,
+                fav_odds=None,
+                center_total_line=None,
+                over_odds=None,
+                under_odds=None,
+            )
+            sender = unittest.mock.Mock()
+            brain = approving_ai()
+            brain.maybe_train.return_value = False
+            processor = GameEventProcessor(
+                sender=sender,
+                history_repository=repository,
+                ai_brain=brain,
+            )
+            fallback_match = {
+                **game_event("espn-match", odds=9.0),
+                "team1": "Home",
+                "team2": "Away",
+                "_source": "espn",
+                "_sport_id": 1,
+                "startTs": kickoff,
+            }
+
+            self.assertTrue(processor.process_game_event(fallback_match))
+            self.assertFalse(processor.process_game_event(fallback_match))
+
+            with closing(sqlite3.connect(repository.db_path)) as connection:
+                match_rows = connection.execute(
+                    "SELECT game_id, source FROM matches_history"
+                ).fetchall()
+                market_rows = connection.execute(
+                    "SELECT DISTINCT game_id FROM regulation_markets_history"
+                ).fetchall()
+
+        self.assertEqual(match_rows, [("xbet-match", "1xbet")])
+        self.assertEqual(market_rows, [("xbet-match",)])
+        sender.assert_called_once()
 
     def test_parses_gameevents_status_countdown_and_scores(self):
         pre_match = parse_game_event(game_event(21, odds=9.0, time_sec=90))
@@ -1074,13 +1593,76 @@ class GameEventProcessorTests(unittest.TestCase):
                 patch(
                     "telegram_bot._run_command_listener", new_callable=AsyncMock
                 ) as command_listener,
+                patch("espn_collector.ESPNCollector.run", new_callable=AsyncMock),
                 patch("collector.MatchHistoryRepository"),
                 patch("my_ai_brain.TerminatAI") as ai_class,
+                patch("football_ou_model.FootballOUModel.load"),
             ):
                 asyncio.run(telegram_bot._run_collector())
         run.assert_awaited_once()
         command_listener.assert_awaited_once()
         ai_class.return_value.start_auto_training.assert_called_once()
+        ai_class.return_value.stop_auto_training.assert_called_once_with()
+
+    def test_run_collector_uses_1xbet_multi_sport_and_espn_fallback(self):
+        feeds = {
+            "DATA_SOURCE": "API",
+            "FEED_API_URL": "https://example.test/football?lang=fr&sportId=1",
+            "POLL_INTERVAL_SEC": "3",
+        }
+        with patch.dict(os.environ, feeds, clear=True):
+            with (
+                patch("telegram_bot._run_command_listener", new_callable=AsyncMock),
+                patch("collector.MatchHistoryRepository") as history_class,
+                patch("my_ai_brain.TerminatAI") as ai_class,
+                patch("football_collector.RealFootballCollector") as collector_class,
+                patch("espn_collector.ESPNCollector") as espn_class,
+                patch("football_ou_model.FootballOUModel.load"),
+            ):
+                history_class.return_value.db_path = Path(
+                    telegram_bot._CFG_HISTORY_DB_PATH
+                )
+                history_class.return_value.reconcile_pending_predictions.return_value = {}
+                collector_class.return_value.run = AsyncMock()
+                espn_class.return_value.run = AsyncMock()
+                asyncio.run(telegram_bot._run_collector())
+
+        self.assertEqual(
+            history_class.call_args.args[0],
+            Path(telegram_bot._CFG_HISTORY_DB_PATH),
+        )
+        ai_class.assert_called_once_with(
+            db_path=str(Path(telegram_bot._CFG_HISTORY_DB_PATH)),
+            odds_free_mode=False,
+        )
+        self.assertEqual(
+            [
+                call.kwargs["expected_sport_id"]
+                for call in collector_class.call_args_list
+            ],
+            ["1", "3", "4"],
+        )
+        self.assertEqual(
+            [
+                call.kwargs["feed_api_url"]
+                for call in collector_class.call_args_list
+            ],
+            [
+                feeds["FEED_API_URL"],
+                "https://example.test/football?lang=fr&sportId=3",
+                "https://example.test/football?lang=fr&sportId=4",
+            ],
+        )
+        self.assertEqual(
+            [
+                call.kwargs["poll_interval_sec"]
+                for call in collector_class.call_args_list
+            ],
+            [3.0, 30.0, 30.0],
+        )
+        self.assertEqual(collector_class.return_value.run.await_count, 3)
+        espn_class.assert_called_once()
+        self.assertEqual(espn_class.return_value.run.await_count, 1)
         ai_class.return_value.stop_auto_training.assert_called_once_with()
 
     def test_paused_processor_keeps_analyzing_without_sending_alerts(self):
@@ -1161,7 +1743,7 @@ class GameEventProcessorTests(unittest.TestCase):
         self.assertFalse(processor.is_paused)
         self.assertEqual(
             send.await_args.args[3],
-            "▶️ Alertes réactivées ! Surveillance FC24 Penalty en cours.",
+            "▶️ Alertes réactivées ! Surveillance du football réel en cours.",
         )
 
     def test_telegram_commands_ignore_updates_outside_authorized_chat(self):
@@ -1256,6 +1838,113 @@ class GameEventProcessorTests(unittest.TestCase):
         )
 
         self.assertNotIn("🧠 IA TERMINATAI", message)
+
+    def test_odds_free_prediction_message_contains_only_statistical_suggestions(self):
+        message = format_prediction_message(
+            {
+                "game_id": 420,
+                "status": "LIVE",
+                "team1": "Home",
+                "team2": "Away",
+                "score1": 1,
+                "score2": 0,
+            },
+            GameAnalysis(
+                market_probabilities=[
+                    MarketProbability("Home", 1, 1, 1.4, 71.4)
+                ],
+                exact_scores=(),
+                balanced_total=None,
+            ),
+            ai_review={
+                "approved": False,
+                "odds_free_mode": True,
+                "indicative_markets": [
+                    {
+                        "label": "Victoire de Home",
+                        "confidence_pct": 68.2,
+                        "historical_matches": 10,
+                    }
+                ],
+            },
+        )
+
+        self.assertIn("Résultats estimés depuis la forme", message)
+        self.assertIn("Victoire de Home", message)
+        self.assertIn("68.2%", message)
+        self.assertIn("Aucune mise ni aucun ticket", message)
+        self.assertNotIn("@1.4", message)
+        self.assertNotIn("COTES 1X2", message)
+
+    def test_odds_free_ai_context_does_not_include_market_prices(self):
+        context = GameEventProcessor._build_ai_analysis_data(
+            {
+                "game_id": 421,
+                "status": "PRE-MATCH",
+                "team1": "Home",
+                "team2": "Away",
+            },
+            GameAnalysis(
+                market_probabilities=[
+                    MarketProbability("Home", 1, 1, 1.4, 71.4)
+                ],
+                exact_scores=(),
+                balanced_total=None,
+            ),
+            {
+                "odds_free_mode": True,
+                "indicative_markets": [
+                    {
+                        "label": "Victoire de Home",
+                        "confidence_pct": 68.2,
+                    }
+                ],
+            },
+        )
+
+        self.assertEqual(
+            context["probabilités_calculées"],
+            [
+                {
+                    "marché": "Victoire de Home",
+                    "probabilité_calculée_pct": 68.2,
+                }
+            ],
+        )
+        self.assertEqual(context["scores_calculés"], [])
+        self.assertIsNone(context["sélection_existante"])
+        self.assertNotIn("1.4", str(context))
+
+    def test_odds_free_mode_never_sends_indicative_live_analysis(self):
+        brain = unittest.mock.Mock()
+        brain.odds_free_mode = True
+        brain.review_and_approve.return_value = {
+            "approved": False,
+            "odds_free_mode": True,
+            "indicative_markets": [
+                {
+                    "label": "Victoire de Home",
+                    "confidence_pct": 68.2,
+                    "historical_matches": 10,
+                }
+            ],
+            "evaluated_markets": [],
+        }
+        tracker = unittest.mock.Mock()
+        sender = unittest.mock.Mock(return_value=True)
+        processor = GameEventProcessor(
+            sender=sender,
+            tracker=tracker,
+            ai_brain=brain,
+        )
+
+        sent = processor.process_game_event(
+            game_event(422, odds=1.4, live=True, score=(1, 0))
+        )
+
+        self.assertFalse(sent)
+        tracker.update.assert_not_called()
+        sender.assert_not_called()
 
     def test_prediction_includes_matchup_and_terminatai_decision(self):
         message = format_prediction_message(
@@ -1388,7 +2077,20 @@ class GameEventProcessorTests(unittest.TestCase):
         self.assertIn("K 3-2 L", message)
         self.assertNotIn("A 0-0 B", message)
 
-    def test_sent_live_ticket_is_settled_and_counted_in_real_win_rate(self):
+    def test_stats_command_reads_the_configured_history_database_by_default(self):
+        from collector import MatchHistoryRepository
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database = Path(temp_dir) / "football_history.db"
+            with MatchHistoryRepository(database):
+                pass
+
+            with patch("telegram_bot._CFG_HISTORY_DB_PATH", database):
+                message = telegram_bot._format_stats_message()
+
+        self.assertIn("Matchs suivis : 0", message)
+
+    def test_legacy_live_tickets_settle_without_sending_new_live_tickets(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             from collector import MatchHistoryRepository
 
@@ -1397,9 +2099,10 @@ class GameEventProcessorTests(unittest.TestCase):
             )
             sender = unittest.mock.Mock()
             tracker = unittest.mock.Mock()
-            tracker.update.return_value = SignalReport(
-                (OddsSignal("94", "winner:1", 2.0, 1.6, 20.0),)
-            )
+            tracker.update.side_effect = [
+                SignalReport((OddsSignal("94", "winner:1", 2.0, 1.6, 20.0),)),
+                SignalReport((OddsSignal("95", "winner:1", 2.0, 1.6, 20.0),)),
+            ]
             brain = approving_ai()
             brain.maybe_train.return_value = False
             processor = GameEventProcessor(
@@ -1408,70 +2111,45 @@ class GameEventProcessorTests(unittest.TestCase):
                 history_repository=repository,
                 ai_brain=brain,
             )
-
-            self.assertTrue(
-                processor.process_game_event(
-                    game_event(94, odds=9.0, live=True, score=(1, 0))
+            decision = {
+                "market_key": "winner:1",
+                "label": "Équipe locale gagne",
+                "group_id": 1,
+                "event_type": 1,
+                "odds": 1.6,
+                "confidence_pct": 62.5,
+            }
+            for game_id, final_score in ((94, (2, 0)), (95, (0, 1))):
+                live_match = game_event(
+                    game_id, odds=9.0, live=True, score=(1, 0)
                 )
-            )
-            self.assertTrue(repository.has_sent_prediction(94))
-            sender.assert_called_once()
-            self.assertIn(
-                "🚨 SIGNAL FORT (Chute de cote -20.0%)",
-                sender.call_args.args[0],
-            )
-            self.assertIn("🔴 LIVE · Score : 1 - 0", sender.call_args.args[0])
-            self.assertIn("🧠 DÉCISION IA", sender.call_args.args[0])
-            self.assertIn(
-                "⚠️ Filtres passés, pari non garanti",
-                sender.call_args.args[0],
-            )
-            self.assertNotIn("indicatif non filtré", sender.call_args.args[0])
-            finished = game_event(
-                94, odds=9.0, live=False, score=(2, 0)
-            )
-            finished["isFinished"] = True
-            self.assertFalse(processor.process_game_event(finished))
-
-            losing_sender = unittest.mock.Mock()
-            losing_tracker = unittest.mock.Mock()
-            losing_tracker.update.return_value = SignalReport(
-                (OddsSignal("95", "winner:1", 2.0, 1.6, 20.0),)
-            )
-            losing_brain = approving_ai()
-            losing_brain.maybe_train.return_value = False
-            losing_processor = GameEventProcessor(
-                sender=losing_sender,
-                tracker=losing_tracker,
-                history_repository=repository,
-                ai_brain=losing_brain,
-            )
-            self.assertTrue(
-                losing_processor.process_game_event(
-                    game_event(95, odds=9.0, live=True, score=(1, 0))
+                parsed_live_match = parse_game_event(live_match)
+                self.assertTrue(
+                    repository.reserve_sent_prediction(
+                        parsed_live_match, decision
+                    )
                 )
-            )
-            losing_finished = game_event(
-                95, odds=9.0, live=False, score=(0, 1)
-            )
-            losing_finished["isFinished"] = True
-            self.assertFalse(losing_processor.process_game_event(losing_finished))
+                repository.mark_prediction_sent(game_id, "LIVE")
+                self.assertFalse(processor.process_game_event(live_match))
+                finished = game_event(
+                    game_id, odds=9.0, live=False, score=final_score
+                )
+                finished["isFinished"] = True
+                self.assertFalse(processor.process_game_event(finished))
 
             stats = repository.get_prediction_statistics()
             live_stats = repository.get_live_signal_statistics()
             message = telegram_bot._format_stats_message(repository.db_path)
 
+        sender.assert_not_called()
         self.assertEqual(stats["won"], 1)
         self.assertEqual(stats["lost"], 1)
         self.assertEqual(stats["win_rate_pct"], 50.0)
         self.assertIn("Taux de réussite réel : 50.0%", message)
         self.assertEqual(live_stats["detected"], 2)
-        self.assertEqual(live_stats["sent"], 2)
-        self.assertEqual(live_stats["won"], 1)
-        self.assertEqual(live_stats["lost"], 1)
+        self.assertEqual(live_stats["sent"], 0)
         self.assertIn("Signaux détectés : 2", message)
-        self.assertIn("Tickets envoyés : 2", message)
-        self.assertIn("Taux de réussite réel : 50.0% (1/2)", message)
+        self.assertIn("Tickets envoyés : 0", message)
 
     def test_processor_persists_finished_score_without_sending_prediction(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1852,7 +2530,268 @@ class GameEventProcessorTests(unittest.TestCase):
         self.assertFalse(brain.review_and_approve.call_args.kwargs["unfiltered"])
         sender.assert_called_once()
 
-    def test_sends_once_in_each_phase_and_persists_both(self):
+    def _processor_with_groq_candidates(self):
+        sender = unittest.mock.Mock()
+        brain = approving_ai()
+        review = brain.review_and_approve.return_value
+        candidate = {**review["decision"], "qualified": True}
+        review["ai_candidates"] = [candidate]
+        review["evaluated_markets"] = [candidate]
+        review["top_markets"] = [candidate]
+        groq_reviewer = unittest.mock.Mock()
+        processor = GameEventProcessor(
+            sender=sender,
+            ai_brain=brain,
+            groq_reviewer=groq_reviewer,
+        )
+        return processor, sender, groq_reviewer
+
+    def test_processor_keeps_approved_local_prediction_when_groq_fails(self):
+        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
+        groq_reviewer.analyze_match.side_effect = RuntimeError("service unavailable")
+
+        self.assertTrue(
+            processor.process_game_event(game_event(2410, odds=9.0))
+        )
+
+        groq_reviewer.analyze_match.assert_called_once()
+        sender.assert_called_once()
+        self.assertIn(
+            "Terminat-AI local (validée sans arbitre IA)",
+            sender.call_args.args[0],
+        )
+
+    def test_football_ou_model_context_is_sent_to_groq_for_any_market(self):
+        processor, _, groq_reviewer = self._processor_with_groq_candidates()
+        groq_reviewer.analyze_match.return_value = {
+            "market_key": "winner:1",
+            "reason": "Sélection issue des marchés admissibles.",
+        }
+        review = processor.ai_brain.review_and_approve.return_value
+        candidate = review["ai_candidates"][0]
+        prediction = {
+            "status": "ok",
+            "over_25_probability": 0.72,
+            "under_25_probability": 0.28,
+            "model_features": {"elo_diff": 60.0},
+        }
+        match = {
+            "game_id": "shared-model-context",
+            "sport_name": "Football",
+            "status": "PRE-MATCH",
+            "team1": "Home",
+            "team2": "Away",
+            "football_ou_prediction": prediction,
+        }
+
+        with patch.object(
+            processor,
+            "_cycle_statistics",
+            return_value=CycleStatistics(),
+        ):
+            processor._consult_external_reviewers(
+                review,
+                match,
+                "PRE-MATCH",
+                "shared-model-context",
+                {},
+                [candidate],
+                [candidate],
+            )
+
+        review_context = groq_reviewer.analyze_match.call_args.args[0]
+        self.assertEqual(review_context["football_ou_prediction"], prediction)
+
+    def test_processor_keeps_local_prediction_during_groq_backoff(self):
+        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
+        processor._groq_backoff_until = float("inf")
+
+        self.assertTrue(
+            processor.process_game_event(game_event(2411, odds=9.0))
+        )
+
+        groq_reviewer.analyze_match.assert_not_called()
+        sender.assert_called_once()
+        self.assertIn(
+            "Terminat-AI local (validée sans arbitre IA)",
+            sender.call_args.args[0],
+        )
+
+    def test_explicit_ai_abstention_remains_a_veto_during_cooldown(self):
+        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
+        groq_reviewer.analyze_match.return_value = {
+            "market_key": None,
+            "reason": "Données insuffisantes pour ce match.",
+        }
+        captured_reviews = []
+        consult_external_reviewers = processor._consult_external_reviewers
+
+        def capture_review(review, *args, **kwargs):
+            captured_reviews.append(review)
+            return consult_external_reviewers(review, *args, **kwargs)
+
+        with patch.object(
+            processor,
+            "_consult_external_reviewers",
+            side_effect=capture_review,
+        ):
+            self.assertFalse(
+                processor.process_game_event(game_event(2417, odds=9.0))
+            )
+            self.assertFalse(
+                processor.process_game_event(game_event(2417, odds=9.0))
+            )
+
+        groq_reviewer.analyze_match.assert_called_once()
+        sender.assert_not_called()
+        self.assertTrue(
+            all(
+                review["motif_abstention"] == "donnees_insuffisantes"
+                for review in captured_reviews
+            )
+        )
+
+    def test_abstention_motif_classifies_statistical_rejections(self):
+        cases = (
+            (
+                {"rejection_reasons": ["confidence"]},
+                "Seuils statistiques non atteints",
+                "seuils_non_atteints",
+            ),
+            (
+                {"rejection_reasons": ["profitability"]},
+                "Marché non rentable",
+                "marche_non_rentable",
+            ),
+            (
+                {"rejection_reasons": ["no_historical_evidence"]},
+                "Historique insuffisant",
+                "donnees_insuffisantes",
+            ),
+        )
+        for market, reason, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(
+                    GameEventProcessor._classify_abstention(
+                        {
+                            "reason": reason,
+                            "evaluated_markets": [market],
+                        }
+                    ),
+                    expected,
+                )
+
+    def test_ia_indisponible_abstention_is_reevaluated_next_cycle(self):
+        from collector import MatchHistoryRepository
+
+        with tempfile.TemporaryDirectory() as directory:
+            repository = MatchHistoryRepository(Path(directory) / "history.db")
+            brain = unittest.mock.Mock()
+            candidate = {
+                "market_key": "winner:1",
+                "label": "Équipe locale gagne",
+                "odds": 1.6,
+                "qualified": False,
+                "rejection_reasons": ["confidence"],
+            }
+            brain.review_and_approve.return_value = {
+                "approved": False,
+                "reason": "Seuils statistiques non atteints",
+                "decision": None,
+                "ai_candidates": [],
+                "evaluated_markets": [candidate],
+                "top_markets": [candidate],
+            }
+            sender = unittest.mock.Mock()
+            groq_reviewer = unittest.mock.Mock(
+                analyze_match=unittest.mock.Mock(
+                    side_effect=RuntimeError("service indisponible")
+                )
+            )
+            processor = GameEventProcessor(
+                sender=sender,
+                history_repository=repository,
+                ai_brain=brain,
+                groq_reviewer=groq_reviewer,
+            )
+
+            self.assertFalse(
+                processor.process_game_event(game_event(2418, odds=9.0))
+            )
+            with closing(sqlite3.connect(repository.db_path)) as connection:
+                review_json = connection.execute(
+                    """
+                    SELECT review_json
+                    FROM ai_analysis_history
+                    WHERE game_id = '2418' AND phase = 'PRE-MATCH'
+                    """
+                ).fetchone()[0]
+            self.assertEqual(
+                json.loads(review_json)["motif_abstention"],
+                "ia_indisponible",
+            )
+
+            self.assertFalse(
+                processor.process_game_event(game_event(2418, odds=9.0))
+            )
+            self.assertEqual(groq_reviewer.analyze_match.call_count, 2)
+            sender.assert_not_called()
+            repository.close()
+
+    def test_processor_keeps_local_prediction_during_groq_cooldown(self):
+        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
+        processor._last_groq_analysis_at["2412"] = 100
+
+        with patch("telegram_bot.time.monotonic", return_value=100):
+            self.assertTrue(
+                processor.process_game_event(game_event(2412, odds=9.0))
+            )
+
+        groq_reviewer.analyze_match.assert_not_called()
+        sender.assert_called_once()
+
+    def test_processor_consults_groq_without_a_local_approved_candidate(self):
+        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
+        processor.ai_brain.review_and_approve.return_value["ai_candidates"] = []
+
+        self.assertFalse(
+            processor.process_game_event(game_event(2413, odds=9.0))
+        )
+
+        groq_reviewer.analyze_match.assert_called_once()
+        sender.assert_not_called()
+
+    def test_groq_reviews_all_settleable_markets_but_cannot_approve_rejected_one(self):
+        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
+        review = processor.ai_brain.review_and_approve.return_value
+        first_candidate = review["evaluated_markets"][0]
+        rejected_candidate = {
+            **first_candidate,
+            "market_key": "winner:2",
+            "label": "Équipe visiteuse gagne",
+            "qualified": False,
+            "rejection_reasons": ["history", "value"],
+            "rejection_detail": "historique insuffisant, value insuffisante",
+        }
+        review["ai_candidates"] = []
+        review["evaluated_markets"] = [first_candidate, rejected_candidate]
+        groq_reviewer.analyze_match.return_value = {
+            "market_key": "winner:2",
+            "reason": "Analyse des statistiques disponibles.",
+        }
+
+        self.assertFalse(
+            processor.process_game_event(game_event(2417, odds=9.0))
+        )
+
+        groq_reviewer.analyze_match.assert_called_once()
+        supplied_candidates = groq_reviewer.analyze_match.call_args.args[1]
+        self.assertEqual(len(supplied_candidates), 2)
+        self.assertTrue(supplied_candidates[0]["ticket_eligible"])
+        self.assertFalse(supplied_candidates[1]["ticket_eligible"])
+        sender.assert_not_called()
+
+    def test_sends_prematch_prediction_and_tracks_live_phase(self):
         from collector import MatchHistoryRepository
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1864,7 +2803,6 @@ class GameEventProcessorTests(unittest.TestCase):
                 sender=sender,
                 history_repository=repository,
                 ai_brain=approving_ai(),
-                single_prediction_per_match=False,
             )
 
             self.assertTrue(
@@ -1877,7 +2815,7 @@ class GameEventProcessorTests(unittest.TestCase):
                     game_event(2401, odds=9.0, time_sec=90)
                 )
             )
-            self.assertTrue(
+            self.assertFalse(
                 processor.process_game_event(
                     game_event(2401, odds=9.0, time_sec=120, live=True)
                 )
@@ -1888,11 +2826,11 @@ class GameEventProcessorTests(unittest.TestCase):
                 )
             )
 
-            self.assertEqual(sender.call_count, 2)
+            self.assertEqual(sender.call_count, 1)
             self.assertTrue(repository.has_sent_prediction(2401, "PRE-MATCH"))
-            self.assertTrue(repository.has_sent_prediction(2401, "LIVE"))
+            self.assertFalse(repository.has_sent_prediction(2401, "LIVE"))
 
-    def test_single_prediction_per_match_blocks_duplicate_live_alert_after_prematch(self):
+    def test_prematch_prediction_blocks_duplicate_live_alert(self):
         from collector import MatchHistoryRepository
 
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1904,7 +2842,6 @@ class GameEventProcessorTests(unittest.TestCase):
                 sender=sender,
                 history_repository=repository,
                 ai_brain=approving_ai(),
-                single_prediction_per_match=True,
             )
 
             self.assertTrue(
@@ -1923,6 +2860,60 @@ class GameEventProcessorTests(unittest.TestCase):
             self.assertEqual(sender.call_count, 1)
             self.assertTrue(repository.has_sent_prediction(3001, "PRE-MATCH"))
             self.assertFalse(repository.has_sent_prediction(3001, "LIVE"))
+            repository.close()
+
+    def test_sends_two_validated_markets_from_distinct_families_once_each(self):
+        from collector import MatchHistoryRepository
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = MatchHistoryRepository(
+                Path(temp_dir) / "penalty_history.db"
+            )
+            sender = unittest.mock.Mock()
+            brain = approving_ai()
+            review = brain.review_and_approve.return_value
+            primary = {**review["decision"], "qualified": True}
+            secondary = {
+                "market_key": "total:9:2.5",
+                "label": "Total : Plus de 2.5 buts",
+                "odds": 1.9,
+                "confidence_pct": 70.0,
+                "value": 1.12,
+                "group_id": 17,
+                "event_type": 9,
+                "threshold": 2.5,
+                "market_type": "Total buts",
+                "qualified": True,
+            }
+            review["top_markets"] = [primary, secondary]
+            brain.maybe_train.return_value = False
+            processor = GameEventProcessor(
+                sender=sender,
+                history_repository=repository,
+                ai_brain=brain,
+            )
+            match = game_event(3002, odds=9.0, time_sec=120)
+
+            self.assertTrue(processor.process_game_event(match))
+            self.assertFalse(processor.process_game_event(match))
+
+            with closing(sqlite3.connect(repository.db_path)) as connection:
+                tickets = connection.execute(
+                    """
+                    SELECT market_key, delivery_status
+                    FROM sent_predictions
+                    WHERE game_id = '3002' AND phase = 'PRE-MATCH'
+                    ORDER BY id
+                    """
+                ).fetchall()
+            self.assertEqual(
+                tickets,
+                [
+                    ("winner:1", "SENT"),
+                    ("total:9:2.5", "SENT"),
+                ],
+            )
+            self.assertEqual(sender.call_count, 2)
 
     def test_migrates_existing_sent_predictions_to_live_phase(self):
         from collector import MatchHistoryRepository
@@ -2031,7 +3022,7 @@ class GameEventProcessorTests(unittest.TestCase):
         self.assertFalse(brain.review_and_approve.call_args.kwargs["unfiltered"])
         sender.assert_not_called()
 
-    def test_sends_indicative_market_shortlist_once_per_phase(self):
+    def test_live_indicative_market_is_not_sent_as_a_new_prediction(self):
         sender = unittest.mock.Mock()
         brain = unittest.mock.Mock()
         brain.review_and_approve.return_value = {
@@ -2051,7 +3042,7 @@ class GameEventProcessorTests(unittest.TestCase):
         brain.maybe_train.return_value = False
         processor = GameEventProcessor(sender=sender, ai_brain=brain)
 
-        self.assertTrue(
+        self.assertFalse(
             processor.process_game_event(
                 game_event(243, odds=9.0, time_sec=120, live=True)
             )
@@ -2062,12 +3053,109 @@ class GameEventProcessorTests(unittest.TestCase):
             )
         )
 
-        sender.assert_called_once()
-        self.assertIn(
-            "OPTIONS INDICATIVES — NON VALIDÉES",
-            sender.call_args.args[0],
+        sender.assert_not_called()
+
+    def test_groq_fallback_never_sends_indicative_markets(self):
+        sender = unittest.mock.Mock()
+        brain = unittest.mock.Mock()
+        brain.review_and_approve.return_value = {
+            "approved": False,
+            "reason": "Aucun marché ne satisfait les seuils",
+            "ai_candidates": [],
+            "evaluated_markets": [],
+            "indicative_markets": [
+                {
+                    "market_type": "Résultat 1X2",
+                    "label": "Équipe locale gagne",
+                    "odds": 1.55,
+                    "confidence_pct": 62.0,
+                    "value": 0.96,
+                    "rejection_reasons": ["value"],
+                }
+            ],
+        }
+        brain.maybe_train.return_value = False
+        groq_reviewer = unittest.mock.Mock()
+        processor = GameEventProcessor(
+            sender=sender,
+            ai_brain=brain,
+            groq_reviewer=groq_reviewer,
         )
-        self.assertIn("value attendue insuffisante", sender.call_args.args[0])
+
+        with (
+            patch.object(
+                processor, "_has_historical_evidence", return_value=True
+            ),
+            patch.object(telegram_bot, "log_rejected_match_report"),
+        ):
+            self.assertFalse(
+                processor.process_game_event(
+                    game_event(244, odds=9.0, time_sec=120, live=False)
+                )
+            )
+
+        groq_reviewer.analyze_match.assert_not_called()
+        sender.assert_not_called()
+
+    def test_missing_history_never_sends_indicative_analysis(self):
+        sender = unittest.mock.Mock()
+        brain = unittest.mock.Mock()
+        market = {
+            "market_key": "winner:1",
+            "market_type": "Résultat 1X2",
+            "label": "Équipe locale gagne",
+            "odds": 1.55,
+            "qualified": False,
+            "rejection_reasons": ["history"],
+            "rejection_detail": "historique insuffisant",
+            "group_id": 1,
+            "event_type": 1,
+        }
+        brain.review_and_approve.return_value = {
+            "approved": False,
+            "reason": "Aucune preuve historique",
+            "ai_candidates": [],
+            "evaluated_markets": [market],
+            "indicative_markets": [
+                {
+                    "market_type": "Résultat 1X2",
+                    "label": "Équipe locale gagne",
+                    "odds": 1.55,
+                    "confidence_pct": 62.0,
+                    "value": 0.96,
+                    "rejection_reasons": ["history"],
+                }
+            ],
+        }
+        brain.maybe_train.return_value = False
+        groq_reviewer = unittest.mock.Mock()
+        groq_reviewer.analyze_match.return_value = {
+            "market_key": "winner:1",
+            "reason": "La recherche Web n'a pas remplacé l'historique manquant.",
+        }
+        processor = GameEventProcessor(
+            sender=sender,
+            ai_brain=brain,
+            groq_reviewer=groq_reviewer,
+        )
+
+        with (
+            patch.object(
+                processor, "_has_historical_evidence", return_value=False
+            ),
+            patch.object(telegram_bot, "log_rejected_match_report"),
+        ):
+            self.assertFalse(
+                processor.process_game_event(
+                    game_event(245, odds=9.0, live=False)
+                )
+            )
+
+        groq_reviewer.analyze_match.assert_called_once()
+        self.assertFalse(
+            groq_reviewer.analyze_match.call_args.args[1][0]["ticket_eligible"]
+        )
+        sender.assert_not_called()
 
     def test_rejected_live_signal_is_snapshotted_and_settled(self):
         from collector import MatchHistoryRepository
@@ -2134,34 +3222,20 @@ class GameEventProcessorTests(unittest.TestCase):
         self.assertIn("Tickets envoyés : 0", stats_message)
         sender.assert_not_called()
 
-    def test_live_sends_once_without_waiting_for_signal(self):
+    def test_live_matches_are_tracked_without_sending_or_calling_groq(self):
         sent_messages = []
+        groq_reviewer = unittest.mock.Mock()
         processor = GameEventProcessor(
             sender=lambda text, signal=None: sent_messages.append((text, signal)),
             ai_brain=approving_ai(),
+            groq_reviewer=groq_reviewer,
         )
         first = game_event(25, odds=10.0, live=True, score=(2, 2))
         second = game_event(25, odds=8.4, live=True, score=(2, 2))
         with patch("telegram_bot.time.monotonic", side_effect=[100, 105]):
-            self.assertTrue(processor.process_game_event(first))
+            self.assertFalse(processor.process_game_event(first))
             self.assertFalse(processor.process_game_event(second))
-        self.assertEqual(len(sent_messages), 1)
-        self.assertFalse(sent_messages[0][1].STRONG_SIGNAL)
-        self.assertIn(
-            "🔴 LIVE · Score : 2 - 2",
-            sent_messages[0][0],
-        )
-        self.assertIn(
-            "🏟 <b>ÉQUIPE LOCALE vs ÉQUIPE VISITEUSE</b>",
-            sent_messages[0][0],
-        )
-        self.assertIn(
-            "📊 Sélection retenue par Terminat-AI", sent_messages[0][0]
-        )
-        self.assertIn(
-            "⚠️ Filtres passés, pari non garanti", sent_messages[0][0]
-        )
-        self.assertNotIn("indicatif non filtré", sent_messages[0][0])
+        self.assertEqual(sent_messages, [])
 
         high_score_processor = GameEventProcessor(
             sender=lambda text, signal=None: sent_messages.append((text, signal)),
@@ -2170,11 +3244,12 @@ class GameEventProcessorTests(unittest.TestCase):
         high_score_first = game_event(26, odds=10.0, live=True, score=(3, 2))
         high_score_next = game_event(26, odds=8.4, live=True, score=(3, 2))
         with patch("telegram_bot.time.monotonic", side_effect=[200, 205]):
-            self.assertTrue(high_score_processor.process_game_event(high_score_first))
+            self.assertFalse(high_score_processor.process_game_event(high_score_first))
             self.assertFalse(high_score_processor.process_game_event(high_score_next))
-        self.assertEqual(len(sent_messages), 2)
+        self.assertEqual(sent_messages, [])
+        groq_reviewer.analyze_match.assert_not_called()
 
-    def test_live_does_not_wait_for_ten_seconds_or_signal(self):
+    def test_live_processing_never_sends_a_new_ticket(self):
         sent_messages = []
         processor = GameEventProcessor(
             sender=lambda text, signal=None: sent_messages.append((text, signal)),
@@ -2197,13 +3272,12 @@ class GameEventProcessorTests(unittest.TestCase):
             "telegram_bot.time.monotonic",
             side_effect=[100, 102, 104, 106],
         ):
-            self.assertTrue(processor.process_game_event(early_first))
+            self.assertFalse(processor.process_game_event(early_first))
             self.assertFalse(processor.process_game_event(early_drop))
             self.assertFalse(processor.process_game_event(threshold_sample))
             self.assertFalse(processor.process_game_event(qualifying_drop))
 
-        self.assertEqual(len(sent_messages), 1)
-        self.assertFalse(sent_messages[0][1].STRONG_SIGNAL)
+        self.assertEqual(sent_messages, [])
 
     def test_sudden_death_highlights_most_likely_extended_scores(self):
         parsed = parse_game_event(
@@ -2362,8 +3436,8 @@ class GameEventProcessorTests(unittest.TestCase):
             sender=lambda text, *_: sent_messages.append(text),
             ai_brain=approving_ai(),
         )
-        first = flat_match(34, time_run=True, over_odds=2.1)
-        second = flat_match(34, time_run=True, over_odds=1.7)
+        first = flat_match(34, over_odds=2.1)
+        second = flat_match(34, over_odds=1.7)
         first.update(
             {
                 "team1": "Real Madrid",
@@ -2389,7 +3463,7 @@ class GameEventProcessorTests(unittest.TestCase):
         )
         self.assertIn("1X2", message)
 
-    def test_flat_live_markets_trigger_one_strong_signal(self):
+    def test_flat_live_markets_are_not_sent_as_new_tickets(self):
         sent_messages = []
         processor = GameEventProcessor(
             sender=lambda text, signal=None: sent_messages.append((text, signal)),
@@ -2398,18 +3472,10 @@ class GameEventProcessorTests(unittest.TestCase):
         first = flat_match(33, time_run=True, score=(1, 1), over_odds=2.1)
         second = flat_match(33, time_run=True, score=(1, 1), over_odds=1.7)
         with patch("telegram_bot.time.monotonic", side_effect=[300, 305]):
-            self.assertTrue(processor.process_game_event(first))
+            self.assertFalse(processor.process_game_event(first))
             self.assertFalse(processor.process_game_event(second))
 
-        self.assertEqual(len(sent_messages), 1)
-        self.assertFalse(sent_messages[0][1].STRONG_SIGNAL)
-        self.assertIn(
-            "📊 Sélection retenue par Terminat-AI", sent_messages[0][0]
-        )
-        self.assertIn(
-            "⚠️ Filtres passés, pari non garanti", sent_messages[0][0]
-        )
-        self.assertNotIn("indicatif non filtré", sent_messages[0][0])
+        self.assertEqual(sent_messages, [])
 
 
 if __name__ == "__main__":

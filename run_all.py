@@ -1,81 +1,132 @@
 #!/usr/bin/env python3
-"""
-Lanceur unifié pour hébergement Cloud 24/7 (Render, Koyeb, Railway, etc.)
-Exécute simultanément le Bot Telegram et le Serveur Web sur un seul conteneur.
+"""Point d'entrée principal pour démarrer le bot Foot Predictor + Dashboard Web.
+
+Lance simultanément :
+- Le serveur web dashboard sur http://localhost:8080
+- Le collecteur de matchs (1xBet -> Terminat-AI -> Telegram)
 """
 
+import asyncio
+import logging
 import os
 import sys
-import subprocess
-import time
-import signal
-import socket
+import threading
+from pathlib import Path
 
-def get_free_port(preferred_port: int) -> int:
-    """Vérifie si le port est libre, sinon trouve un port libre disponible."""
-    port = preferred_port
-    while port < preferred_port + 50:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+# Ajouter le répertoire racine au path Python
+sys.path.insert(0, str(Path(__file__).parent))
+
+from src.config import Config
+
+logger = logging.getLogger("foot-predictor-bot")
+
+
+class BotApplication:
+    """Orchestre le cycle de vie du collecteur et du dashboard."""
+
+    def __init__(self) -> None:
+        self.host = os.environ.get("HOST", "0.0.0.0")
+        self.port = int(os.environ.get("PORT", 8080))
+        self.web_thread: threading.Thread | None = None
+
+    async def run_bot_loop(self) -> None:
+        """Lance le collecteur temps réel 1xBet -> Terminat-AI -> Telegram."""
+        logger.info("Démarrage du collecteur 1xBet + moteur Terminat-AI...")
+        from telegram_bot import _run_collector
+
+        await _run_collector()
+
+    async def run_web_server_async(self) -> None:
+        """Démarre le serveur web aiohttp dans la boucle courante."""
+        from aiohttp import web
+        from web_server import create_app
+
+        app = create_app()
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, self.host, self.port)
+        await site.start()
+        logger.info(
+            "Serveur web Terminat-AI démarré sur http://%s:%d",
+            self.host,
+            self.port,
+        )
+        logger.info(
+            "Dashboard : http://localhost:%d  (configurer DASHBOARD_USERNAME et DASHBOARD_PASSWORD)",
+            self.port,
+        )
+
+    def start_web_server_thread(self) -> threading.Thread:
+        """Isole aiohttp des appels réseau/SQLite bloquants des collecteurs."""
+        ready = threading.Event()
+        errors: list[BaseException] = []
+
+        def _runner() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
             try:
-                s.bind(("0.0.0.0", port))
-                return port
-            except OSError:
-                port += 1
-    return preferred_port
+                loop.run_until_complete(self.run_web_server_async())
+                ready.set()
+                loop.run_forever()
+            except BaseException as exc:
+                errors.append(exc)
+                ready.set()
+            finally:
+                loop.close()
 
-def main():
-    print("🚀 Démarrage du système unifié Terminat-AI (Bot + Web)...")
-    
-    python_exe = sys.executable
-    env = os.environ.copy()
-    env["PYTHONUNBUFFERED"] = "1"
-    
-    # 1. Démarrer le Bot Telegram
-    print("⚽ Lancement du Bot Telegram & Collecteur...")
-    bot_proc = subprocess.Popen([python_exe, "-u", "telegram_bot.py"], env=env)
-    
-    # Petit délai pour laisser le bot initialiser la base si besoin
-    time.sleep(2)
-    
-    # 2. Démarrer le Serveur Web (avec port libre automatique)
-    desired_port = int(os.environ.get("PORT", "8080"))
-    actual_port = get_free_port(desired_port)
-    env["PORT"] = str(actual_port)
-    
-    if actual_port != desired_port:
-        print(f"ℹ️ Le port {desired_port} était occupé, basculement automatique sur le port {actual_port}.")
-    
-    print(f"🌐 Lancement du Serveur Web sur le port {actual_port}...")
-    print(f"👉 Sur votre PC : http://localhost:{actual_port}")
-    print(f"👉 Sur votre téléphone : http://192.168.1.5:{actual_port}")
-    web_proc = subprocess.Popen([python_exe, "-u", "web_server.py"], env=env)
-    
-    def handle_exit(signum, frame):
-        print("\n🛑 Arrêt des services...")
+        thread = threading.Thread(
+            target=_runner,
+            name="terminat-web-server",
+            daemon=True,
+        )
+        self.web_thread = thread
+        thread.start()
+        ready.wait(timeout=10.0)
+        if errors:
+            raise errors[0]
+        return thread
+
+    async def run(self) -> None:
+        """Démarre le dashboard puis le collecteur."""
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        )
+
+        logger.info("=== Démarrage de foot-predictor-bot ===")
+        logger.info("Mode: %s", Config.get("VIRTUAL_MODE", "REAL"))
+
+        if not Config.get("TELEGRAM_BOT_TOKEN"):
+            logger.warning(
+                "TELEGRAM_BOT_TOKEN non configuré — signaux Telegram désactivés"
+            )
+        self.start_web_server_thread()
+
         try:
-            bot_proc.terminate()
-            web_proc.terminate()
-        except Exception:
-            pass
-        sys.exit(0)
-        
-    signal.signal(signal.SIGINT, handle_exit)
-    signal.signal(signal.SIGTERM, handle_exit)
-    
-    # Surveillance des deux processus
-    while True:
-        # Si le bot plante, on le relance automatiquement
-        if bot_proc.poll() is not None:
-            print("⚠️ Le Bot Telegram s'est arrêté. Redémarrage automatique...")
-            bot_proc = subprocess.Popen([python_exe, "-u", "telegram_bot.py"], env=env)
-            
-        # Si le web plante, on le relance automatiquement
-        if web_proc.poll() is not None:
-            print("⚠️ Le Serveur Web s'est arrêté. Redémarrage automatique...")
-            web_proc = subprocess.Popen([python_exe, "-u", "web_server.py"], env=env)
-            
-        time.sleep(5)
+            await self.run_bot_loop()
+        except asyncio.CancelledError:
+            logger.info("Arrêt demandé.")
+
+
+async def run_bot_loop() -> None:
+    """Wrapper de compatibilité pour le collecteur."""
+    await BotApplication().run_bot_loop()
+
+
+async def run_web_server_async() -> None:
+    """Wrapper de compatibilité pour le serveur web."""
+    await BotApplication().run_web_server_async()
+
+
+def start_web_server_thread() -> threading.Thread:
+    """Wrapper de compatibilité pour le démarrage du serveur web."""
+    return BotApplication().start_web_server_thread()
+
+
+async def main() -> None:
+    """Lance le bot ET le dashboard web en parallèle."""
+    await BotApplication().run()
+
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

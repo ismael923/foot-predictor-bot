@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, Protocol
+
+
+class _SQLiteConnection(Protocol):
+    def execute(
+        self, sql: str, parameters: Any = ...
+    ) -> sqlite3.Cursor: ...
 
 
 def normalize_logo_id(value: Any) -> str | None:
@@ -26,7 +32,7 @@ def _normalize_team_name(value: Any) -> str:
     return str(value).strip() if value is not None else ""
 
 
-def ensure_team_logo_registry(connection: sqlite3.Connection) -> None:
+def ensure_team_logo_registry(connection: _SQLiteConnection) -> None:
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS team_logo_registry (
@@ -73,7 +79,7 @@ def ensure_team_logo_registry(connection: sqlite3.Connection) -> None:
 
 
 def lock_team_logo_id(
-    connection: sqlite3.Connection, team_name: Any, proposed_logo_id: Any
+    connection: _SQLiteConnection, team_name: Any, proposed_logo_id: Any
 ) -> str | None:
     normalized_name = _normalize_team_name(team_name)
     if not normalized_name:
@@ -104,7 +110,7 @@ def lock_team_logo_id(
 
 
 def get_locked_team_logos(
-    connection: sqlite3.Connection, team_names: Iterable[str]
+    connection: _SQLiteConnection, team_names: Iterable[str]
 ) -> dict[str, str]:
     normalized_name_set = set()
     for value in team_names:

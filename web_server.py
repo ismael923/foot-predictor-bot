@@ -18,6 +18,7 @@ from typing import Any
 from aiohttp import web
 
 import dashboard_data as _dashboard_data
+import coupons as _coupons
 
 DB_PATH = _dashboard_data.DB_PATH
 FONT_ASSETS = {
@@ -112,6 +113,14 @@ def get_live_feed() -> dict[str, Any]:
     return _dashboard_data.get_live_feed(db_path=DB_PATH)
 
 
+def get_ai_analyses_history(limit: int = 25) -> list[dict[str, Any]]:
+    return _dashboard_data.get_ai_analyses_history(limit, DB_PATH)
+
+
+def get_api_health_status() -> dict[str, Any]:
+    return _dashboard_data.get_api_health_status(DB_PATH)
+
+
 async def api_stats(request: web.Request) -> web.Response:
     metrics = calculate_metrics()
     latest = get_latest_prediction()
@@ -127,8 +136,41 @@ async def api_history(request: web.Request) -> web.Response:
     return web.json_response(history, headers={"Cache-Control": "no-store"})
 
 
+async def api_coupons(request: web.Request) -> web.Response:
+    history = get_predictions_history(100)
+    coupon_predictions = _coupons.depuis_historique(history)
+    coupon_list = _coupons.construire(coupon_predictions)
+    return web.json_response(coupon_list, headers={"Cache-Control": "no-store"})
+
+
+async def coupons_page(request: web.Request) -> web.Response:
+    history = get_predictions_history(100)
+    coupon_predictions = _coupons.depuis_historique(history)
+    coupon_list = _coupons.construire(coupon_predictions)
+    return web.Response(
+        text=_coupons.page(coupon_list),
+        content_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 async def api_matches(request: web.Request) -> web.Response:
     return web.json_response(get_live_feed(), headers={"Cache-Control": "no-store"})
+
+
+async def api_analyses(request: web.Request) -> web.Response:
+    limit = int(request.query.get("limit", 25))
+    return web.json_response(
+        get_ai_analyses_history(limit),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def api_health(request: web.Request) -> web.Response:
+    return web.json_response(
+        get_api_health_status(),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 INDEX_HTML = """<!DOCTYPE html>
@@ -141,7 +183,7 @@ INDEX_HTML = """<!DOCTYPE html>
     <meta name="theme-color" content="#080b11">
     <meta name="mobile-web-app-capable" content="yes">
     <link rel="manifest" href="data:application/json;base64,eyJuYW1lIjoiVGVybWluYXQtQUkiLCJzaG9ydF9uYW1lIjoiVC1BSSIsInN0YXJ0X3VybCI6Ii8iLCJkaXNwbGF5Ijoic3RhbmRhbG9uZSIsImJhY2tncm91bmRfY29sb3IiOiIjMDgwYjExIiwidGhlbWVfY29sb3IiOiIjMDgwYjExIn0=">
-    <title>Terminat-AI · Dashboard FC24 Penalty</title>
+    <title>Terminat-AI · Bot de Pronostics Multi-Sports</title>
     <link rel="preload" href="/assets/fonts/RobotoVariable.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
@@ -416,35 +458,6 @@ INDEX_HTML = """<!DOCTYPE html>
             flex-wrap: wrap;
         }
 
-        .live-markets {
-            display: grid;
-            gap: 7px;
-        }
-
-        .live-market {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 10px;
-            padding: 8px 10px;
-            border-radius: 8px;
-            background: rgba(255, 255, 255, 0.04);
-            font-size: 0.8rem;
-        }
-
-        .live-market-label {
-            min-width: 0;
-            color: var(--text-muted);
-            overflow-wrap: anywhere;
-        }
-
-        .live-market-odds {
-            flex-shrink: 0;
-            color: #38bdf8;
-            font-family: 'JetBrains Mono', monospace;
-            font-weight: 700;
-        }
-
         .live-feed-empty {
             color: var(--text-muted);
             padding: 14px 0;
@@ -524,9 +537,9 @@ INDEX_HTML = """<!DOCTYPE html>
             height: 44px;
             border-radius: 50%;
             object-fit: contain;
-            background: rgba(255,255,255,0.06);
-            border: 1px solid rgba(255,255,255,0.12);
-            padding: 4px;
+            background: #fff;
+            border: 1px solid rgba(255,255,255,0.2);
+            padding: 3px;
             flex-shrink: 0;
         }
 
@@ -548,11 +561,13 @@ INDEX_HTML = """<!DOCTYPE html>
 
         /* Mini logos dans les tableaux */
         .mini-logo {
-            width: 22px;
-            height: 22px;
+            width: 24px;
+            height: 24px;
             border-radius: 50%;
             object-fit: contain;
-            background: rgba(255,255,255,0.05);
+            background: #fff;
+            border: 1px solid rgba(255,255,255,0.2);
+            padding: 2px;
             vertical-align: middle;
             margin-right: 4px;
         }
@@ -861,6 +876,18 @@ INDEX_HTML = """<!DOCTYPE html>
             background: rgba(245, 158, 11, 0.15);
             color: var(--accent-yellow);
             border: 1px solid rgba(245, 158, 11, 0.4);
+        }
+
+        .status-live {
+            background: rgba(239, 68, 68, 0.18);
+            color: #ff5f62;
+            border: 1px solid rgba(239, 68, 68, 0.55);
+            animation: livePulse 1.4s ease-in-out infinite;
+        }
+
+        @keyframes livePulse {
+            0%, 100% { box-shadow: 0 0 0 rgba(239, 68, 68, 0); }
+            50% { box-shadow: 0 0 12px rgba(239, 68, 68, 0.28); }
         }
 
         .time-tag {
@@ -1233,12 +1260,6 @@ INDEX_HTML = """<!DOCTYPE html>
                 font-size: 0.82rem;
             }
 
-            .live-market {
-                padding: 6px 8px;
-                font-size: 0.72rem;
-                border-radius: 6px;
-            }
-
             /* Transformer les tableaux en cartes empilées sur petit écran */
             .table-responsive {
                 overflow-x: visible;
@@ -1463,6 +1484,586 @@ INDEX_HTML = """<!DOCTYPE html>
             -webkit-overflow-scrolling: touch;
         }
 
+        /* ========== TERMINAL BOT DE PRONOSTICS ========== */
+        .api-strip {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            align-items: center;
+            background: rgba(15, 22, 36, 0.72);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 10px 14px;
+        }
+        .api-strip-label {
+            font-size: 0.72rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: var(--text-muted);
+            font-weight: 700;
+            margin-right: 4px;
+        }
+        .api-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            border: 1px solid var(--border);
+            background: rgba(255, 255, 255, 0.03);
+            color: var(--text-main);
+        }
+        .api-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: #64748b;
+        }
+        .api-pill.api-connected { border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.1); }
+        .api-pill.api-connected .api-dot { background: #10b981; box-shadow: 0 0 6px #10b981; }
+        .api-pill.api-rate_limited, .api-pill.api-configured, .api-pill.api-standby {
+            border-color: rgba(245, 158, 11, 0.45);
+            background: rgba(245, 158, 11, 0.1);
+        }
+        .api-pill.api-rate_limited .api-dot, .api-pill.api-configured .api-dot, .api-pill.api-standby .api-dot {
+            background: #f59e0b;
+        }
+        .api-pill.api-missing { border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.1); }
+        .api-pill.api-missing .api-dot { background: #ef4444; }
+        .api-detail { color: var(--text-muted); font-size: 0.7rem; font-weight: 500; }
+
+        .sport-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            align-items: center;
+        }
+        .sport-btn {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            color: var(--text-muted);
+            padding: 8px 14px;
+            border-radius: 10px;
+            font-size: 0.84rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+        .sport-btn:hover { border-color: var(--primary); color: var(--text-main); }
+        .sport-btn.active {
+            background: linear-gradient(135deg, #4f46e5, #0891b2);
+            border-color: transparent;
+            color: #fff;
+            box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35);
+        }
+        .badge-sport {
+            background: rgba(99, 102, 241, 0.16);
+            color: #c7d2fe;
+            border: 1px solid rgba(99, 102, 241, 0.35);
+            padding: 2px 8px;
+            border-radius: 6px;
+            font-size: 0.7rem;
+            font-weight: 700;
+        }
+        .badge-source {
+            background: rgba(6, 182, 212, 0.14);
+            color: #67e8f9;
+            border: 1px solid rgba(6, 182, 212, 0.32);
+            padding: 2px 7px;
+            border-radius: 6px;
+            font-size: 0.68rem;
+            font-weight: 700;
+            font-family: 'JetBrains Mono', monospace;
+        }
+        .analyses-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 12px;
+        }
+        .analysis-card {
+            padding: 14px;
+            border-radius: 12px;
+            border: 1px solid var(--border);
+            background: rgba(8, 13, 24, 0.65);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .analysis-card.is-approved {
+            border-color: rgba(16, 185, 129, 0.45);
+            background: rgba(16, 185, 129, 0.06);
+        }
+        .analysis-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .analysis-match {
+            font-weight: 700;
+            font-size: 0.92rem;
+            color: var(--text-main);
+        }
+        .analysis-market {
+            font-size: 0.82rem;
+            color: #38bdf8;
+            font-weight: 600;
+        }
+        .analysis-reason {
+            font-size: 0.78rem;
+            color: var(--text-muted);
+            line-height: 1.45;
+        }
+
+        :root {
+            --bg-base: #091216;
+            --bg-card: rgba(15, 29, 32, 0.9);
+            --bg-card-hover: rgba(21, 39, 42, 0.96);
+            --border: rgba(225, 238, 220, 0.11);
+            --border-glow: rgba(199, 230, 129, 0.32);
+            --text-main: #edf2e8;
+            --text-muted: #9aa9a2;
+            --primary: #c7e681;
+            --primary-glow: rgba(199, 230, 129, 0.2);
+            --accent-green: #a7d978;
+            --accent-green-glow: rgba(167, 217, 120, 0.2);
+            --neon-blue: #83c9bd;
+        }
+
+        body {
+            max-width: 1540px;
+            margin: 0 auto;
+            padding: 28px clamp(16px, 3.2vw, 48px) 48px;
+            gap: 22px;
+            background-image:
+                radial-gradient(ellipse at 12% 0%, rgba(114, 157, 111, 0.13), transparent 34rem),
+                radial-gradient(ellipse at 90% 20%, rgba(92, 151, 144, 0.08), transparent 30rem);
+        }
+
+        header {
+            border-bottom-color: var(--border);
+            padding-bottom: 18px;
+        }
+
+        .brand-logo {
+            background: linear-gradient(145deg, #c7e681, #7daf8c);
+            color: #12201a;
+            border-radius: 15px;
+            box-shadow: none;
+        }
+
+        .brand-info h1 {
+            letter-spacing: -0.04em;
+        }
+
+        .metric-card,
+        .live-feed-section,
+        .featured-card,
+        .split-card,
+        .history-section {
+            backdrop-filter: none;
+            box-shadow: none;
+        }
+
+        .metric-card {
+            border-radius: 16px;
+            background: linear-gradient(145deg, rgba(20, 37, 39, 0.94), rgba(13, 25, 28, 0.96));
+        }
+
+        .metric-title {
+            letter-spacing: 0.09em;
+            font-size: 0.7rem;
+        }
+
+        .metric-value {
+            font-family: 'Roboto', sans-serif;
+            letter-spacing: -0.04em;
+        }
+
+        .live-feed-section {
+            border-radius: 20px;
+            background: rgba(13, 25, 28, 0.82);
+        }
+
+        .live-match-list {
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr));
+        }
+
+        .live-match-card {
+            border-radius: 17px;
+            padding: 18px;
+            gap: 14px;
+            background: rgba(19, 34, 36, 0.72);
+            border-color: rgba(225, 238, 220, 0.09);
+        }
+
+        .live-match-status {
+            color: var(--primary);
+            letter-spacing: 0.11em;
+        }
+
+        .live-match-teams {
+            align-items: stretch;
+            flex-direction: column;
+            gap: 9px;
+        }
+
+        .live-match-teams .team-block {
+            width: 100%;
+        }
+
+        .live-match-teams .vs-tag {
+            align-self: flex-start;
+            padding-left: 52px;
+            color: var(--primary);
+            font: 700 1rem 'JetBrains Mono', monospace;
+        }
+
+        .live-card-meta {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px 14px;
+            padding-top: 11px;
+            border-top: 1px solid var(--border);
+            color: var(--text-muted);
+            font-size: 0.76rem;
+        }
+
+        .live-card-meta strong {
+            color: var(--text-main);
+            font-weight: 600;
+        }
+
+        .live-prediction {
+            display: grid;
+            gap: 5px;
+            padding: 11px 12px;
+            border-left: 3px solid var(--neon-blue);
+            border-radius: 8px;
+            background: rgba(56, 189, 248, 0.08);
+        }
+
+        .live-prediction-label {
+            color: var(--text-muted);
+            font-size: 0.68rem;
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+        }
+
+        .live-prediction strong {
+            color: var(--text-main);
+            font-size: 0.9rem;
+            line-height: 1.4;
+            overflow-wrap: anywhere;
+        }
+
+        .badge-sport {
+            background: rgba(199, 230, 129, 0.1);
+            color: #d7edaa;
+            border-color: rgba(199, 230, 129, 0.22);
+            border-radius: 999px;
+        }
+
+        .badge-source {
+            color: #b7c8bc;
+            background: rgba(225, 238, 220, 0.06);
+            border-color: rgba(225, 238, 220, 0.12);
+            border-radius: 999px;
+        }
+
+        .sport-btn.active {
+            background: rgba(199, 230, 129, 0.14);
+            border-color: rgba(199, 230, 129, 0.38);
+            color: #e2f5b5;
+            box-shadow: none;
+        }
+
+        .api-pill.api-rate_limited,
+        .api-pill.api-error {
+            border-color: rgba(248, 113, 113, 0.42);
+            background: rgba(248, 113, 113, 0.09);
+            color: #ffc2b8;
+        }
+
+        .api-pill.api-rate_limited .api-dot,
+        .api-pill.api-error .api-dot {
+            background: #f08776;
+        }
+
+        .studio-hero {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            align-items: end;
+            gap: 28px;
+            padding: clamp(24px, 4vw, 48px);
+            border: 1px solid rgba(199, 230, 129, 0.2);
+            border-radius: 24px;
+            background:
+                radial-gradient(ellipse at 84% 20%, rgba(160, 197, 117, 0.14), transparent 30rem),
+                linear-gradient(125deg, #162627, #102022 60%, #142425);
+        }
+
+        .studio-kicker {
+            color: var(--primary);
+            font-size: 0.72rem;
+            font-weight: 800;
+            letter-spacing: 0.16em;
+            text-transform: uppercase;
+        }
+
+        .studio-hero h2 {
+            max-width: 760px;
+            margin-top: 12px;
+            font-size: clamp(2rem, 5vw, 4.1rem);
+            line-height: 0.98;
+            letter-spacing: -0.055em;
+        }
+
+        .studio-hero p {
+            max-width: 620px;
+            margin-top: 16px;
+            color: #b5c3ba;
+            font-size: 0.98rem;
+            line-height: 1.65;
+        }
+
+        .studio-hero-note {
+            min-width: 190px;
+            padding: 16px 18px;
+            border-left: 2px solid var(--primary);
+            color: #b5c3ba;
+            font-size: 0.8rem;
+            line-height: 1.6;
+        }
+
+        .studio-hero-note strong {
+            display: block;
+            margin-bottom: 4px;
+            color: var(--text-main);
+            font-size: 0.92rem;
+        }
+
+        .featured-section > h2 {
+            color: var(--primary) !important;
+            letter-spacing: 0.12em !important;
+        }
+
+        .featured-card {
+            border-color: rgba(199, 230, 129, 0.2);
+            border-radius: 20px;
+            background: linear-gradient(120deg, rgba(21, 38, 39, 0.98), rgba(15, 29, 31, 0.98));
+            box-shadow: inset 4px 0 0 rgba(199, 230, 129, 0.7);
+        }
+
+        .prono-label-sub {
+            color: var(--primary);
+        }
+
+        .prono-target,
+        .odds-tag {
+            color: #e0efbd;
+        }
+
+        .analysis-card {
+            border-radius: 16px;
+            background: rgba(19, 34, 36, 0.72);
+        }
+
+        .trader-ai-banner {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px 14px;
+            padding: 12px 16px;
+            border: 1px solid rgba(245, 158, 11, 0.28);
+            border-radius: 14px;
+            background: rgba(245, 158, 11, 0.08);
+            color: var(--text-muted);
+            font-size: 0.84rem;
+        }
+
+        .trader-ai-banner strong {
+            color: #f5c46b;
+        }
+
+        .trader-ai-banner.is-available {
+            border-color: rgba(199, 230, 129, 0.22);
+            background: rgba(199, 230, 129, 0.07);
+        }
+
+        .trader-ai-banner.is-available strong {
+            color: var(--primary);
+        }
+
+        .trader-ai-statuses {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+
+        .trader-ai-status {
+            padding: 2px 8px;
+            border: 1px solid rgba(225, 238, 220, 0.14);
+            border-radius: 999px;
+            color: var(--text-main);
+            font-size: 0.74rem;
+        }
+
+        .trader-toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .trader-search {
+            flex: 1 1 260px;
+        }
+
+        .trader-search input,
+        .trader-sort select {
+            width: 100%;
+            min-height: 42px;
+            padding: 9px 12px;
+            border: 1px solid var(--border);
+            border-radius: 11px;
+            outline: none;
+            background: rgba(19, 34, 36, 0.85);
+            color: var(--text-main);
+            font: inherit;
+        }
+
+        .trader-search input:focus,
+        .trader-sort select:focus {
+            border-color: var(--primary);
+        }
+
+        .trader-sort {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            color: var(--text-muted);
+            font-size: 0.82rem;
+        }
+
+        .trader-sort select {
+            width: auto;
+            min-width: 175px;
+        }
+
+        .trader-summary {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+            gap: 10px;
+        }
+
+        .trader-tile {
+            display: grid;
+            gap: 3px;
+            padding: 12px 14px;
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            background: rgba(19, 34, 36, 0.72);
+        }
+
+        .trader-tile strong {
+            color: var(--text-main);
+            font: 700 1.28rem 'Roboto', sans-serif;
+        }
+
+        .trader-tile span {
+            color: var(--text-muted);
+            font-size: 0.76rem;
+        }
+
+        .sport-btn span {
+            margin-left: 4px;
+            opacity: 0.75;
+            font-size: 0.78em;
+        }
+
+        .live-match-card.is-approved {
+            border-color: rgba(199, 230, 129, 0.24);
+        }
+
+        .live-prediction.is-abstention {
+            border-left-color: var(--text-muted);
+            background: rgba(225, 238, 220, 0.04);
+        }
+
+        .live-prediction-details {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px 12px;
+            color: var(--text-muted);
+            font-size: 0.78rem;
+        }
+
+        .live-prediction-odds {
+            padding: 2px 9px;
+            border-radius: 7px;
+            background: rgba(199, 230, 129, 0.14);
+            color: #e0efbd;
+            font-weight: 700;
+        }
+
+        .live-prediction-reason {
+            color: var(--text-muted);
+            font-size: 0.78rem;
+            line-height: 1.5;
+        }
+        .live-match-context {
+            display: grid;
+            gap: 5px;
+            padding-top: 8px;
+            border-top: 1px solid var(--border);
+            color: var(--text-muted);
+            font-size: 0.76rem;
+            line-height: 1.45;
+        }
+        .live-match-context strong {
+            color: var(--text-main);
+        }
+
+        .sr-only {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            padding: 0;
+            margin: -1px;
+            overflow: hidden;
+            clip: rect(0, 0, 0, 0);
+            white-space: nowrap;
+            border: 0;
+        }
+
+        @media (max-width: 700px) {
+            .studio-hero {
+                grid-template-columns: 1fr;
+                gap: 20px;
+                border-radius: 19px;
+            }
+
+            .studio-hero-note {
+                min-width: 0;
+            }
+
+            .trader-sort {
+                width: 100%;
+                justify-content: space-between;
+            }
+
+            .trader-sort select {
+                flex: 1;
+            }
+        }
+
         body > *:not(script) {
             width: 100%;
             max-width: 1680px;
@@ -1471,9 +2072,17 @@ INDEX_HTML = """<!DOCTYPE html>
         }
 
         @media (max-width: 480px) {
-            .brand-info { min-width: 0; }
-            .brand-info h1 { flex-wrap: wrap; }
-            .table-responsive { max-width: 100%; }
+            .brand-info {
+                min-width: 0;
+            }
+
+            .brand-info h1 {
+                flex-wrap: wrap;
+            }
+
+            .table-responsive {
+                max-width: 100%;
+            }
         }
     </style>
 </head>
@@ -1482,10 +2091,10 @@ INDEX_HTML = """<!DOCTYPE html>
     <!-- HEADER -->
     <header>
         <div class="brand">
-            <div class="brand-logo">⚽</div>
+            <div class="brand-logo">🤖</div>
             <div class="brand-info">
-                <h1>Terminat-AI <span class="badge-live feed-disconnected" id="feedBadge" aria-live="polite"><span class="pulse-dot"></span><span id="feedStatusText">Vérification du flux 1xBet</span></span></h1>
-                <p style="color: var(--text-muted); font-size: 0.85rem;">Intelligence Artificielle de Prédiction · FC24 Penalty</p>
+                <h1>TerminatTrader <span class="badge-live feed-disconnected" id="feedBadge" aria-live="polite"><span class="pulse-dot"></span><span id="feedStatusText">Vérification du flux</span></span></h1>
+                <p style="color: var(--text-muted); font-size: 0.85rem;">Pré-match · Analyse indépendante · Football · Basket · Tennis</p>
             </div>
         </div>
         <div class="header-actions">
@@ -1498,72 +2107,74 @@ INDEX_HTML = """<!DOCTYPE html>
         </div>
     </header>
 
-    <aside class="promo-banner" aria-label="Bannière promotionnelle">
-        <img
-            src="https://v3.traincdn.com/genfiles/banners-admin-api/v2/all/466f937217bd89fa9c758b45cd3b4d621024x248s2.webp"
-            alt="Bannière promotionnelle"
-            loading="lazy"
-            referrerpolicy="no-referrer"
-        >
-    </aside>
+    <!-- API CONNECTORS STATUS -->
+    <section class="api-strip" aria-label="État des connecteurs API" id="apiHealthBar">
+        <span class="api-strip-label">Systèmes &amp; IA</span>
+        <span class="api-pill"><span class="api-dot"></span> Chargement des connecteurs…</span>
+    </section>
 
-    <!-- METRICS -->
-    <div class="metrics-grid">
-        <div class="metric-card">
-            <div class="metric-title">Taux de Réussite</div>
-            <div class="metric-value val-green" id="mWinrate">--%</div>
+    <section class="trader-ai-banner" id="aiAvailability" aria-live="polite">
+        <strong>Vérification des moteurs IA…</strong>
+        <span>Les pronostics et leur disponibilité seront actualisés depuis les systèmes du bot.</span>
+    </section>
+
+    <section class="studio-hero" aria-labelledby="studioHeroTitle">
+        <div>
+            <div class="studio-kicker">TerminatTrader · Pré-match</div>
+            <h2 id="studioHeroTitle">Des rencontres à suivre.<br>Des choix expliqués.</h2>
+            <p>Consultez les matchs collectés et les sélections réellement retenues par le modèle. Une abstention reste une décision; aucun résultat n’est garanti.</p>
         </div>
-        <div class="metric-card">
-            <div class="metric-title">Bénéfice Net</div>
-            <div class="metric-value val-purple" id="mNetProfit">+0.00u</div>
+        <div class="studio-hero-note">
+            <strong>Lecture responsable</strong>
+            La cote affichée concerne uniquement la sélection du bot, jamais une grille de marché.
         </div>
-        <div class="metric-card">
-            <div class="metric-title">Pronostics Validés</div>
-            <div class="metric-value" id="mWonLost">0 / 0</div>
-        </div>
-        <div class="metric-card">
-            <div class="metric-title">Cote Moyenne</div>
-            <div class="metric-value val-blue" id="mAvgOdds">@0.00</div>
-        </div>
+    </section>
+
+    <!-- SPORT FILTERS -->
+    <div class="sport-bar" id="sportFilterBar">
+        <button class="sport-btn active" id="sportBtnAll" onclick="setSportFilter(0)">🌐 Tous les sports</button>
+        <button class="sport-btn" id="sportBtn1" onclick="setSportFilter(1)">⚽ Football <span id="countFootball">0</span></button>
+        <button class="sport-btn" id="sportBtn4" onclick="setSportFilter(4)">🏀 Basketball <span id="countBasketball">0</span></button>
+        <button class="sport-btn" id="sportBtn5" onclick="setSportFilter(5)">🎾 Tennis <span id="countTennis">0</span></button>
     </div>
 
-    <!-- FEATURED CARD -->
-    <div class="featured-section">
-        <h2 style="font-size: 1.1rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px;">Pronostic validé en cours</h2>
-        <div class="featured-card" id="featuredCard">
-            <div class="featured-main">
-                <div class="match-header">
-                    <span class="badge-phase" id="fPhase">PRE-MATCH</span>
-                    <span class="match-id" id="fMatchId">#-- · ID --------</span>
-                </div>
-                <div class="match-teams" id="fTeams">Chargement du flux...</div>
-                <div class="prono-box">
-                    <div class="prono-label-sub">Ticket validé par Terminat-AI</div>
-                    <div class="prono-target" id="fMarket">Vérification des tickets actifs...</div>
-                </div>
-            </div>
-            <div class="featured-odds-panel">
-                <div class="odds-tag" id="fOdds">--</div>
-                <div class="confidence-meter">Confiance : <strong id="fConf">--%</strong></div>
-                <div id="fStatusBadge"><span class="badge-status status-pending">⏳ EN ATTENTE</span></div>
-            </div>
-        </div>
+    <div class="trader-toolbar">
+        <label class="trader-search">
+            <span class="sr-only">Rechercher une équipe ou un pronostic</span>
+            <input id="matchSearch" type="search" placeholder="Rechercher une équipe ou un pronostic…" oninput="renderLiveMatches(latestMatches)">
+        </label>
+        <label class="trader-sort">
+            <span>Trier</span>
+            <select id="matchSort" onchange="renderLiveMatches(latestMatches)">
+                <option value="time-asc">Heure · bientôt</option>
+                <option value="time-desc">Heure · plus tard</option>
+                <option value="confidence-desc">Confiance · élevée</option>
+            </select>
+        </label>
+    </div>
+
+    <div class="trader-summary" aria-label="Résumé des matchs affichés">
+        <div class="trader-tile"><strong id="summaryMatches">0</strong><span>Matchs affichés</span></div>
+        <div class="trader-tile"><strong id="summaryFootball">0</strong><span>Football</span></div>
+        <div class="trader-tile"><strong id="summaryBasketball">0</strong><span>Basketball</span></div>
+        <div class="trader-tile"><strong id="summaryTennis">0</strong><span>Tennis</span></div>
+        <div class="trader-tile"><strong id="summaryOdds">—</strong><span>Cotes des sélections</span></div>
     </div>
 
     <section class="live-feed-section" aria-labelledby="liveFeedTitle">
         <div class="section-header">
-            <h2 id="liveFeedTitle">Matchs et cotes 1xBet</h2>
+            <h2 id="liveFeedTitle">Rencontres suivies</h2>
             <span class="live-feed-meta" id="feedUpdatedAt">Dernière réception : --</span>
         </div>
-        <div class="live-feed-meta">Flux 1xBet transmis par le collecteur vers le tableau de bord.</div>
+        <div class="live-feed-meta">Sélections confirmées uniquement · les cotes affichées sont celles de la sélection du bot.</div>
         <div class="live-match-list" id="liveMatchesList">
-            <div class="live-feed-empty">Chargement des matchs du flux 1xBet…</div>
+            <div class="live-feed-empty">Chargement des matchs du flux…</div>
         </div>
     </section>
 
     <!-- HISTORY CONTROLS & DUAL TABLES -->
     <div class="history-controls">
-        <h2 style="font-size: 1.2rem; font-weight: 700;">Historique des Pronostics</h2>
+        <h2 style="font-size: 1.2rem; font-weight: 700;">Historique des signaux</h2>
         <div class="history-tabs">
             <button class="tab-btn active" id="btnTabDual" onclick="setTab('dual')">✨ <span class="tab-full">Vue Séparée</span><span class="tab-short">Séparée</span></button>
             <button class="tab-btn tab-won" id="btnTabWon" onclick="setTab('won')">🟢 <span class="tab-full">Gagnés</span><span class="tab-short">G</span> (<span id="countWon">0</span>)</button>
@@ -1576,7 +2187,7 @@ INDEX_HTML = """<!DOCTYPE html>
     <!-- PENDING SECTION (EN COURS) -->
     <div class="split-card split-card-pending" id="pendingSection" style="display: none;">
         <div class="split-header">
-            <h3>⏳ Pronostics Actuellement en Cours <span class="badge-count badge-count-pending" id="pendingBadge">0 match(s)</span></h3>
+            <h3>⏳ Signaux en suivi <span class="badge-count badge-count-pending" id="pendingBadge">0 match(s)</span></h3>
         </div>
         <div class="table-responsive">
             <table>
@@ -1678,14 +2289,17 @@ INDEX_HTML = """<!DOCTYPE html>
     </div>
 
     <footer>
-        Terminat-AI Engine · Modèle bayésien & algorithme de valeur prédictive · Données synchronisées 1xBet FC24 Penalty
+        Terminat-AI Bot Engine · Analyse quantitative, arbitrage Groq IA &amp; collecte multi-sports (1xBet · ESPN · Open-Meteo)
     </footer>
 
     <script>
         let soundEnabled = true;
         let lastPredictionId = null;
         let activeTab = 'dual';
+        let activeSportFilter = 0;
         let latestRows = [];
+        let latestMatches = [];
+        let latestAnalyses = [];
 
         function setTab(tab) {
             activeTab = tab;
@@ -1730,12 +2344,12 @@ INDEX_HTML = """<!DOCTYPE html>
                 dualGrid.style.display = 'none';
                 allSection.style.display = 'flex';
                 allSectionTitle.innerText = '⏳ Matchs en Attente / En Cours';
-                renderAllTable(latestRows.filter(r => r.prediction_status !== 'WON' && r.prediction_status !== 'LOST'));
+                renderAllTable(filterBySport(latestRows).filter(r => r.prediction_status !== 'WON' && r.prediction_status !== 'LOST'));
             } else if (tab === 'all') {
                 dualGrid.style.display = 'none';
                 allSection.style.display = 'flex';
                 allSectionTitle.innerText = "📋 Tout l'Historique des Matchs";
-                renderAllTable(latestRows);
+                renderAllTable(filterBySport(latestRows));
             }
         }
 
@@ -1785,7 +2399,7 @@ INDEX_HTML = """<!DOCTYPE html>
         function teamInitials(name) {
             return String(name || 'FC')
                 .trim()
-                .split(/\s+/)
+                .split(/\\s+/)
                 .slice(0, 2)
                 .map(part => part.charAt(0))
                 .join('')
@@ -1796,82 +2410,326 @@ INDEX_HTML = """<!DOCTYPE html>
             return /^[0-9]{1,12}$/.test(value) || /^[a-f0-9]{32}$/i.test(value);
         }
 
-        function renderTeamBlock(name, logoId) {
+        function isValidLogoUrl(value) {
+            return /^https?:\\/\\//i.test(String(value || ''));
+        }
+
+        function renderTeamBlock(name, logoId, logoUrl) {
             const label = String(name || 'Équipe');
             const safeName = escapeHtml(label);
             const initials = escapeHtml(teamInitials(label));
             const id = String(logoId || '');
             let logo = `<span class="club-avatar">${initials}</span>`;
-            if (isValidLogoId(id)) {
-                logo = `<img class="club-logo" src="https://v3.traincdn.com/resized/size24/sfiles/logo_teams/${id}.png" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="club-avatar" hidden>${initials}</span>`;
+            if (isValidLogoUrl(logoUrl)) {
+                logo = `<img class="club-logo" src="${escapeHtml(logoUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="club-avatar" hidden>${initials}</span>`;
+            } else if (isValidLogoId(id)) {
+                logo = `<img class="club-logo" src="https://v3.traincdn.com/resized/size40/sfiles/logo_teams/${id}.png" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="club-avatar" hidden>${initials}</span>`;
             }
             return `<span class="team-block">${logo}<strong>${safeName}</strong></span>`;
         }
 
-        function renderMiniTeam(name, logoId) {
+        function renderMiniTeam(name, logoId, logoUrl) {
             const label = String(name || 'Équipe');
             const safeName = escapeHtml(label);
             const initials = escapeHtml(teamInitials(label));
             const id = String(logoId || '');
             let logo = `<span class="mini-avatar">${initials}</span>`;
-            if (isValidLogoId(id)) {
-                logo = `<img class="mini-logo" src="https://v3.traincdn.com/resized/size24/sfiles/logo_teams/${id}.png" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="mini-avatar" hidden>${initials}</span>`;
+            if (isValidLogoUrl(logoUrl)) {
+                logo = `<img class="mini-logo" src="${escapeHtml(logoUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="mini-avatar" hidden>${initials}</span>`;
+            } else if (isValidLogoId(id)) {
+                logo = `<img class="mini-logo" src="https://v3.traincdn.com/resized/size40/sfiles/logo_teams/${id}.png" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.hidden=true;this.nextElementSibling.hidden=false"><span class="mini-avatar" hidden>${initials}</span>`;
             }
             return `<span class="mini-team">${logo}${safeName}</span>`;
+        }
+
+        function setSportFilter(sportId) {
+            activeSportFilter = Number(sportId) || 0;
+            const map = { 0: 'sportBtnAll', 1: 'sportBtn1', 4: 'sportBtn4', 5: 'sportBtn5' };
+            Object.values(map).forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.classList.remove('active');
+            });
+            const activeEl = document.getElementById(map[activeSportFilter]);
+            if (activeEl) activeEl.classList.add('active');
+            renderLiveMatches(latestMatches);
+            renderFilteredHistory(latestRows);
+        }
+
+        function filterBySport(list) {
+            if (!activeSportFilter) return list;
+            return list.filter(item => Number(item.sport_id || 1) === activeSportFilter);
         }
 
         function formatFeedTimestamp(value) {
             return value ? `${String(value).replace('T', ' ')} UTC` : '--';
         }
 
+        function getMatchTimestamp(startTs) {
+            if (startTs === null || startTs === undefined || startTs === '') return null;
+            let timestamp = Number(startTs);
+            if (!Number.isFinite(timestamp)) {
+                timestamp = Date.parse(String(startTs));
+            } else if (Math.abs(timestamp) < 100000000000) {
+                timestamp *= 1000;
+            }
+            return Number.isFinite(timestamp) ? timestamp : null;
+        }
+
+        function formatMatchDate(startTs) {
+            const timestamp = getMatchTimestamp(startTs);
+            if (timestamp === null) return '📅 Date à confirmer';
+            const date = new Date(timestamp);
+            if (Number.isNaN(date.getTime())) return '📅 Date à confirmer';
+            const day = String(date.getUTCDate()).padStart(2, '0');
+            const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+            const year = date.getUTCFullYear();
+            const hour = String(date.getUTCHours()).padStart(2, '0');
+            const minute = String(date.getUTCMinutes()).padStart(2, '0');
+            return `📅 ${day}/${month}/${year} · ${hour}:${minute} UTC`;
+        }
+
+        function getPredictionForMatch(match) {
+            const gameId = String(match.game_id);
+            const analysis = latestAnalyses.find(item =>
+                String(item.game_id) === gameId
+                && item.approved === true
+                && item.market_label
+                && item.market_label !== 'Aucun pari'
+            );
+            if (analysis) return analysis;
+
+            const sentPrediction = latestRows.find(item =>
+                String(item.game_id) === gameId
+                && item.prediction_status === 'PENDING'
+                && item.market_label
+                && item.market_label !== 'Aucun pari'
+            );
+            return sentPrediction
+                ? { ...sentPrediction, selection_source: 'Signal envoyé' }
+                : null;
+        }
+
+        function getAbstentionForMatch(match) {
+            return latestAnalyses.find(item =>
+                String(item.game_id) === String(match.game_id)
+                && item.approved !== true
+                && item.motif_abstention
+            ) || null;
+        }
+
+        function updateTraderSummary(matches, visibleMatches) {
+            const counts = {
+                1: matches.filter(match => Number(match.sport_id || 1) === 1).length,
+                4: matches.filter(match => Number(match.sport_id || 1) === 4).length,
+                5: matches.filter(match => Number(match.sport_id || 1) === 5).length
+            };
+            const visibleCounts = {
+                1: visibleMatches.filter(match => Number(match.sport_id || 1) === 1).length,
+                4: visibleMatches.filter(match => Number(match.sport_id || 1) === 4).length,
+                5: visibleMatches.filter(match => Number(match.sport_id || 1) === 5).length
+            };
+            document.getElementById('countFootball').innerText = counts[1];
+            document.getElementById('countBasketball').innerText = counts[4];
+            document.getElementById('countTennis').innerText = counts[5];
+            document.getElementById('summaryMatches').innerText = visibleMatches.length;
+            document.getElementById('summaryFootball').innerText = visibleCounts[1];
+            document.getElementById('summaryBasketball').innerText = visibleCounts[4];
+            document.getElementById('summaryTennis').innerText = visibleCounts[5];
+
+            const odds = visibleMatches
+                .map(getPredictionForMatch)
+                .filter(prediction => prediction && prediction.odds !== null && prediction.odds !== undefined && prediction.odds !== '')
+                .map(prediction => Number(prediction.odds))
+                .filter(value => Number.isFinite(value) && value > 0);
+            const oddsLabel = odds.length
+                ? `${Math.min(...odds).toFixed(2)} – ${Math.max(...odds).toFixed(2)}`
+                : '—';
+            document.getElementById('summaryOdds').innerText = oddsLabel;
+        }
+
         function renderLiveMatches(matches) {
             const container = document.getElementById('liveMatchesList');
-            if (!matches.length) {
-                container.innerHTML = '<div class="live-feed-empty">Aucun match récent reçu du collecteur 1xBet.</div>';
+            const allMatches = Array.isArray(matches) ? matches : [];
+            const bySport = filterBySport(allMatches);
+            const search = (document.getElementById('matchSearch')?.value || '').trim().toLocaleLowerCase();
+            const filtered = bySport.filter(match => {
+                if (!search) return true;
+                const prediction = getPredictionForMatch(match);
+                const searchable = [
+                    match.team1,
+                    match.team2,
+                    match.sport_name,
+                    match.source,
+                    prediction?.market_label,
+                    prediction?.reason
+                ].join(' ').toLocaleLowerCase();
+                return searchable.includes(search);
+            });
+            const sortMode = document.getElementById('matchSort')?.value || 'time-asc';
+            filtered.sort((left, right) => {
+                if (sortMode === 'confidence-desc') {
+                    const leftConfidence = Number(getPredictionForMatch(left)?.confidence_pct);
+                    const rightConfidence = Number(getPredictionForMatch(right)?.confidence_pct);
+                    const leftValue = Number.isFinite(leftConfidence) ? leftConfidence : -1;
+                    const rightValue = Number.isFinite(rightConfidence) ? rightConfidence : -1;
+                    if (leftValue !== rightValue) return rightValue - leftValue;
+                }
+                const leftTime = getMatchTimestamp(left.start_ts) ?? Number.MAX_SAFE_INTEGER;
+                const rightTime = getMatchTimestamp(right.start_ts) ?? Number.MAX_SAFE_INTEGER;
+                return sortMode === 'time-desc' ? rightTime - leftTime : leftTime - rightTime;
+            });
+            updateTraderSummary(allMatches, filtered);
+
+            if (!filtered.length) {
+                container.innerHTML = '<div class="live-feed-empty">Aucun match ne correspond à ces filtres dans le flux actuel.</div>';
                 return;
             }
 
-            container.innerHTML = matches.map(match => {
-                const hasScore = match.status === 'LIVE'
-                    && match.current_score1 !== null
-                    && match.current_score2 !== null;
+            container.innerHTML = filtered.map(match => {
+                const isFinished = match.status === 'FINISHED';
+                const score1 = isFinished ? match.final_score1 : match.current_score1;
+                const score2 = isFinished ? match.final_score2 : match.current_score2;
+                const hasScore = (match.status === 'LIVE' || isFinished)
+                    && score1 !== null
+                    && score1 !== undefined
+                    && score2 !== null
+                    && score2 !== undefined;
                 const score = hasScore
-                    ? `${match.current_score1} - ${match.current_score2}`
-                    : 'Score à venir';
-                const status = match.status === 'LIVE' ? 'EN DIRECT' : 'À VENIR';
-                const markets = Array.isArray(match.markets) ? match.markets : [];
-                const marketHtml = markets.length
-                    ? markets.map(market => {
-                        const label = [market.group, market.label || market.outcome]
-                            .filter(Boolean)
-                            .join(' · ');
-                        return `<div class="live-market">
-                            <span class="live-market-label">${escapeHtml(label || 'Marché 1xBet')}</span>
-                            <span class="live-market-odds">@${escapeHtml(Number(market.odds).toFixed(3))}</span>
-                        </div>`;
-                    }).join('')
-                    : '<div class="live-feed-empty">Aucune cote récente pour ce match.</div>';
+                    ? `${score1} - ${score2}`
+                    : (match.status === 'LIVE' ? 'En cours' : 'Pré-match');
+                const status = isFinished
+                    ? '✅ TERMINÉ'
+                    : (match.status === 'LIVE' ? '🔴 EN DIRECT' : '🕒 PRÉ-MATCH');
+                const sportBadge = `${escapeHtml(match.sport_icon || '⚽')} ${escapeHtml(match.sport_name || 'Football')}`;
+                const sourceBadge = escapeHtml(match.source || '1XBET');
+                const prediction = getPredictionForMatch(match);
+                const odds = prediction && prediction.odds !== null && prediction.odds !== undefined && prediction.odds !== ''
+                    ? Number(prediction.odds)
+                    : null;
+                const confidence = prediction && prediction.confidence_pct !== null && prediction.confidence_pct !== undefined
+                    ? Number(prediction.confidence_pct)
+                    : null;
+                const abstention = getAbstentionForMatch(match);
+                const abstentionLabels = {
+                    seuils_non_atteints: 'Seuils statistiques non atteints',
+                    ia_indisponible: 'Arbitres IA indisponibles — nouvelle évaluation au prochain cycle',
+                    marche_non_rentable: 'Marché non rentable',
+                    donnees_insuffisantes: 'Données insuffisantes'
+                };
+                const contextLines = prediction?.context_lines || abstention?.context_lines || [];
+                const contextMarkup = Array.isArray(contextLines) && contextLines.length
+                    ? `<div class="live-match-context">
+                        <strong>📌 Contexte & facteurs clés</strong>
+                        ${contextLines.map(line => `<span>${escapeHtml(line)}</span>`).join('')}
+                    </div>`
+                    : '';
+                const predictionMarkup = prediction
+                    ? `<div class="live-prediction">
+                        <span class="live-prediction-label">Sélection du bot</span>
+                        <strong>${escapeHtml(prediction.market_label)}</strong>
+                        <div class="live-prediction-details">
+                            ${Number.isFinite(odds) && odds > 0 ? `<span class="live-prediction-odds">@${odds.toFixed(2)}</span>` : ''}
+                            ${Number.isFinite(confidence) ? `<span>Confiance : <strong>${confidence.toFixed(1)}%</strong></span>` : ''}
+                            <span>${escapeHtml(prediction.selection_source || 'Terminat-AI')}</span>
+                        </div>
+                        ${prediction.reason ? `<p class="live-prediction-reason">${escapeHtml(prediction.reason)}</p>` : ''}
+                        ${contextMarkup}
+                    </div>`
+                    : `<div class="live-prediction is-abstention">
+                        <span class="live-prediction-label">Décision du modèle</span>
+                        <strong>Aucun pronostic sélectionné</strong>
+                        <div class="live-prediction-details">${escapeHtml(abstentionLabels[abstention?.motif_abstention] || 'Aucune sélection approuvée ou envoyée pour ce match.')}</div>
+                        ${abstention?.reason ? `<p class="live-prediction-reason">${escapeHtml(abstention.reason)}</p>` : ''}
+                        ${contextMarkup}
+                    </div>`;
 
-                return `<article class="live-match-card">
+                return `<article class="live-match-card ${prediction ? 'is-approved' : ''}">
                     <div class="live-match-topline">
                         <span class="live-match-status">${status}</span>
-                        <span class="live-match-score">${escapeHtml(score)}</span>
+                        <span class="badge-sport">${sportBadge}</span>
                     </div>
                     <div class="live-match-teams">
-                        ${renderTeamBlock(match.team1, match.team1_logo_id)}
-                        <span class="vs-tag">vs</span>
-                        ${renderTeamBlock(match.team2, match.team2_logo_id)}
+                        ${renderTeamBlock(match.team1, match.team1_logo_id, match.team1_logo_url)}
+                        <span class="vs-tag">${escapeHtml(score)}</span>
+                        ${renderTeamBlock(match.team2, match.team2_logo_id, match.team2_logo_url)}
                     </div>
-                    <span class="time-tag">Match #${escapeHtml(match.match_number || '--')}</span>
-                    <div class="live-markets">${marketHtml}</div>
+                    <div class="live-card-meta">
+                        <span>${escapeHtml(formatMatchDate(match.start_ts))}</span>
+                        <span>Ref. <strong>#${escapeHtml(match.match_number || match.game_id || '--')}</strong></span>
+                        <span>Source : <strong>${sourceBadge}</strong></span>
+                    </div>
+                    ${predictionMarkup}
                 </article>`;
             }).join('');
+        }
+
+        async function fetchApiHealth() {
+            const bar = document.getElementById('apiHealthBar');
+            if (!bar) return;
+            try {
+                const res = await fetch('/api/health', { cache: 'no-store' });
+                if (res.status === 401) { window.location.replace('/login'); return; }
+                if (!res.ok) return;
+                const data = await res.json();
+                const apis = Array.isArray(data.apis) ? data.apis : [];
+                bar.innerHTML = '<span class="api-strip-label">APIs Bot</span>' + apis.map(api => {
+                    const cls = `api-${escapeHtml(api.status || 'standby')}`;
+                    const detail = api.detail ? ` <span class="api-detail">(${escapeHtml(api.detail)})</span>` : '';
+                    return `<span class="api-pill ${cls}"><span class="api-dot"></span>${escapeHtml(api.name)}${detail}</span>`;
+                }).join('');
+
+                const aiApis = apis.filter(api =>
+                    ['groq', 'gemini', 'cerebras', 'mistral', 'openrouter'].includes(api.id)
+                );
+                const aiStatuses = aiApis.map(api => {
+                    const labels = {
+                        connected: 'réponse récente',
+                        configured: 'clé configurée',
+                        standby: 'en attente',
+                        missing: 'non configurée',
+                        rate_limited: 'limite atteinte',
+                        error: 'erreur'
+                    };
+                    return `<span class="trader-ai-status">${escapeHtml(api.name)} : ${escapeHtml(labels[api.status] || api.status || 'inconnu')}</span>`;
+                }).join('');
+                const hasRecentResponse = aiApis.some(api => api.status === 'connected');
+                const hasConfiguredProvider = aiApis.some(api =>
+                    api.status === 'connected' || api.status === 'configured'
+                );
+                const availability = document.getElementById('aiAvailability');
+                if (availability) {
+                    availability.classList.toggle('is-available', hasConfiguredProvider);
+                    const title = hasRecentResponse
+                        ? 'Au moins un moteur IA a répondu récemment.'
+                        : hasConfiguredProvider
+                            ? 'Moteur(s) IA configuré(s), sans réponse récente confirmée.'
+                            : 'Aucun moteur IA externe n’est actuellement disponible.';
+                    availability.innerHTML = `<strong>${title}</strong>
+                        <span>Les sélections affichées restent celles enregistrées par le bot; l’analyse statistique locale continue.</span>
+                        <span class="trader-ai-statuses">${aiStatuses || '<span class="trader-ai-status">État IA indisponible</span>'}</span>`;
+                }
+            } catch (err) {
+                console.error('Erreur santé APIs:', err);
+            }
+        }
+
+        async function fetchAiAnalyses() {
+            try {
+                const res = await fetch('/api/analyses?limit=25', { cache: 'no-store' });
+                if (res.status === 401) { window.location.replace('/login'); return; }
+                if (!res.ok) return;
+                const analyses = await res.json();
+                latestAnalyses = Array.isArray(analyses) ? analyses : [];
+                renderLiveMatches(latestMatches);
+            } catch (err) {
+                console.error('Erreur analyses IA:', err);
+            }
         }
 
         async function fetchLiveMatches() {
             const badge = document.getElementById('feedBadge');
             try {
-                const res = await fetch('/api/matches', { cache: 'no-store' });
+                const res = await fetch(`/api/matches?_=${Date.now()}`, { cache: 'no-store' });
                 if (res.status === 401) {
                     window.location.replace('/login');
                     return;
@@ -1885,7 +2743,8 @@ INDEX_HTML = """<!DOCTYPE html>
                     connected ? '1xBet connecté' : 'Flux 1xBet indisponible';
                 document.getElementById('feedUpdatedAt').innerText =
                     `Dernière réception : ${formatFeedTimestamp(data.updated_at)}`;
-                renderLiveMatches(Array.isArray(data.matches) ? data.matches : []);
+                latestMatches = Array.isArray(data.matches) ? data.matches : [];
+                renderLiveMatches(latestMatches);
             } catch (err) {
                 badge.classList.add('feed-disconnected');
                 document.getElementById('feedStatusText').innerText = 'Erreur du flux 1xBet';
@@ -1902,50 +2761,12 @@ INDEX_HTML = """<!DOCTYPE html>
                 }
                 if (!res.ok) return;
                 const data = await res.json();
-                
-                // Metrics
-                const m = data.metrics;
-                document.getElementById('mWinrate').innerText = m.winrate + '%';
-                document.getElementById('mNetProfit').innerText = (m.net_profit >= 0 ? '+' : '') + m.net_profit + 'u';
-                document.getElementById('mWonLost').innerText = `${m.won}G / ${m.lost}P`;
-                document.getElementById('mAvgOdds').innerText = '@' + m.avg_odds;
-
-                // Latest featured
                 const latest = data.latest;
                 if (latest) {
                     if (lastPredictionId !== null && latest.id !== lastPredictionId) {
                         playAlertSound();
                     }
                     lastPredictionId = latest.id;
-
-                    document.getElementById('fPhase').innerText = latest.phase || 'PRE-MATCH';
-                    document.getElementById('fMatchId').innerText = `#${latest.match_number || '--'} · ID ${latest.game_id}`;
-                    document.getElementById('fTeams').innerHTML =
-                        `${renderTeamBlock(latest.team1, latest.team1_logo_id)} <span class="vs-tag">vs</span> ${renderTeamBlock(latest.team2, latest.team2_logo_id)}`;
-                    document.getElementById('fMarket').innerText = `👉 ${latest.market_label}`;
-                    document.getElementById('fOdds').innerText = '@' + latest.odds;
-                    document.getElementById('fConf').innerText = latest.confidence_pct + '%';
-
-                    let badgeHtml = '';
-                    if (latest.prediction_status === 'WON') {
-                        badgeHtml = '<span class="badge-status status-won">🟢 GAGNÉ</span>';
-                    } else if (latest.prediction_status === 'LOST') {
-                        badgeHtml = '<span class="badge-status status-lost">🔴 PERDU</span>';
-                    } else {
-                        badgeHtml = '<span class="badge-status status-pending">⏳ EN ATTENTE</span>';
-                    }
-                    document.getElementById('fStatusBadge').innerHTML = badgeHtml;
-                } else {
-                    document.getElementById('fPhase').innerText = 'AUCUN PARI';
-                    document.getElementById('fMatchId').innerText = 'Aucun ticket actif';
-                    document.getElementById('fTeams').innerText =
-                        'Le flux des matchs continue ; aucun ticket validé en cours.';
-                    document.getElementById('fMarket').innerText =
-                        'Aucun pari ne satisfait actuellement les critères de validation.';
-                    document.getElementById('fOdds').innerText = '--';
-                    document.getElementById('fConf').innerText = '--';
-                    document.getElementById('fStatusBadge').innerHTML =
-                        '<span class="badge-status status-pending">AUCUN TICKET ACTIF</span>';
                 }
             } catch (err) {
                 console.error("Erreur stats:", err);
@@ -1972,13 +2793,22 @@ INDEX_HTML = """<!DOCTYPE html>
                 let statusBadge = '<span class="badge-status status-pending">⏳ EN COURS</span>';
                 if (r.prediction_status === 'WON') statusBadge = '<span class="badge-status status-won">🟢 GAGNÉ</span>';
                 if (r.prediction_status === 'LOST') statusBadge = '<span class="badge-status status-lost">🔴 PERDU</span>';
-                const time = (r.sent_at || '').split(' ')[1] || r.sent_at || '--:--';
+                if (r.prediction_status === 'PENDING' && r.effective_status === 'LIVE') {
+                    statusBadge = '<span class="badge-status status-live">🔴 LIVE</span>';
+                }
+                if (r.prediction_status === 'PENDING' && r.effective_status === 'PRE-MATCH') {
+                    statusBadge = '<span class="badge-status status-pending">⏳ EN ATTENTE</span>';
+                }
+                if (r.prediction_status === 'PENDING' && r.effective_status === 'UNCONFIRMED') {
+                    statusBadge = '<span class="badge-status status-pending">⏳ RÉSULTAT À CONFIRMER</span>';
+                }
+                const matchDate = formatMatchDate(r.start_ts);
 
                 return `
                     <tr>
-                        <td class="time-tag">${time}</td>
-                        <td>${renderMiniTeam(r.team1 || 'Eq1', r.team1_logo_id)} <span class="vs-tag">vs</span> ${renderMiniTeam(r.team2 || 'Eq2', r.team2_logo_id)} <span style="color:var(--text-muted);font-size:0.75rem;">(#${r.match_number || ''})</span></td>
-                        <td>${r.market_label}</td>
+                        <td class="time-tag">${escapeHtml(r.sport_icon || '⚽')} ${escapeHtml(matchDate)}</td>
+                        <td>${renderMiniTeam(r.team1 || 'Eq1', r.team1_logo_id, r.team1_logo_url)} <span class="vs-tag">vs</span> ${renderMiniTeam(r.team2 || 'Eq2', r.team2_logo_id, r.team2_logo_url)} <span style="color:var(--text-muted);font-size:0.75rem;">(#${escapeHtml(r.match_number || '')})</span></td>
+                        <td>${escapeHtml(r.market_label)}</td>
                         <td class="odds-cell">@${r.odds}</td>
                         <td>${r.confidence_pct}%</td>
                         <td>${renderRowScore(r)}</td>
@@ -1986,6 +2816,103 @@ INDEX_HTML = """<!DOCTYPE html>
                     </tr>
                 `;
             }).join('');
+        }
+
+        function renderFilteredHistory(allRows) {
+            const rows = filterBySport(Array.isArray(allRows) ? allRows : []);
+            const wonRows = rows.filter(r => r.prediction_status === 'WON');
+            const lostRows = rows.filter(r => r.prediction_status === 'LOST');
+            const pendingRows = rows.filter(r => {
+                if (r.prediction_status === 'WON' || r.prediction_status === 'LOST') return false;
+                if (!r.sent_at) return true;
+                const sent = new Date(String(r.sent_at).replace(' ', 'T') + 'Z');
+                if (Number.isNaN(sent.getTime())) return true;
+                return Date.now() - sent.getTime() <= 24 * 60 * 60 * 1000;
+            });
+
+            document.getElementById('countWon').innerText = wonRows.length;
+            document.getElementById('countLost').innerText = lostRows.length;
+            document.getElementById('countPending').innerText = pendingRows.length;
+            document.getElementById('wonBadge').innerText = wonRows.length + ' match(s)';
+            document.getElementById('lostBadge').innerText = lostRows.length + ' match(s)';
+            document.getElementById('lostTotalCount').innerText = `${lostRows.length} défaites`;
+
+            let wonProfit = wonRows.reduce((acc, r) => acc + (parseFloat(r.odds) - 1.0), 0);
+            document.getElementById('wonProfitTotal').innerText = '+' + wonProfit.toFixed(2) + 'u net';
+
+            const pendingSection = document.getElementById('pendingSection');
+            if (pendingRows.length > 0 && activeTab === 'dual') {
+                pendingSection.style.display = 'flex';
+                const liveCount = pendingRows.filter(r => r.effective_status === 'LIVE').length;
+                document.getElementById('pendingBadge').innerText =
+                    liveCount > 0
+                        ? `${liveCount} LIVE · ${pendingRows.length - liveCount} attente`
+                        : pendingRows.length + ' match(s)';
+                document.getElementById('pendingTableBody').innerHTML = pendingRows.map(r => {
+                    const matchDate = formatMatchDate(r.start_ts);
+                    const pendingStatus = r.effective_status === 'LIVE'
+                        ? '<span class="badge-status status-live">🔻 LIVE</span>'
+                        : r.effective_status === 'UNCONFIRMED'
+                            ? '<span class="badge-status status-pending">⏳ RÉSULTAT À CONFIRMER</span>'
+                            : '<span class="badge-status status-pending">⏳ EN ATTENTE</span>';
+                    return `
+                        <tr>
+                            <td class="time-tag">${escapeHtml(r.sport_icon || '⚽')} ${escapeHtml(matchDate)}</td>
+                            <td>${renderMiniTeam(r.team1 || 'Eq1', r.team1_logo_id, r.team1_logo_url)} <span class="vs-tag">vs</span> ${renderMiniTeam(r.team2 || 'Eq2', r.team2_logo_id, r.team2_logo_url)} <span style="color:var(--text-muted);font-size:0.75rem;">(#${escapeHtml(r.match_number || '')})</span></td>
+                            <td>${escapeHtml(r.market_label)}</td>
+                            <td class="odds-cell">@${r.odds}</td>
+                            <td>${r.confidence_pct}%</td>
+                            <td>${renderRowScore(r)}</td>
+                            <td>${pendingStatus}</td>
+                        </tr>
+                    `;
+                }).join('');
+            } else if (activeTab === 'dual') {
+                pendingSection.style.display = 'none';
+            }
+
+            const wonTbody = document.getElementById('wonTableBody');
+            if (!wonRows.length) {
+                wonTbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-muted); padding: 25px;">Aucune victoire récente.</td></tr>';
+            } else {
+                wonTbody.innerHTML = wonRows.map(r => {
+                    const matchDate = formatMatchDate(r.start_ts);
+                    const profit = (parseFloat(r.odds) - 1.0).toFixed(2);
+                    return `
+                        <tr>
+                            <td class="time-tag">${escapeHtml(r.sport_icon || '⚽')} ${escapeHtml(matchDate)}</td>
+                            <td>${renderMiniTeam(r.team1 || 'Eq1', r.team1_logo_id, r.team1_logo_url)} <span class="vs-tag">vs</span> ${renderMiniTeam(r.team2 || 'Eq2', r.team2_logo_id, r.team2_logo_url)} <span style="color:var(--text-muted);font-size:0.75rem;">(#${escapeHtml(r.match_number || '')})</span></td>
+                            <td>${escapeHtml(r.market_label)}</td>
+                            <td class="odds-cell">@${r.odds}</td>
+                            <td>${renderRowScore(r)}</td>
+                            <td><span class="gain-pos">+${profit}u</span></td>
+                        </tr>
+                    `;
+                }).join('');
+            }
+
+            const lostTbody = document.getElementById('lostTableBody');
+            if (!lostRows.length) {
+                lostTbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-muted); padding: 25px;">Aucune défaite récente.</td></tr>';
+            } else {
+                lostTbody.innerHTML = lostRows.map(r => {
+                    const matchDate = formatMatchDate(r.start_ts);
+                    return `
+                        <tr>
+                            <td class="time-tag">${escapeHtml(r.sport_icon || '⚽')} ${escapeHtml(matchDate)}</td>
+                            <td>${renderMiniTeam(r.team1 || 'Eq1', r.team1_logo_id, r.team1_logo_url)} <span class="vs-tag">vs</span> ${renderMiniTeam(r.team2 || 'Eq2', r.team2_logo_id, r.team2_logo_url)} <span style="color:var(--text-muted);font-size:0.75rem;">(#${escapeHtml(r.match_number || '')})</span></td>
+                            <td>${escapeHtml(r.market_label)}</td>
+                            <td class="odds-cell">@${r.odds}</td>
+                            <td>${renderRowScore(r)}</td>
+                            <td><span class="gain-neg">-1.00u</span></td>
+                        </tr>
+                    `;
+                }).join('');
+            }
+
+            if (activeTab === 'all' || activeTab === 'pending') {
+                renderAllTable(activeTab === 'pending' ? pendingRows : rows);
+            }
         }
 
         async function fetchHistory() {
@@ -1997,96 +2924,9 @@ INDEX_HTML = """<!DOCTYPE html>
                 }
                 if (!res.ok) return;
                 const rows = await res.json();
-                latestRows = rows;
-                
-                const wonRows = rows.filter(r => r.prediction_status === 'WON');
-                const lostRows = rows.filter(r => r.prediction_status === 'LOST');
-                const pendingRows = rows.filter(r => r.prediction_status !== 'WON' && r.prediction_status !== 'LOST');
-
-                // Mettre à jour les compteurs
-                document.getElementById('countWon').innerText = wonRows.length;
-                document.getElementById('countLost').innerText = lostRows.length;
-                document.getElementById('countPending').innerText = pendingRows.length;
-                document.getElementById('wonBadge').innerText = wonRows.length + ' match(s)';
-                document.getElementById('lostBadge').innerText = lostRows.length + ' match(s)';
-                document.getElementById('lostTotalCount').innerText = `${lostRows.length} défaites`;
-
-                // Calcul du gain net cumulé sur les gagnés
-                let wonProfit = wonRows.reduce((acc, r) => acc + (parseFloat(r.odds) - 1.0), 0);
-                document.getElementById('wonProfitTotal').innerText = '+' + wonProfit.toFixed(2) + 'u net';
-
-                // Gestion de la section En Cours
-                const pendingSection = document.getElementById('pendingSection');
-                if (pendingRows.length > 0 && activeTab === 'dual') {
-                    pendingSection.style.display = 'flex';
-                    document.getElementById('pendingBadge').innerText = pendingRows.length + ' match(s)';
-                    document.getElementById('pendingTableBody').innerHTML = pendingRows.map(r => {
-                        const time = (r.sent_at || '').split(' ')[1] || r.sent_at || '--:--';
-                        return `
-                            <tr>
-                                <td class="time-tag">${time}</td>
-                                <td>${renderMiniTeam(r.team1 || 'Eq1', r.team1_logo_id)} <span class="vs-tag">vs</span> ${renderMiniTeam(r.team2 || 'Eq2', r.team2_logo_id)} <span style="color:var(--text-muted);font-size:0.75rem;">(#${r.match_number || ''})</span></td>
-                                <td>${r.market_label}</td>
-                                <td class="odds-cell">@${r.odds}</td>
-                                <td>${r.confidence_pct}%</td>
-                                <td>${renderRowScore(r)}</td>
-                                <td><span class="badge-status status-pending">⏳ EN ATTENTE</span></td>
-                            </tr>
-                        `;
-                    }).join('');
-                } else if (activeTab === 'dual') {
-                    pendingSection.style.display = 'none';
-                }
-
-                // 🟢 Tableau des GAGNÉS
-                const wonTbody = document.getElementById('wonTableBody');
-                if (!wonRows.length) {
-                    wonTbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-muted); padding: 25px;">Aucune victoire récente.</td></tr>';
-                } else {
-                    wonTbody.innerHTML = wonRows.map(r => {
-                        const time = (r.sent_at || '').split(' ')[1] || r.sent_at || '--:--';
-                        const profit = (parseFloat(r.odds) - 1.0).toFixed(2);
-                        return `
-                            <tr>
-                                <td class="time-tag">${time}</td>
-                                <td>${renderMiniTeam(r.team1 || 'Eq1', r.team1_logo_id)} <span class="vs-tag">vs</span> ${renderMiniTeam(r.team2 || 'Eq2', r.team2_logo_id)} <span style="color:var(--text-muted);font-size:0.75rem;">(#${r.match_number || ''})</span></td>
-                                <td>${r.market_label}</td>
-                                <td class="odds-cell">@${r.odds}</td>
-                                <td>${renderRowScore(r)}</td>
-                                <td><span class="gain-pos">+${profit}u</span></td>
-                            </tr>
-                        `;
-                    }).join('');
-                }
-
-                // 🔴 Tableau des PERDUS
-                const lostTbody = document.getElementById('lostTableBody');
-                if (!lostRows.length) {
-                    lostTbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-muted); padding: 25px;">Aucune défaite récente.</td></tr>';
-                } else {
-                    lostTbody.innerHTML = lostRows.map(r => {
-                        const time = (r.sent_at || '').split(' ')[1] || r.sent_at || '--:--';
-                        return `
-                            <tr>
-                                <td class="time-tag">${time}</td>
-                                <td>${renderMiniTeam(r.team1 || 'Eq1', r.team1_logo_id)} <span class="vs-tag">vs</span> ${renderMiniTeam(r.team2 || 'Eq2', r.team2_logo_id)} <span style="color:var(--text-muted);font-size:0.75rem;">(#${r.match_number || ''})</span></td>
-                                <td>${r.market_label}</td>
-                                <td class="odds-cell">@${r.odds}</td>
-                                <td>${renderRowScore(r)}</td>
-                                <td><span class="gain-neg">-1.00u</span></td>
-                            </tr>
-                        `;
-                    }).join('');
-                }
-
-                // Mise à jour de la table "Tout" si actuellement active
-                if (activeTab === 'all' || activeTab === 'pending') {
-                    if (activeTab === 'pending') {
-                        renderAllTable(pendingRows);
-                    } else {
-                        renderAllTable(rows);
-                    }
-                }
+                latestRows = Array.isArray(rows) ? rows : [];
+                renderFilteredHistory(latestRows);
+                renderLiveMatches(latestMatches);
             } catch (err) {
                 console.error("Erreur historique:", err);
             }
@@ -2096,11 +2936,28 @@ INDEX_HTML = """<!DOCTYPE html>
         fetchDashboard();
         fetchHistory();
         fetchLiveMatches();
+        fetchAiAnalyses();
+        fetchApiHealth();
         setInterval(() => {
             fetchDashboard();
             fetchHistory();
             fetchLiveMatches();
+            fetchAiAnalyses();
+            fetchApiHealth();
         }, 3000);
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) {
+                fetchDashboard();
+                fetchHistory();
+                fetchLiveMatches();
+                fetchAiAnalyses();
+                fetchApiHealth();
+            }
+        });
+        window.addEventListener('pageshow', () => {
+            fetchLiveMatches();
+            fetchHistory();
+        });
     </script>
 </body>
 </html>
@@ -2219,7 +3076,8 @@ LOGIN_HTML = """<!DOCTYPE html>
         .password-toggle {
             position: absolute; top: 50%; right: 6px; width: 38px; height: 38px;
             display: grid; place-items: center; transform: translateY(-50%);
-            border: 0; border-radius: 8px; color: #93a6bf; background: transparent; cursor: pointer;
+            border: 0; border-radius: 8px; color: #93a6bf; background: transparent;
+            cursor: pointer;
         }
         .password-toggle:hover { color: #72f2c3; background: rgba(114, 242, 195, .08); }
         .password-toggle:focus-visible { outline: 2px solid #42d4a7; outline-offset: 1px; }
@@ -2250,7 +3108,9 @@ LOGIN_HTML = """<!DOCTYPE html>
             .login-card { padding: 30px 24px; border-radius: 18px; }
             h2 { font-size: 1.62rem; }
         }
-        @media (max-height: 520px) { body { place-items: start center; } }
+        @media (max-height: 520px) {
+            body { place-items: start center; }
+        }
     </style>
 </head>
 <body>
@@ -2279,8 +3139,18 @@ LOGIN_HTML = """<!DOCTYPE html>
                            placeholder="Votre mot de passe" required>
                     <button class="password-toggle" id="togglePassword" type="button"
                             aria-label="Afficher le mot de passe" aria-controls="password" aria-pressed="false">
-                        <svg class="icon-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
-                        <svg class="icon-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 3 18 18"></path><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"></path><path d="M9.9 5.2A10.7 10.7 0 0 1 12 5c6.4 0 10 7 10 7a15.7 15.7 0 0 1-3.1 3.8"></path><path d="M6.2 6.2C3.5 8 2 12 2 12s3.6 7 10 7a10.7 10.7 0 0 0 4-.8"></path></svg>
+                        <svg class="icon-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"></path>
+                            <circle cx="12" cy="12" r="3"></circle>
+                        </svg>
+                        <svg class="icon-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                             stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="m3 3 18 18"></path>
+                            <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"></path>
+                            <path d="M9.9 5.2A10.7 10.7 0 0 1 12 5c6.4 0 10 7 10 7a15.7 15.7 0 0 1-3.1 3.8"></path>
+                            <path d="M6.2 6.2C3.5 8 2 12 2 12s3.6 7 10 7a10.7 10.7 0 0 0 4-.8"></path>
+                        </svg>
                     </button>
                 </div>
             </div>
@@ -2295,7 +3165,10 @@ LOGIN_HTML = """<!DOCTYPE html>
             const isVisible = passwordInput.type === "text";
             passwordInput.type = isVisible ? "password" : "text";
             passwordToggle.setAttribute("aria-pressed", String(!isVisible));
-            passwordToggle.setAttribute("aria-label", isVisible ? "Afficher le mot de passe" : "Masquer le mot de passe");
+            passwordToggle.setAttribute(
+                "aria-label",
+                isVisible ? "Afficher le mot de passe" : "Masquer le mot de passe"
+            );
         });
     </script>
 </body>
@@ -2382,7 +3255,11 @@ def create_app() -> web.Application:
     app.router.add_post("/logout", logout)
     app.router.add_get("/api/stats", api_stats)
     app.router.add_get("/api/history", api_history)
+    app.router.add_get("/api/coupons", api_coupons)
+    app.router.add_get("/coupons.html", coupons_page)
     app.router.add_get("/api/matches", api_matches)
+    app.router.add_get("/api/analyses", api_analyses)
+    app.router.add_get("/api/health", api_health)
     return app
 
 

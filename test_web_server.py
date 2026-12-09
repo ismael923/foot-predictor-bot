@@ -48,6 +48,30 @@ class DashboardAuthenticationTests(unittest.IsolatedAsyncioTestCase):
             web_server.INDEX_HTML,
         )
 
+    def test_registered_team_logos_use_the_higher_resolution_asset(self):
+        self.assertIn(
+            "https://v3.traincdn.com/resized/size40/sfiles/logo_teams/${id}.png",
+            web_server.INDEX_HTML,
+        )
+        self.assertNotIn("/resized/size24/sfiles/logo_teams/", web_server.INDEX_HTML)
+
+    def test_live_match_cards_show_predictions_without_market_odds(self):
+        self.assertIn("Rencontres suivies", web_server.INDEX_HTML)
+        self.assertIn("item.approved === true", web_server.INDEX_HTML)
+        self.assertIn("Sélection du bot", web_server.INDEX_HTML)
+        self.assertIn("Aucun pronostic sélectionné", web_server.INDEX_HTML)
+        self.assertIn("✅ TERMINÉ", web_server.INDEX_HTML)
+        self.assertIn("match.final_score1", web_server.INDEX_HTML)
+        self.assertIn("getAbstentionForMatch", web_server.INDEX_HTML)
+        self.assertIn("ia_indisponible", web_server.INDEX_HTML)
+        self.assertIn("live-match-context", web_server.INDEX_HTML)
+        self.assertIn("contextLines.map(line =>", web_server.INDEX_HTML)
+        self.assertIn('id="matchSearch"', web_server.INDEX_HTML)
+        self.assertIn('id="matchSort"', web_server.INDEX_HTML)
+        self.assertIn('id="aiAvailability"', web_server.INDEX_HTML)
+        self.assertNotIn("markets.map(", web_server.INDEX_HTML)
+        self.assertNotIn("live-market-odds", web_server.INDEX_HTML)
+
     def test_local_font_faces_are_used_on_both_pages(self):
         noto_flags_face = (
             "@font-face {\n"
@@ -195,6 +219,52 @@ class MissingDashboardCredentialsTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.close()
 
+
+class DashboardApiHealthTests(unittest.TestCase):
+    def test_analysis_history_exposes_saved_abstention_motif(self):
+        from collector import MatchHistoryRepository
+
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "dashboard.db"
+            repository = MatchHistoryRepository(database)
+            repository.record_ai_analysis(
+                {"game_id": "motif-match", "status": "PRE-MATCH"},
+                {
+                    "approved": False,
+                    "reason": "Aucun arbitre IA n'a répondu.",
+                    "motif_abstention": "ia_indisponible",
+                    "dashboard_context_lines": [
+                        "• Compétition : Ligue des champions de l'UEFA",
+                        "• Absences : Équipe : Joueur absent",
+                    ],
+                },
+            )
+
+            analyses = web_server._dashboard_data.get_ai_analyses_history(
+                db_path=database
+            )
+
+            self.assertEqual(analyses[0]["motif_abstention"], "ia_indisponible")
+            self.assertEqual(
+                analyses[0]["context_lines"],
+                [
+                    "• Compétition : Ligue des champions de l'UEFA",
+                    "• Absences : Équipe : Joueur absent",
+                ],
+            )
+            repository.close()
+
+    def test_only_groq_is_reported_as_an_ai_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "dashboard.db"
+            with patch.dict(os.environ, {}, clear=True):
+                health = web_server._dashboard_data.get_api_health_status(database)
+
+        ai_providers = [
+            api for api in health["apis"] if api["id"] == "groq"
+        ]
+        self.assertEqual(len(ai_providers), 1)
+
     def test_credentials_can_be_loaded_from_local_env_file(self):
         with tempfile.TemporaryDirectory() as directory:
             env_path = Path(directory) / ".env"
@@ -283,7 +353,7 @@ class DashboardMarketIntegrityTests(unittest.TestCase):
                         game_id, match_number, team1, team1_logo_id, team2,
                         team2_logo_id, status, updated_at
                     ) VALUES (?, ?, 'Paris Saint-Germain', '999999',
-                              'Manchester City', '888888', 'FINISHED', ?)
+                              'Manchester City', '888888', 'LIVE', ?)
                     """,
                     [
                         ("official", "214", "2026-11-17 17:00:00"),
@@ -316,6 +386,7 @@ class DashboardMarketIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(history[0]["team1_logo_id"], "180439")
         self.assertEqual(history[0]["team2_logo_id"], "202183")
+        self.assertEqual(history[0]["effective_status"], "LIVE")
 
     def test_featured_prediction_requires_a_fresh_pending_match(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -392,6 +463,8 @@ class DashboardMarketIntegrityTests(unittest.TestCase):
                         status TEXT,
                         current_score1 INTEGER,
                         current_score2 INTEGER,
+                        final_score1 INTEGER,
+                        final_score2 INTEGER,
                         updated_at TEXT
                     );
                     CREATE TABLE regulation_markets_history (
@@ -414,11 +487,25 @@ class DashboardMarketIntegrityTests(unittest.TestCase):
                     );
                     INSERT INTO matches_history VALUES (
                         'live-1', '123', 'Home', 'Away', '999999', '888888',
-                        'LIVE', 4, 3, CURRENT_TIMESTAMP
+                        'LIVE', 4, 3, NULL, NULL, CURRENT_TIMESTAMP
                     );
                     INSERT INTO matches_history VALUES (
                         'stale-1', '124', 'Old Home', 'Old Away', NULL, NULL,
-                        'LIVE', 2, 1, datetime('now', '-10 minutes')
+                        'LIVE', 2, 1, NULL, NULL, datetime('now', '-10 minutes')
+                    );
+                    INSERT INTO matches_history VALUES (
+                        'prematch-1', '127', 'Future Home', 'Future Away',
+                        NULL, NULL, 'PRE-MATCH', NULL, NULL, NULL, NULL,
+                        CURRENT_TIMESTAMP
+                    );
+                    INSERT INTO matches_history VALUES (
+                        'finished-1', '125', 'Finished Home', 'Finished Away',
+                        NULL, NULL, 'FINISHED', 2, 1, 2, 1, CURRENT_TIMESTAMP
+                    );
+                    INSERT INTO matches_history VALUES (
+                        'finished-old', '126', 'Old Finished Home', 'Old Finished Away',
+                        NULL, NULL, 'FINISHED', 1, 0, 1, 0,
+                        datetime('now', '-2 days')
                     );
                     INSERT INTO regulation_markets_history VALUES (
                         'live-1', 'total:9:2.5', 17, 9, 2.5,
@@ -460,7 +547,15 @@ class DashboardMarketIntegrityTests(unittest.TestCase):
             feed = web_server._dashboard_data.get_live_feed(db_path=database)
 
         self.assertTrue(feed["connected"])
-        self.assertEqual(len(feed["matches"]), 1)
+        self.assertEqual(len(feed["matches"]), 2)
+        self.assertEqual(
+            [match["status"] for match in feed["matches"]],
+            ["LIVE", "PRE-MATCH"],
+        )
+        self.assertNotIn(
+            "finished-1",
+            [match["game_id"] for match in feed["matches"]],
+        )
         match = feed["matches"][0]
         self.assertEqual(match["current_score1"], 4)
         self.assertEqual(match["current_score2"], 3)

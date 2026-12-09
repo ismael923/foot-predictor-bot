@@ -10,7 +10,11 @@ services:
       - key: DATA_SOURCE
         value: API
       - key: FEED_API_URL
-        value: https://1xbet.com/fr
+        value: https://1xbet.mobi/service-api/main-line-feed/v3/games1x2?cfView=3&count=40&fcountry=165&gr=448&grMode=4&lng=fr&ref=165
+      - key: BASKETBALL_FEED_URL
+        value: https://1xbet.mobi/service-api/main-line-feed/v3/games1x2?cfView=3&count=40&fcountry=165&gr=448&grMode=4&lng=fr&ref=165&sportId=3
+      - key: TENNIS_FEED_URL
+        value: https://1xbet.mobi/service-api/main-line-feed/v3/games1x2?cfView=3&count=40&fcountry=165&gr=448&grMode=4&lng=fr&ref=165&sportId=4
       - key: MIN_ODDS
         value: "1.25"
       - key: MIN_CONFIDENCE

@@ -1,43 +1,47 @@
 {
-  "id": 770161562,
+  "id": 1000001,
+  "sport": {
+    "id": 1,
+    "name": "Football"
+  },
   "liga": {
     "id": 2627439,
-    "name": "FC24. Penalty"
+    "name": "Ligue 1"
+  },
+  "opponent1": {
+    "id": 1,
+    "fullName": "Paris Saint-Germain"
+  },
+  "opponent2": {
+    "id": 2,
+    "fullName": "Olympique de Marseille"
   },
   "nonStarted": true,
-  "statusLineStr": "Match de test local",
-  "timer": {
-    "timeRun": false,
-    "timeSec": 120
-  },
+  "statusLineStr": "Match de démonstration (données synthétiques)",
   "scores": {
     "scoreOpp1": 0,
     "scoreOpp2": 0,
-    "fullScore": {
-      "S1": 0,
-      "S2": 0
+    "timer": {
+      "timeRun": false,
+      "timeSec": 0
     }
   },
   "eventGroups": [
     {
-      "groupId": 19,
+      "groupId": 1,
+      "name": "Résultat du match",
       "events": [
-        [
-          { "type": 11273, "parameter": 4, "cf": 2.1 },
-          { "type": 11274, "parameter": 4, "cf": 1.9 },
-          { "type": 11273, "parameter": 5, "cf": 1.75 },
-          { "type": 11274, "parameter": 5, "cf": 2.15 }
-        ]
+        { "type": 1, "name": "1", "cf": 2.1 },
+        { "type": 2, "name": "X", "cf": 3.4 },
+        { "type": 3, "name": "2", "cf": 3.2 }
       ]
     },
     {
-      "groupId": 136,
+      "groupId": 17,
+      "name": "Total",
       "events": [
-        [
-          { "type": 731, "cf": 11.5, "eventParams": { "params": ["4", "3"] } },
-          { "type": 731, "cf": 10.2, "eventParams": { "params": ["5", "4"] } },
-          { "type": 731, "cf": 13.0, "eventParams": { "params": ["4", "2"] } }
-        ]
+        { "type": 11, "parameter": "2.5", "cf": 1.9 },
+        { "type": 12, "parameter": "2.5", "cf": 1.9 }
       ]
     }
   ]

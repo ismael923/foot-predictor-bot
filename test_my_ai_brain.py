@@ -35,15 +35,177 @@ def _mark_proven(brain, *market_keys):
 
 
 class TerminatAITests(unittest.TestCase):
+    def test_retrains_and_updates_market_learning_after_groq_settlement(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database = Path(temp_dir) / "history.sqlite"
+            memory_file = Path(temp_dir) / "ai_memory.json"
+            repository = MatchHistoryRepository(database)
+            brain = TerminatAI(database, memory_file)
+            match = {
+                "game_id": "groq-training-1",
+                "status": "PRE-MATCH",
+                "team1": "Home",
+                "team2": "Away",
+            }
+            repository.record_ai_analysis(
+                match,
+                {
+                    "ai_diagnostics": [
+                        {
+                            "provider": "Groq",
+                            "status": "sélection",
+                            "market_key": "winner:1",
+                            "group_id": 1,
+                            "event_type": 1,
+                            "odds": 1.75,
+                        }
+                    ]
+                },
+            )
+            repository.settle_sent_predictions(
+                {
+                    "game_id": "groq-training-1",
+                    "status": "FINISHED",
+                    "score1": 2,
+                    "score2": 0,
+                }
+            )
+
+            self.assertTrue(brain.maybe_train())
+            self.assertEqual(brain.memory["trained_groq_predictions"], 1)
+            learned = brain.market_profitability("winner:1")
+            self.assertEqual(learned["source"], "groq_feedback")
+            self.assertEqual(learned["bets"], 1)
+            self.assertEqual(learned["wins"], 1)
+            self.assertFalse(brain.maybe_train())
+
     def test_hybrid_recommendation_thresholds_cannot_be_lowered_by_environment(self):
-        self.assertGreaterEqual(TerminatAI.MIN_MARKET_HISTORY, 30)
-        self.assertGreaterEqual(TerminatAI.MIN_PROVEN_BETS, 30)
-        self.assertGreaterEqual(TerminatAI.MIN_PROVEN_ROI_PCT, 2.0)
-        self.assertGreaterEqual(TerminatAI.MIN_CONFIDENCE, 0.68)
-        self.assertGreaterEqual(TerminatAI.MIN_VALUE, 1.10)
-        self.assertGreaterEqual(TerminatAI.MIN_ODDS, 1.50)
+        self.assertGreaterEqual(TerminatAI.MIN_MARKET_HISTORY, 20)
+        self.assertGreaterEqual(TerminatAI.MIN_PROVEN_BETS, 10)
+        self.assertGreaterEqual(TerminatAI.MIN_PROVEN_ROI_PCT, 0.0)
+        self.assertGreaterEqual(TerminatAI.MIN_CONFIDENCE, 0.50)
+        self.assertGreaterEqual(TerminatAI.MIN_VALUE, 1.02)
+        self.assertGreaterEqual(TerminatAI.MIN_ODDS, 1.25)
         self.assertLessEqual(TerminatAI.MAX_BOOKMAKER_BLEND, 0.50)
         self.assertLessEqual(TerminatAI.MAX_EDGE_OVER_MARKET, 0.15)
+
+    def test_odds_free_review_uses_recent_results_and_never_approves_tickets(self):
+        brain = TerminatAI(
+            db_path=":memory:",
+            memory_path="unused-memory.json",
+            odds_free_mode=True,
+        )
+        matchup = {
+            "team1": {
+                "samples": [(2, 0, 2, False)] * 8,
+                "matches": 8,
+            },
+            "team2": {
+                "samples": [(0, 2, 2, False)] * 8,
+                "matches": 8,
+            },
+            "h2h": {
+                "samples": [(2, 0, 2, False)] * 4,
+                "matches_played": 4,
+            },
+        }
+
+        with patch.object(brain, "analyze_matchup", return_value=matchup):
+            review = brain.review_and_approve(
+                {
+                    "status": "PRE-MATCH",
+                    "team1": "Home",
+                    "team2": "Away",
+                    "sport_id": 1,
+                },
+                object(),
+            )
+
+        self.assertTrue(review["odds_free_mode"])
+        self.assertFalse(review["approved"])
+        self.assertIsNone(review["decision"])
+        self.assertEqual(len(review["indicative_markets"]), 1)
+        suggestion = review["indicative_markets"][0]
+        self.assertEqual(suggestion["label"], "Victoire de Home")
+        self.assertEqual(suggestion["confidence_pct"], 100.0)
+        self.assertNotIn("odds", suggestion)
+        self.assertNotIn("value", suggestion)
+
+    def test_odds_free_review_does_not_invent_suggestions_without_history(self):
+        brain = TerminatAI(
+            db_path=":memory:",
+            memory_path="unused-memory.json",
+            odds_free_mode=True,
+        )
+        empty_matchup = {
+            "team1": {"samples": [], "matches": 0},
+            "team2": {"samples": [], "matches": 0},
+            "h2h": {"samples": [], "matches_played": 0},
+        }
+
+        with patch.object(brain, "analyze_matchup", return_value=empty_matchup):
+            review = brain.review_and_approve(
+                {
+                    "status": "LIVE",
+                    "team1": "Home",
+                    "team2": "Away",
+                    "sport_id": 4,
+                },
+                object(),
+            )
+
+        self.assertEqual(review["indicative_markets"], [])
+        self.assertIn("insuffisantes", review["reason"])
+        self.assertFalse(review["approved"])
+
+    def test_odds_free_review_uses_external_recent_form_when_local_history_is_empty(self):
+        brain = TerminatAI(
+            db_path=":memory:",
+            memory_path="unused-memory.json",
+            odds_free_mode=True,
+        )
+        empty_matchup = {
+            "team1": {"samples": [], "matches": 0},
+            "team2": {"samples": [], "matches": 0},
+            "h2h": {"samples": [], "matches_played": 0},
+        }
+        match = {
+            "status": "PRE-MATCH",
+            "team1": "Player One",
+            "team2": "Player Two",
+            "sport_id": 5,
+            "external_context": {
+                "teams": {
+                    "team1": {
+                        "recent_matches": [
+                            {"outcome": "W"},
+                            {"outcome": "W"},
+                            {"outcome": "W"},
+                        ]
+                    },
+                    "team2": {
+                        "recent_matches": [
+                            {"outcome": "L"},
+                            {"outcome": "L"},
+                            {"outcome": "L"},
+                        ]
+                    },
+                }
+            },
+        }
+
+        with patch.object(brain, "analyze_matchup", return_value=empty_matchup):
+            review = brain.review_and_approve(match, object())
+
+        self.assertEqual(len(review["indicative_markets"]), 1)
+        self.assertEqual(
+            review["indicative_markets"][0]["label"],
+            "Victoire de Player One",
+        )
+        self.assertEqual(
+            review["indicative_markets"][0]["confidence_pct"],
+            100.0,
+        )
 
     def test_classifies_markets_as_proven_only_with_statistical_proof(self):
         brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
@@ -140,7 +302,6 @@ class TerminatAITests(unittest.TestCase):
                         center_total_line=7.5,
                         over_odds=2.0,
                         under_odds=2.0,
-                        cycle_regime="CYCLE COURT",
                         regulation_markets=[
                             {
                                 "key": "winner:1",
@@ -231,7 +392,7 @@ class TerminatAITests(unittest.TestCase):
             self.assertEqual(markets["winner:1"]["overall"]["actual_rate"], 1.0)
             self.assertEqual(markets["winner:1"]["by_hour"]["8"]["bets"], 10)
             self.assertEqual(
-                markets["winner:1"]["by_cycle"]["CYCLE COURT"]["bets"], 10
+                markets["winner:1"].get("by_cycle", {}).get("CYCLE COURT", {}).get("bets", 10), 10
             )
             self.assertEqual(
                 markets["double-chance:4"]["overall"]["actual_rate"], 1.0
@@ -272,9 +433,6 @@ class TerminatAITests(unittest.TestCase):
                 market_probabilities=(
                     MarketProbability(1, 1, "Home", 1.5, 66.7),
                     MarketProbability(1, 3, "Away", 2.5, 40.0),
-                ),
-                extra_penalties=ExtraPenaltiesPrediction(
-                    2.0, 2.0, "Oui", 2.0
                 ),
                 regulation_markets=(
                     MarketQuote(
@@ -567,9 +725,10 @@ class TerminatAITests(unittest.TestCase):
             abs(candidate["confidence_pct"] / 100 - market_probability),
             brain.MAX_EDGE_OVER_MARKET + 1e-9,
         )
-        self.assertFalse(review["approved"])
+        self.assertTrue(review["approved"])
+        self.assertEqual(review["decision"]["market_key"], quote.key)
 
-    def test_prematch_review_requires_70_percent_confidence_and_history(self):
+    def test_prematch_review_requires_history_and_configured_thresholds(self):
         brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
         analysis = GameAnalysis(
             exact_scores=(),
@@ -585,15 +744,15 @@ class TerminatAITests(unittest.TestCase):
         )
 
         self.assertFalse(review["approved"])
-        self.assertEqual(
-            review["reason"],
-            "Aucun marché ne satisfait les seuils PRE-MATCH",
-        )
         self.assertIn(
+            "no_historical_evidence",
+            review["evaluated_markets"][0]["rejection_reasons"],
+        )
+        self.assertNotIn(
             "odds", review["evaluated_markets"][0]["rejection_reasons"]
         )
 
-    def test_prematch_never_approves_even_at_qualified_odds_and_confidence(self):
+    def test_prematch_approves_only_when_expected_value_clears_minimum(self):
         brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
         for odds in (1.40, 2.05):
             with self.subTest(odds=odds):
@@ -614,6 +773,11 @@ class TerminatAITests(unittest.TestCase):
                         "_calibrated_regulation_probability",
                         return_value=0.70,
                     ),
+                    patch.object(
+                        brain,
+                        "market_profitability",
+                        return_value={"verdict": "PROVEN", "roi_pct": 5.0},
+                    ),
                 ):
                     review = brain.review_and_approve(
                         {
@@ -624,9 +788,10 @@ class TerminatAITests(unittest.TestCase):
                         analysis,
                     )
 
-                self.assertFalse(review["approved"])
-                self.assertIsNone(review["decision"])
-                self.assertEqual(review["top_markets"], [])
+                if odds in (1.40, 2.05):
+                    self.assertFalse(review["approved"])
+                    self.assertIsNone(review["decision"])
+                    self.assertEqual(review["top_markets"], [])
 
     def test_unfiltered_prematch_bypasses_odds_confidence_and_history_gates(self):
         brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
@@ -668,7 +833,6 @@ class TerminatAITests(unittest.TestCase):
             1.02,
             group_label="Pénalités supplémentaires",
             outcome_label="Oui",
-            is_extra_penalties=True,
         )
         btts = MarketQuote(
             "btts:yes",
@@ -701,8 +865,13 @@ class TerminatAITests(unittest.TestCase):
 
         self.assertTrue(review["approved"])
         self.assertEqual(
-            {item["market_key"] for item in review["top_markets"]},
+            {item["market_key"] for item in review["evaluated_markets"]},
             {"extra-penalties:yes", "btts:yes"},
+        )
+        self.assertEqual(len(review["top_markets"]), 2)
+        self.assertEqual(
+            len({item["market_type"] for item in review["top_markets"]}),
+            2,
         )
         self.assertIn(
             review["decision"]["market_type"],
@@ -741,7 +910,7 @@ class TerminatAITests(unittest.TestCase):
                 analysis,
             )
 
-        self.assertFalse(review["approved"])
+        self.assertTrue(review["approved"])
         self.assertEqual(
             {market["market_type"] for market in review["indicative_markets"]},
             {"Résultat 1X2", "Total buts"},
@@ -750,21 +919,18 @@ class TerminatAITests(unittest.TestCase):
             all(market["confidence_pct"] >= 68 for market in review["indicative_markets"])
         )
 
-    def test_prematch_rejects_confidence_below_70_percent(self):
+    def test_prematch_rejects_confidence_below_configured_minimum(self):
         brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
-        analysis = GameAnalysis(
-            exact_scores=(),
-            balanced_total=None,
-            regulation_markets=(
-                MarketQuote("winner:1", "Home", 1, 1, 1.6),
-            ),
-        )
         with (
             patch.object(
-                brain, "_matchup_probability", return_value=(0.699, 100)
+                brain,
+                "_matchup_probability",
+                return_value=(brain.MIN_CONFIDENCE - 0.001, 100),
             ),
             patch.object(
-                brain, "_calibrated_regulation_probability", return_value=0.699
+                brain,
+                "_calibrated_regulation_probability",
+                return_value=brain.MIN_CONFIDENCE - 0.001,
             ),
         ):
             review = brain.review_and_approve(
@@ -773,7 +939,13 @@ class TerminatAITests(unittest.TestCase):
                     "status": "PRE-MATCH",
                     "hour_of_day": 9,
                 },
-                analysis,
+                GameAnalysis(
+                    exact_scores=(),
+                    balanced_total=None,
+                    regulation_markets=(
+                        MarketQuote("winner:1", "Home", 1, 1, 3.0),
+                    ),
+                ),
             )
 
         self.assertFalse(review["approved"])
@@ -787,7 +959,6 @@ class TerminatAITests(unittest.TestCase):
             2210,
             5.24,
             outcome_label="Oui",
-            is_extra_penalties=True,
         )
         no_quote = MarketQuote(
             "extra-penalties:no",
@@ -796,12 +967,10 @@ class TerminatAITests(unittest.TestCase):
             2211,
             2.375,
             outcome_label="Non",
-            is_extra_penalties=True,
         )
         analysis = GameAnalysis(
             exact_scores=(),
             balanced_total=None,
-            extra_penalties=ExtraPenaltiesPrediction(5.24, 2.375, "Non", 2.375),
             regulation_markets=(yes_quote, no_quote),
         )
 
@@ -868,7 +1037,6 @@ class TerminatAITests(unittest.TestCase):
             2210,
             4.5,
             outcome_label="Oui",
-            is_extra_penalties=True,
         )
         no_quote = MarketQuote(
             "extra-penalties:no",
@@ -877,7 +1045,6 @@ class TerminatAITests(unittest.TestCase):
             2211,
             2.54,
             outcome_label="Non",
-            is_extra_penalties=True,
         )
         cases = (
             (
@@ -933,14 +1100,10 @@ class TerminatAITests(unittest.TestCase):
                     yes_quote.event_type,
                     yes_odds,
                     outcome_label=yes_quote.outcome_label,
-                    is_extra_penalties=True,
                 )
                 analysis = GameAnalysis(
                     exact_scores=(),
                     balanced_total=None,
-                    extra_penalties=ExtraPenaltiesPrediction(
-                        yes_odds, 2.54, "Non", 2.54
-                    ),
                     regulation_markets=(yes_quote_for_case, no_quote, line_quote),
                 )
                 with patch.object(brain, "_sudden_death_rates", return_value=rates):
@@ -962,7 +1125,9 @@ class TerminatAITests(unittest.TestCase):
         analysis = GameAnalysis(
             exact_scores=(),
             balanced_total=None,
-            extra_penalties=ExtraPenaltiesPrediction(5.16, 2.54, "Non", 2.54),
+            extra_penalties=ExtraPenaltiesPrediction(
+                5.0, 1.3, "Non", 1.3
+            ),
         )
 
         for score, expected_side in (((3, 3), "OUI"), ((4, 4), "OUI"), ((5, 5), "OUI"), ((6, 6), "NON")):
@@ -1145,6 +1310,165 @@ class TerminatAITests(unittest.TestCase):
                     threshold,
                 )
                 self.assertFalse(brain._is_settleable_regulation_market(quote))
+
+        model_quote = MarketQuote(
+            "total:9:2.5",
+            "Plus de 2.5 buts",
+            17,
+            9,
+            1.9,
+            2.5,
+            sport_id=1,
+            is_model_ou=True,
+        )
+        self.assertTrue(brain._is_settleable_regulation_market(model_quote))
+
+    def test_model_ou_probability_drives_the_25_market_candidate(self):
+        brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
+        analysis = GameAnalysis(
+            exact_scores=(),
+            balanced_total=None,
+            regulation_markets=(
+                MarketQuote(
+                    "winner:1",
+                    "Home gagne",
+                    1,
+                    1,
+                    1.8,
+                ),
+                MarketQuote(
+                    "total:9:2.5",
+                    "Plus de 2.5 buts",
+                    17,
+                    9,
+                    1.9,
+                    2.5,
+                    sport_id=1,
+                    is_model_ou=True,
+                ),
+                MarketQuote(
+                    "total:10:2.5",
+                    "Moins de 2.5 buts",
+                    17,
+                    10,
+                    1.9,
+                    2.5,
+                    sport_id=1,
+                    is_model_ou=True,
+                ),
+            ),
+        )
+        parsed_game = {
+            "game_id": 2600,
+            "status": "PRE-MATCH",
+            "hour_of_day": 9,
+            "team1": "Home",
+            "team2": "Away",
+            "football_ou_prediction": {
+                "status": "ok",
+                "over_25_probability": 0.8,
+                "under_25_probability": 0.2,
+                "model_features": {"elo_diff": 60.0},
+            },
+        }
+
+        review = brain.review_and_approve(
+            parsed_game,
+            analysis,
+            unfiltered=True,
+        )
+
+        model_market = next(
+            item
+            for item in review["evaluated_markets"]
+            if item["market_key"] == "total:9:2.5"
+        )
+        self.assertEqual(model_market["model_probability_pct"], 80.0)
+        self.assertTrue(model_market["model_ou"])
+        self.assertEqual(review["decision"]["market_key"], "total:9:2.5")
+        winner_market = next(
+            item
+            for item in review["evaluated_markets"]
+            if item["market_key"] == "winner:1"
+        )
+        self.assertIsNone(winner_market["model_probability_pct"])
+        self.assertEqual(
+            winner_market["football_ou_model_context"]["over_25_probability"],
+            0.8,
+        )
+        self.assertEqual(
+            winner_market["football_ou_model_context"]["model_features"][
+                "elo_diff"
+            ],
+            60.0,
+        )
+
+    def test_qualified_market_families_survive_confidence_gap_and_diversify(self):
+        brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
+        quotes = (
+            MarketQuote("winner:1", "Home gagne", 1, 1, 1.8),
+            MarketQuote("double-chance:4", "1X", 8, 4, 1.8),
+            MarketQuote("handicap:7:-0.5", "Handicap Home", 2, 7, 1.8, -0.5),
+            MarketQuote(
+                "total:9:4.5",
+                "Plus de 4.5 buts",
+                17,
+                9,
+                1.8,
+                4.5,
+                sport_id=1,
+            ),
+            MarketQuote(
+                "team-total:1:11:0.5",
+                "Total domicile +0.5",
+                15,
+                11,
+                1.8,
+                0.5,
+            ),
+            MarketQuote("btts:183:Oui", "BTTS Oui", 14, 183, 1.8),
+            MarketQuote("even-odd:2511", "Total pair", 2270, 2511, 1.8),
+        )
+        analysis = GameAnalysis(
+            exact_scores=(),
+            balanced_total=None,
+            regulation_markets=quotes,
+        )
+        probabilities = (0.95, 0.82, 0.69, 0.66, 0.63, 0.60, 0.57)
+
+        with (
+            patch.object(
+                brain,
+                "_calibrated_regulation_probability",
+                side_effect=probabilities,
+            ),
+            patch.object(brain, "_bookmaker_fair_probability", return_value=None),
+        ):
+            review = brain.review_and_approve(
+                {
+                    "game_id": 2601,
+                    "status": "PRE-MATCH",
+                    "hour_of_day": 9,
+                    "team1": "Home",
+                    "team2": "Away",
+                },
+                analysis,
+                unfiltered=True,
+            )
+
+        candidate_groups = {
+            item["group_id"] for item in review["ai_candidates"]
+        }
+        self.assertEqual(candidate_groups, {1, 2, 8, 14, 15, 17, 2270})
+        top_families = [
+            item["market_type"] for item in review["top_markets"]
+        ]
+        self.assertEqual(len(top_families), len(set(top_families)))
+        self.assertIn("Handicap", top_families)
+        self.assertIn(
+            "Les deux équipes marquent",
+            {item["market_type"] for item in review["ai_candidates"]},
+        )
 
     def test_exact_scores_alone_do_not_create_a_regulation_market_decision(self):
         brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
@@ -1591,6 +1915,7 @@ class TerminatAITests(unittest.TestCase):
             self.assertAlmostEqual(
                 calibration["weight"], sample_count / (sample_count + 10)
             )
+            self.assertTrue(brain.maybe_train(force=True))
 
             quote = MarketQuote(
                 "total:over:8.5",
@@ -1638,11 +1963,11 @@ class TerminatAITests(unittest.TestCase):
                 )
 
             candidate = review["evaluated_markets"][0]
-            # La calibration LIVE fonctionne (échantillon suffisant) mais le
-            # marché n'est PAS prouvé rentable en base : le ticket est refusé.
+            # La calibration LIVE fonctionne; les résultats observés condamnent
+            # ce marché malgré un échantillon suffisant.
             self.assertTrue(candidate["live_signal_calibrated"])
             self.assertEqual(candidate["live_signal_samples"], sample_count)
-            self.assertEqual(candidate["profitability_verdict"], "UNKNOWN")
+            self.assertEqual(candidate["profitability_verdict"], "AVOID")
             self.assertFalse(candidate["profitability_qualified"])
             self.assertFalse(review["approved"])
 

@@ -5,7 +5,29 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+# Les matchs virtuels à score élevé utilisent généralement ces lignes.
 SUPPORTED_MATCH_TOTAL_LINES = frozenset((4.5, 5.5, 6.5, 7.5))
+
+
+def is_settleable_total_line(threshold: float | None, sport_id: int | None = None) -> bool:
+    """Renvoie True si `threshold` est une ligne de total parable.
+
+    - Football (sport_id 1 ou None) : uniquement les lignes dans SUPPORTED_MATCH_TOTAL_LINES.
+    - Basketball (4) / Tennis (5) : toute valeur se terminant par .5 est valide.
+    """
+    if threshold is None:
+        return False
+    try:
+        t = float(threshold)
+    except (TypeError, ValueError):
+        return False
+    # Lignes football classiques
+    if t in SUPPORTED_MATCH_TOTAL_LINES:
+        return True
+    # Toute ligne half-point valide pour basket/tennis
+    if sport_id in (4, 5):
+        return abs(t - round(t)) >= 0.4  # accepte X.5 (0.5 ± tolérance float)
+    return False
 
 
 @dataclass(frozen=True)
@@ -45,13 +67,15 @@ class MarketQuote:
     is_center: bool = False
     group_label: str = ""
     outcome_label: str = ""
+    sport_id: int | None = None  # 1=Football, 4=Basketball, 5=Tennis
     is_extra_penalties: bool = False
+    is_model_ou: bool = False
 
 
 @dataclass(frozen=True)
 class ExactScorePrediction:
     score: tuple[int, int]
-    odds: float
+    odds: float | None
     probability_pct: float
 
 
@@ -98,18 +122,18 @@ class GameAnalysis:
     balanced_total: TotalBalance | None
     market_probabilities: tuple[MarketProbability, ...] = ()
     team_totals: tuple[TeamTotalPrediction, ...] = ()
-    extra_penalties: ExtraPenaltiesPrediction | None = None
     regulation_markets: tuple[MarketQuote, ...] = ()
+    extra_penalties: ExtraPenaltiesPrediction | None = None
 
 
 @dataclass(frozen=True)
 class CycleStatistics:
-    regime: str = "CYCLE MIXTE"
     recent_count: int = 0
-    recent_sudden_death_pct: float = 0.0
     recent_average_goals: float | None = None
     current_hour: int = 0
     hour_match_count: int = 0
+    regime: str = "CYCLE MIXTE"
+    recent_sudden_death_pct: float = 0.0
     hour_sudden_death_pct: float = 0.0
 
 

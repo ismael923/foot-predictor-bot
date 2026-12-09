@@ -1,0 +1,144 @@
+{
+  "id": "match_12345",
+  "game_id": "match_12345",
+  "team1": "Paris Saint-Germain",
+  "team2": "Olympique de Marseille",
+  "opponent1": { "fullName": "Paris Saint-Germain", "fullNameEng": "Paris Saint-Germain" },
+  "opponent2": { "fullName": "Olympique de Marseille", "fullNameEng": "Olympique de Marseille" },
+  "team1_logo_id": "12345",
+  "team2_logo_id": "67890",
+  "liga": { "id": "12821", "name": "Ligue 1", "nameEng": "Ligue 1", "fullName": "Ligue 1 Uber Eats" },
+  "startTs": 1735689600,
+  "status": "PRE-MATCH",
+  "score1": null,
+  "score2": null,
+  "final_score1": null,
+  "final_score2": null,
+  "half_time_score1": null,
+  "half_time_score2": null,
+  "eventGroups": [
+    {
+      "groupId": 1,
+      "events": [
+        { "type": 1, "cf": 1.85, "name": "Paris Saint-Germain" },
+        { "type": 2, "cf": 3.40, "name": "Match nul" },
+        { "type": 3, "cf": 4.20, "name": "Olympique de Marseille" }
+      ]
+    },
+    {
+      "groupId": 17,
+      "events": [
+        { "type": 9, "parameter": "2.5", "cf": 1.95, "name": "Plus de 2.5 buts" },
+        { "type": 10, "parameter": "2.5", "cf": 1.85, "name": "Moins de 2.5 buts" }
+      ]
+    },
+    {
+      "groupId": 19,
+      "events": [
+        { "type": 180, "cf": 1.55, "name": "Les deux équipes marquent : Oui" },
+        { "type": 181, "cf": 2.40, "name": "Les deux équipes marquent : Non" }
+      ]
+    },
+    {
+      "groupId": 136,
+      "events": [
+        { "type": 731, "cf": 8.50, "name": "1-0", "parameter": "1.000" },
+        { "type": 731, "cf": 9.20, "name": "1-1", "parameter": "1.001" },
+        { "type": 731, "cf": 11.00, "name": "2-1", "parameter": "2.001" }
+      ]
+    }
+  ],
+  "regulation_markets": [
+    { "key": "winner:1", "group_id": 1, "event_type": 1, "odds": 1.85, "label": "Paris Saint-Germain", "group_label": "Résultat 1X2", "outcome_label": "Paris Saint-Germain" },
+    { "key": "winner:2", "group_id": 1, "event_type": 2, "odds": 3.40, "label": "Match nul", "group_label": "Résultat 1X2", "outcome_label": "Match nul" },
+    { "key": "winner:3", "group_id": 1, "event_type": 3, "odds": 4.20, "label": "Olympique de Marseille", "group_label": "Résultat 1X2", "outcome_label": "Olympique de Marseille" },
+    { "key": "total:9:2.5", "group_id": 17, "event_type": 9, "odds": 1.95, "threshold": 2.5, "label": "Plus de 2.5 buts", "group_label": "Total buts", "outcome_label": "Plus de 2.5 buts" },
+    { "key": "btts:180:Oui", "group_id": 19, "event_type": 180, "odds": 1.55, "label": "Les deux équipes marquent : Oui", "group_label": "Les deux équipes marquent", "outcome_label": "Oui" }
+  ],
+  "market_quotes": [
+    { "key": "winner:1", "label": "Paris Saint-Germain", "group_id": 1, "event_type": 1, "odds": 1.85 },
+    { "key": "total:9:2.5", "label": "Plus de 2.5 buts", "group_id": 17, "event_type": 9, "odds": 1.95, "threshold": 2.5 },
+    { "key": "score:1:0", "label": "Score exact 1-0", "group_id": 136, "event_type": 731, "odds": 8.50, "score": [1, 0] }
+  ],
+  "external_context": {
+    "source": "1xBet / ESPN / Open-Meteo",
+    "league": "ligue1",
+    "league_name": "Ligue 1",
+    "weather": { "city": "Paris", "temperature_c": 18.0, "conditions": "Ciel dégagé" },
+    "teams": {
+      "team1": {
+        "name": "Paris Saint-Germain",
+        "standing": { "rank": 1, "played": 25, "wins": 18, "draws": 5, "losses": 2, "points": 59 },
+        "recent_matches": [
+          { "opponent": "Lyon", "score": "2-1", "outcome": "W", "home": true },
+          { "opponent": "Monaco", "score": "1-1", "outcome": "D", "home": false },
+          { "opponent": "Lille", "score": "3-0", "outcome": "W", "home": true }
+        ],
+        "injuries": []
+      },
+      "team2": {
+        "name": "Olympique de Marseille",
+        "standing": { "rank": 4, "played": 25, "wins": 14, "draws": 6, "losses": 5, "points": 48 },
+        "recent_matches": [
+          { "opponent": "Nice", "score": "0-2", "outcome": "L", "home": false },
+          { "opponent": "Rennes", "score": "2-1", "outcome": "W", "home": true },
+          { "opponent": "Nantes", "score": "1-1", "outcome": "D", "home": false }
+        ],
+        "injuries": []
+      }
+    }
+  },
+  "corners_avg_team1": 5.2,
+  "corners_avg_team2": 4.8,
+  "cards_avg_team1": 1.8,
+  "cards_avg_team2": 2.1,
+  "shots_on_target_avg_team1": 6.1,
+  "shots_on_target_avg_team2": 4.9,
+  "historical_matches": [
+    {
+      "team1": "Paris Saint-Germain",
+      "team2": "Olympique de Marseille",
+      "score1": 3,
+      "score2": 1,
+      "half_time_score1": 2,
+      "half_time_score2": 1,
+      "status": "FINISHED"
+    },
+    {
+      "team1": "Olympique de Marseille",
+      "team2": "Paris Saint-Germain",
+      "score1": 0,
+      "score2": 2,
+      "half_time_score1": 0,
+      "half_time_score2": 2,
+      "status": "FINISHED"
+    },
+    {
+      "team1": "Paris Saint-Germain",
+      "team2": "AS Monaco",
+      "score1": 1,
+      "score2": 1,
+      "half_time_score1": 1,
+      "half_time_score2": 1,
+      "status": "FINISHED"
+    },
+    {
+      "team1": "Olympique de Marseille",
+      "team2": "LOSC Lille",
+      "score1": 1,
+      "score2": 0,
+      "half_time_score1": 1,
+      "half_time_score2": 0,
+      "status": "FINISHED"
+    },
+    {
+      "team1": "Paris Saint-Germain",
+      "team2": "Stade Rennais",
+      "score1": 2,
+      "score2": 0,
+      "half_time_score1": 1,
+      "half_time_score2": 0,
+      "status": "FINISHED"
+    }
+  ]
+}

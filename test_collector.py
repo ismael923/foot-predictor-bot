@@ -1,9 +1,11 @@
+import asyncio
 import json
 import os
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -47,6 +49,167 @@ class MatchHistoryRepositoryTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_model_ou_25_ticket_is_settled_from_the_final_score(self):
+        match = {
+            "game_id": "model-ou-25",
+            "team1": "Home",
+            "team2": "Away",
+            "status": "PRE-MATCH",
+        }
+        decision = {
+            "market_key": "total:9:2.5",
+            "label": "Total : Plus de 2.5 buts",
+            "group_id": 17,
+            "event_type": 9,
+            "threshold": 2.5,
+            "odds": 1.9,
+            "confidence_pct": 65.0,
+        }
+
+        self.assertTrue(self.repository.reserve_sent_prediction(match, decision))
+        self.repository.mark_prediction_sent("model-ou-25", "PRE-MATCH")
+        self.assertEqual(
+            self.repository.settle_sent_predictions(
+                {
+                    "game_id": "model-ou-25",
+                    "status": "FINISHED",
+                    "score1": 2,
+                    "score2": 1,
+                }
+            ),
+            1,
+        )
+        with closing(sqlite3.connect(self.database)) as connection:
+            status = connection.execute(
+                "SELECT prediction_status FROM sent_predictions WHERE game_id = ?",
+                ("model-ou-25",),
+            ).fetchone()[0]
+
+        self.assertEqual(status, "WON")
+
+    def test_group_19_btts_uses_market_identity_not_sudden_death_codes(self):
+        selections = (
+            ("btts:180:Oui", 180, "Les deux équipes marquent : Oui", 1, 1),
+            ("btts:181:Non", 181, "Les deux équipes marquent : Non", 1, 0),
+        )
+        for index, (market_key, event_type, label, score1, score2) in enumerate(
+            selections
+        ):
+            game_id = f"group-19-btts-{index}"
+            match = {
+                "game_id": game_id,
+                "team1": "Home",
+                "team2": "Away",
+                "status": "PRE-MATCH",
+            }
+            decision = {
+                "market_key": market_key,
+                "label": label,
+                "group_id": 19,
+                "event_type": event_type,
+                "odds": 1.8,
+                "confidence_pct": 65.0,
+            }
+            self.assertTrue(self.repository.reserve_sent_prediction(match, decision))
+            self.repository.mark_prediction_sent(game_id, "PRE-MATCH", market_key)
+            self.repository.settle_sent_predictions(
+                {
+                    "game_id": game_id,
+                    "status": "FINISHED",
+                    "score1": score1,
+                    "score2": score2,
+                }
+            )
+
+        with closing(sqlite3.connect(self.database)) as connection:
+            statuses = connection.execute(
+                """
+                SELECT market_key, prediction_status
+                FROM sent_predictions
+                WHERE game_id LIKE 'group-19-btts-%'
+                ORDER BY game_id
+                """
+            ).fetchall()
+        self.assertEqual(
+            statuses,
+            [("btts:180:Oui", "WON"), ("btts:181:Non", "WON")],
+        )
+        self.assertEqual(
+            MatchHistoryRepository._prediction_result(
+                19,
+                180,
+                None,
+                1,
+                1,
+                market_key="btts:180:Non",
+            ),
+            "VOID",
+        )
+
+    def test_existing_match_phase_ticket_allows_second_distinct_market(self):
+        database = self.database.parent / "legacy_predictions.db"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute(
+                """
+                CREATE TABLE sent_predictions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    game_id TEXT NOT NULL,
+                    phase TEXT NOT NULL DEFAULT 'LIVE',
+                    market_key TEXT NOT NULL,
+                    market_label TEXT NOT NULL,
+                    group_id INTEGER NOT NULL,
+                    event_type INTEGER NOT NULL,
+                    threshold REAL,
+                    odds REAL NOT NULL,
+                    confidence_pct REAL NOT NULL,
+                    delivery_status TEXT NOT NULL DEFAULT 'SENDING',
+                    prediction_status TEXT NOT NULL DEFAULT 'PENDING',
+                    final_score1 INTEGER,
+                    final_score2 INTEGER,
+                    sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    settled_at TEXT,
+                    UNIQUE(game_id, phase)
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO sent_predictions (
+                    game_id, phase, market_key, market_label, group_id,
+                    event_type, odds, confidence_pct, delivery_status
+                ) VALUES (
+                    'two-markets', 'PRE-MATCH', 'winner:1', 'Victoire domicile',
+                    1, 1, 1.8, 60, 'SENT'
+                )
+                """
+            )
+            connection.commit()
+
+        repository = MatchHistoryRepository(database)
+        match = {
+            "game_id": "two-markets",
+            "status": "PRE-MATCH",
+        }
+        self.assertTrue(
+            repository.reserve_sent_prediction(
+                match,
+                {
+                    "market_key": "total:9:2.5",
+                    "label": "Plus de 2.5 buts",
+                    "group_id": 17,
+                    "event_type": 9,
+                    "threshold": 2.5,
+                    "odds": 1.9,
+                    "confidence_pct": 65,
+                },
+            )
+        )
+        self.assertEqual(
+            len(repository.get_reserved_predictions("two-markets", "PRE-MATCH")),
+            2,
+        )
+        repository.close()
 
     def _record(self, match):
         self.repository.record_match(
@@ -126,6 +289,347 @@ class MatchHistoryRepositoryTests(unittest.TestCase):
 
         self.assertEqual(row, (4, 3, None, None))
 
+    def test_record_match_preserves_espn_logos_and_kickoff_on_update(self):
+        kickoff = "2026-12-02T18:45:00Z"
+        self._record(
+            {
+                "game_id": "espn_4_123",
+                "team1": "Home",
+                "team2": "Away",
+                "team1_logo_url": "https://example.test/home.png",
+                "team2_logo_url": "https://example.test/away.png",
+                "startTs": kickoff,
+                "status": "PRE-MATCH",
+                "score1": 0,
+                "score2": 0,
+            }
+        )
+        self._record(
+            {
+                "game_id": "espn_4_123",
+                "team1": "Home",
+                "team2": "Away",
+                "status": "LIVE",
+                "score1": 1,
+                "score2": 0,
+            }
+        )
+
+        with closing(sqlite3.connect(self.database)) as connection:
+            row = connection.execute(
+                """
+                SELECT team1_logo_url, team2_logo_url, start_ts
+                FROM matches_history
+                WHERE game_id = 'espn_4_123'
+                """
+            ).fetchone()
+
+        expected_start_ts = int(datetime.fromisoformat(kickoff.replace("Z", "+00:00")).timestamp())
+        self.assertEqual(
+            row,
+            (
+                "https://example.test/home.png",
+                "https://example.test/away.png",
+                expected_start_ts,
+            ),
+        )
+
+    def test_find_duplicate_source_match_matches_other_source_and_reversed_teams(self):
+        start_ts = 1796194800
+        self._record(
+            {
+                "game_id": "xbet-1",
+                "sport_id": 4,
+                "sport_name": "Basketball",
+                "_source": "1xbet",
+                "team1": "Home",
+                "team2": "Away",
+                "startTs": start_ts,
+                "status": "PRE-MATCH",
+            }
+        )
+
+        duplicate = self.repository.find_duplicate_source_match(
+            {
+                "game_id": "espn_4_123",
+                "sport_id": 4,
+                "_source": "espn",
+                "team1": "Away",
+                "team2": "Home",
+                "startTs": start_ts,
+                "status": "PRE-MATCH",
+            }
+        )
+
+        self.assertEqual(duplicate, ("xbet-1", "1xbet"))
+
+    def test_get_unsettled_matches_returns_only_non_finished_matches(self):
+        self._record(
+            {
+                "game_id": 422,
+                "team1": "Live Home",
+                "team2": "Live Away",
+                "status": "LIVE",
+                "score1": 1,
+                "score2": 0,
+            }
+        )
+        self._record(
+            {
+                "game_id": 423,
+                "team1": "Finished Home",
+                "team2": "Finished Away",
+                "status": "FINISHED",
+                "score1": 2,
+                "score2": 1,
+            }
+        )
+
+        matches = self.repository.get_unsettled_matches()
+
+        self.assertEqual([match["game_id"] for match in matches], ["422"])
+        self.assertEqual(matches[0]["team1"], "Live Home")
+
+    def test_reconciles_reversed_livescore_teams_and_preserves_known_final_score(self):
+        self._record(
+            {
+                "game_id": 424,
+                "team1": "Home",
+                "team2": "Away",
+                "status": "LIVE",
+                "score1": 0,
+                "score2": 0,
+            }
+        )
+        event = {
+            "event_id": "livescore-424",
+            "competition": "Test League",
+            "team1": "Away",
+            "team2": "Home",
+            "status": "FINISHED",
+            "score1": 2,
+            "score2": 1,
+            "half_time_score1": 1,
+            "half_time_score2": 0,
+        }
+
+        result = self.repository.record_livescore_event(event)
+        conflicting_update = self.repository.record_livescore_event(
+            {**event, "score1": 3}
+        )
+
+        self.assertEqual(result["game_id"], "424")
+        self.assertEqual(result["status"], "RECONCILED")
+        self.assertEqual((result["score1"], result["score2"]), (1, 2))
+        self.assertEqual(conflicting_update["status"], "CONFLICT")
+        with closing(sqlite3.connect(self.database)) as connection:
+            row = connection.execute(
+                """
+                SELECT status, current_score1, current_score2, half_time_score1,
+                       half_time_score2, final_score1, final_score2, total_goals
+                FROM matches_history
+                WHERE game_id = '424'
+                """
+            ).fetchone()
+
+        self.assertEqual(row, ("FINISHED", 1, 2, 0, 1, 1, 2, 3))
+
+    def test_reconciles_cached_finished_livescore_events_and_settles_pending_ticket(self):
+        start_ts = 1795960800
+        match = {
+            "game_id": "stale-sassuolo",
+            "team1": "Sassuolo Calcio",
+            "team2": "SSC Naples",
+            "start_ts": start_ts,
+            "status": "PRE-MATCH",
+        }
+        self._record(match)
+        self.assertTrue(
+            self.repository.reserve_sent_prediction(
+                match,
+                {
+                    "market_key": "total:10:3.5",
+                    "label": "Moins de 3.5 buts",
+                    "group_id": 17,
+                    "event_type": 10,
+                    "threshold": 3.5,
+                    "odds": 1.8,
+                    "confidence_pct": 70.0,
+                },
+            )
+        )
+        self.repository.mark_prediction_sent("stale-sassuolo", "PRE-MATCH")
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute(
+                """
+                INSERT INTO livescore_events (
+                    event_id, game_id, competition, team1, team2, start_ts,
+                    status, score1, score2, half_time_score1,
+                    half_time_score2, reconciliation_status
+                ) VALUES (
+                    'cached-sassuolo', NULL, 'Serie A', 'Sassuolo',
+                    'Napoli', ?, 'FINISHED', 0, 0, 0, 0, 'UNMATCHED'
+                )
+                """,
+                (start_ts,),
+            )
+
+        result = self.repository.reconcile_pending_predictions()
+
+        self.assertEqual(result["tickets"], 1)
+        with closing(sqlite3.connect(self.database)) as connection:
+            ticket = connection.execute(
+                """
+                SELECT prediction_status, final_score1, final_score2
+                FROM sent_predictions
+                WHERE game_id = 'stale-sassuolo'
+                """
+            ).fetchone()
+            match_status = connection.execute(
+                """
+                SELECT status, final_score1, final_score2
+                FROM matches_history
+                WHERE game_id = 'stale-sassuolo'
+                """
+            ).fetchone()
+
+        self.assertEqual(ticket, ("WON", 0, 0))
+        self.assertEqual(match_status, ("FINISHED", 0, 0))
+
+    def test_livescore_does_not_link_same_teams_to_a_different_kickoff(self):
+        self._record(
+            {
+                "game_id": "future-sassuolo",
+                "team1": "Sassuolo Calcio",
+                "team2": "SSC Naples",
+                "start_ts": 1795960800 + 2 * 24 * 60 * 60,
+                "status": "PRE-MATCH",
+            }
+        )
+
+        result = self.repository.record_livescore_event(
+            {
+                "event_id": "old-sassuolo",
+                "team1": "Sassuolo",
+                "team2": "Napoli",
+                "start_ts": 1795960800,
+                "status": "FINISHED",
+                "score1": 0,
+                "score2": 0,
+            }
+        )
+
+        self.assertEqual(result["status"], "UNMATCHED")
+        self.assertIsNone(result["game_id"])
+
+    def test_initialization_migrates_legacy_livescore_game_id_column(self):
+        database = Path(self.temp_dir.name) / "legacy_livescore.db"
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute(
+                """
+                CREATE TABLE livescore_events (
+                    event_id TEXT PRIMARY KEY,
+                    linked_game_id TEXT,
+                    competition TEXT,
+                    team1 TEXT NOT NULL,
+                    team2 TEXT NOT NULL,
+                    start_ts INTEGER,
+                    status TEXT NOT NULL,
+                    score1 INTEGER,
+                    score2 INTEGER,
+                    half_time_score1 INTEGER,
+                    half_time_score2 INTEGER,
+                    reconciliation_status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO livescore_events (
+                    event_id, linked_game_id, competition, team1, team2,
+                    status, reconciliation_status
+                )
+                VALUES ('legacy-event', '424', 'Test League', 'Home', 'Away',
+                        'LIVE', 'LINKED')
+                """
+            )
+            connection.commit()
+
+        repository = MatchHistoryRepository(database)
+        try:
+            repository.record_match(
+                {
+                    "game_id": 424,
+                    "team1": "Home",
+                    "team2": "Away",
+                    "status": "LIVE",
+                    "score1": 0,
+                    "score2": 0,
+                },
+                fav_team="Home",
+                fav_odds=1.7,
+                center_total_line=8.5,
+                over_odds=1.6,
+                under_odds=2.1,
+            )
+            result = repository.record_livescore_event(
+                {
+                    "event_id": "legacy-event",
+                    "competition": "Test League",
+                    "team1": "Home",
+                    "team2": "Away",
+                    "status": "LIVE",
+                    "score1": 1,
+                    "score2": 0,
+                }
+            )
+        finally:
+            repository.close()
+
+        self.assertEqual(result["status"], "LINKED")
+        self.assertEqual(result["game_id"], "424")
+        with closing(sqlite3.connect(database)) as connection:
+            row = connection.execute(
+                """
+                SELECT game_id, linked_game_id
+                FROM livescore_events
+                WHERE event_id = 'legacy-event'
+                """
+            ).fetchone()
+        self.assertEqual(row, ("424", "424"))
+
+    def test_livescore_event_is_not_applied_when_match_mapping_is_ambiguous(self):
+        for game_id in (425, 426):
+            self._record(
+                {
+                    "game_id": game_id,
+                    "team1": "Same Home",
+                    "team2": "Same Away",
+                    "status": "LIVE",
+                    "score1": 0,
+                    "score2": 0,
+                }
+            )
+
+        result = self.repository.record_livescore_event(
+            {
+                "event_id": "ambiguous-match",
+                "team1": "Same Home",
+                "team2": "Same Away",
+                "status": "FINISHED",
+                "score1": 2,
+                "score2": 0,
+            }
+        )
+
+        self.assertEqual(result["status"], "AMBIGUOUS")
+        self.assertIsNone(result["game_id"])
+        self.assertEqual(
+            [match["game_id"] for match in self.repository.get_unsettled_matches()],
+            ["426", "425"],
+        )
+
     def test_initialization_migrates_current_scores_into_existing_history(self):
         database = self.database.parent / "legacy.db"
         with closing(sqlite3.connect(database)) as connection:
@@ -163,6 +667,9 @@ class MatchHistoryRepositoryTests(unittest.TestCase):
 
         self.assertIn("current_score1", columns)
         self.assertIn("current_score2", columns)
+        self.assertIn("team1_logo_url", columns)
+        self.assertIn("team2_logo_url", columns)
+        self.assertIn("start_ts", columns)
 
     def test_team_logo_ids_are_locked_per_team_and_match(self):
         self._record(
@@ -616,8 +1123,159 @@ class MatchHistoryRepositoryTests(unittest.TestCase):
         self.assertEqual(stats["sent"], 1)
         self.assertEqual(stats["win_rate_pct"], 100.0)
 
+    def test_settles_existing_half_time_predictions_and_ai_reviews(self):
+        prematch = {
+            "game_id": "half-time-1",
+            "team1": "Home",
+            "team2": "Away",
+            "status": "PRE-MATCH",
+        }
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.execute(
+                """
+                INSERT INTO half_time_score_predictions (
+                    game_id, phase, predicted_score1, predicted_score2,
+                    odds, probability_pct, hour_of_day, source
+                )
+                VALUES ('half-time-1', 'PRE-MATCH', 1, 0, 1.8, 60.0, 12, '1XBET')
+                """
+            )
+            connection.commit()
+        self.repository.record_ai_analysis(
+            prematch,
+            {
+                "approved": True,
+                "reason": "test",
+                "decision": {"market_key": "winner:1"},
+            },
+        )
+        self._record(
+            {
+                **prematch,
+                "status": "FINISHED",
+                "score1": 3,
+                "score2": 1,
+                "half_time_score": {"S1": 1, "S2": 0},
+            }
+        )
+        self.assertEqual(
+            self.repository.settle_half_time_exact_score_predictions(
+                {
+                    "game_id": "half-time-1",
+                    "status": "FINISHED",
+                    "half_time_score1": 1,
+                    "half_time_score2": 0,
+                }
+            ),
+            1,
+        )
+        with closing(sqlite3.connect(self.database)) as connection:
+            prediction_row = connection.execute(
+                """
+                SELECT prediction_status, final_score1, final_score2, source
+                FROM half_time_score_predictions
+                WHERE game_id = 'half-time-1'
+                """
+            ).fetchone()
+            review_row = connection.execute(
+                """
+                SELECT approved, market_key
+                FROM ai_analysis_history
+                WHERE game_id = 'half-time-1'
+                """
+            ).fetchone()
+
+        self.assertEqual(prediction_row, ("WON", 1, 0, "1XBET"))
+        self.assertEqual(review_row, (1, "winner:1"))
+        self.assertEqual(
+            self.repository.reconcile_pending_predictions(),
+            {
+                "tickets": 0,
+                "exact_scores": 0,
+                "half_time_scores": 0,
+                "ambiguous_deliveries": 0,
+            },
+        )
+
+    def test_records_and_settles_groq_market_selections(self):
+        prematch = {
+            "game_id": "groq-feedback-1",
+            "team1": "Home",
+            "team2": "Away",
+            "status": "PRE-MATCH",
+        }
+        self.repository.record_ai_analysis(
+            prematch,
+            {
+                "ai_diagnostics": [
+                    {
+                        "provider": "Groq",
+                        "status": "sélection",
+                        "market_key": "winner:1",
+                        "group_id": 1,
+                        "event_type": 1,
+                        "odds": 1.75,
+                        "web_research": "Source officielle : https://example.test",
+                    }
+                ]
+            },
+        )
+
+        with closing(sqlite3.connect(self.database)) as connection:
+            pending = connection.execute(
+                """
+                SELECT market_key, group_id, event_type, odds, outcome
+                FROM groq_prediction_feedback
+                WHERE game_id = 'groq-feedback-1'
+                """
+            ).fetchone()
+        self.assertEqual(
+            pending,
+            ("winner:1", 1, 1, 1.75, "PENDING"),
+        )
+
+        self.repository.settle_sent_predictions(
+            {
+                "game_id": "groq-feedback-1",
+                "status": "FINISHED",
+                "score1": 2,
+                "score2": 0,
+            }
+        )
+        with closing(sqlite3.connect(self.database)) as connection:
+            settled = connection.execute(
+                """
+                SELECT outcome, final_score1, final_score2, settled_at
+                FROM groq_prediction_feedback
+                WHERE game_id = 'groq-feedback-1'
+                """
+            ).fetchone()
+
+        self.assertEqual(settled[:3], ("WON", 2, 0))
+        self.assertIsNotNone(settled[3])
+
 
 class CollectorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_collector_offloads_match_processing_from_event_loop(self):
+        event = {"id": 101}
+        processor = Mock()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            event_path = Path(temp_dir) / "events.json"
+            event_path.write_text("{}", encoding="utf-8")
+            run_in_thread = asyncio.to_thread
+            with (
+                patch("collector._iter_game_events", return_value=[event]),
+                patch("collector._is_fc24_penalty_event", return_value=True),
+                patch(
+                    "collector.asyncio.to_thread",
+                    new=AsyncMock(wraps=run_in_thread),
+                ) as to_thread,
+            ):
+                await LocalFileCollector(processor, event_path).run()
+
+        processor.process_game_event.assert_called_once_with(event)
+        to_thread.assert_awaited_once_with(processor.process_game_event, event)
+
     def test_api_defaults_to_five_second_polling(self):
         self.assertEqual(DEFAULT_POLL_INTERVAL_SEC, 5.0)
         self.assertEqual(DEFAULT_CHAMPIONSHIP_ID, 2627439)
@@ -1291,7 +1949,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         await LocalFileCollector(processor).run()
 
         self.assertEqual(len(processor.events), 1)
-        self.assertEqual(processor.events[0]["id"], 770161562)
+        self.assertEqual(processor.events[0]["id"], 1000001)
 
 
 if __name__ == "__main__":

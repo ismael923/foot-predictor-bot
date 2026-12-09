@@ -8,10 +8,14 @@ echo     🚀 DEMARRAGE DU BOT & DU SERVEUR WEB TERMINAT-AI
 echo ===================================================================
 echo.
 
-:: 1. Liberer le port 8080 si un ancien processus est reste bloque
-echo [*] Verification et nettoyage du port 8080...
-taskkill /F /FI "IMAGENAME eq python.exe" 2>nul
-timeout /t 1 /nobreak >nul
+:: 1. Verifier le port sans arreter les autres processus Python
+echo [*] Verification du port 8080...
+powershell -NoProfile -Command "$listener = Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue; if ($listener) { exit 1 }"
+if errorlevel 1 (
+    echo [ERREUR] Le port 8080 est deja utilise. Arretez uniquement le service concerne puis relancez.
+    pause
+    exit /b 1
+)
 
 :: 2. Trouver l'environnement virtuel
 set "VENV_PYTHON=%~dp0.venv\Scripts\python.exe"
