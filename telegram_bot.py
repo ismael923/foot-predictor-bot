@@ -34,7 +34,12 @@ try:
     from src.config import (
         TELEGRAM_BOT_TOKEN as _CFG_TELEGRAM_BOT_TOKEN,
         TELEGRAM_CHAT_ID as _CFG_TELEGRAM_CHAT_ID,
-        GROQ_API_KEY as _CFG_GROQ_API_KEY,
+        OLLAMA_BASE_URL as _CFG_OLLAMA_BASE_URL,
+        OLLAMA_MODEL as _CFG_OLLAMA_MODEL,
+        OLLAMA_TIMEOUT_SECONDS as _CFG_OLLAMA_TIMEOUT_SECONDS,
+        OLLAMA_NUM_CTX as _CFG_OLLAMA_NUM_CTX,
+        MATCH_PREDICTION_ENGINE_PATH as _CFG_MATCH_PREDICTION_ENGINE_PATH,
+        SPORTS_PREDICTION_MODEL_PATH as _CFG_SPORTS_PREDICTION_MODEL_PATH,
         HISTORY_DB_PATH as _CFG_HISTORY_DB_PATH,
         SIGNAL_DROP_PCT as _CFG_SIGNAL_DROP_PCT,
         SIGNAL_WINDOW_SEC as _CFG_SIGNAL_WINDOW_SEC,
@@ -42,12 +47,22 @@ try:
         MAX_ODDS as _CFG_MAX_ODDS,
         MIN_CONFIDENCE as _CFG_MIN_CONFIDENCE,
     )
+
     from src.api_endpoints import TelegramEndpoints as _CFG_TELEGRAM_ENDPOINTS
 
     if _CFG_TELEGRAM_BOT_TOKEN:
         TELEGRAM_API = _CFG_TELEGRAM_ENDPOINTS.BASE_URL
 except ImportError:
     _CFG_HISTORY_DB_PATH = Path(__file__).with_name("football_history.db")
+    _CFG_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+    _CFG_OLLAMA_MODEL = "qwen3:0.6b"
+    _CFG_OLLAMA_TIMEOUT_SECONDS = 75.0
+    _CFG_OLLAMA_NUM_CTX = 4096
+    _CFG_MATCH_PREDICTION_ENGINE_PATH = r"D:\AI-Models\match-prediction-engine"
+    _CFG_SPORTS_PREDICTION_MODEL_PATH = str(
+        Path(__file__).with_name("artifacts")
+        / "sports_prediction_model.joblib"
+    )
 
 from team_logo_registry import normalize_logo_id
 from domain_models import (
@@ -73,8 +88,7 @@ class AsyncCollector(Protocol):
 
 
 TELEGRAM_API = "https://api.telegram.org"
-GROQ_MATCH_COOLDOWN_SEC = 30.0
-GROQ_RATE_LIMIT_BACKOFF_SEC = 60.0
+AI_MATCH_COOLDOWN_SEC = 30.0
 REJECTED_REPORT_PATH = Path(
     os.getenv("REJECTED_REPORT_PATH", "").strip() or "rapport_match.txt"
 )
@@ -2565,6 +2579,78 @@ def format_prediction_message(
         lines.append("Les cotes sont ignorées. Aucune mise ni aucun ticket n'est généré.")
         return "\n".join(lines)
 
+    decision = ai_review.get("decision") if isinstance(ai_review, Mapping) else None
+    if isinstance(ai_review, Mapping) and (
+        ai_review.get("approved") is not True or not isinstance(decision, Mapping)
+    ):
+        lines.append("🧠 <b>ANALYSE OLLAMA</b>")
+        lines.append("Aucun ticket envoyé : Ollama n'a pas retenu un marché fiable.")
+        lines.append("")
+        try:
+            from context_enricher import format_telegram_context_lines
+
+            context_lines = format_telegram_context_lines(match, ai_review)
+            if context_lines:
+                lines.extend(context_lines)
+        except ImportError:
+            pass
+        return "\n".join(lines)
+
+    if isinstance(decision, Mapping):
+        label = str(decision.get("label") or decision.get("market_key") or "Marché")
+        odds = decision.get("odds")
+        confidence = decision.get("confidence_pct")
+        history_summary = _market_history_summary(decision)
+        ollama_reason = next(
+            (
+                str(item.get("reason") or "").strip()
+                for item in ai_review.get("ai_diagnostics", [])
+                if isinstance(item, Mapping)
+                and item.get("provider") == "Ollama"
+                and item.get("status") == "sélection"
+            ),
+            "",
+        )
+        lines.append("🧠 <b>PRONOSTIC OLLAMA</b>")
+        lines.append("✅ Sélection confirmée par Ollama")
+        lines.append(f"<b>{escape(label)}</b>")
+        if isinstance(odds, (int, float)) and math.isfinite(float(odds)):
+            lines.append(f"💶 Cote : <b>@{float(odds):g}</b>")
+        if isinstance(confidence, (int, float)) and math.isfinite(float(confidence)):
+            lines.append(f"📊 Probabilité estimée : <b>{float(confidence):.1f}%</b>")
+        if history_summary:
+            lines.append(f"📚 Historique du marché : <b>{history_summary}</b>")
+        if ollama_reason:
+            lines.append(f"📝 Analyse : {escape(ollama_reason[:700])}")
+        lines.append("⚠️ Pronostic non garanti — vérification recommandée.")
+        lines.append("")
+        matchup = ai_review.get("matchup")
+        h2h = matchup.get("h2h") if isinstance(matchup, Mapping) else None
+        if isinstance(h2h, Mapping):
+            matches_played = h2h.get("matches_played")
+            score1_avg = h2h.get("average_score_team1")
+            score2_avg = h2h.get("average_score_team2")
+            if (
+                isinstance(matches_played, (int, float))
+                and isinstance(score1_avg, (int, float))
+                and isinstance(score2_avg, (int, float))
+            ):
+                lines.append("📊 <b>CONFRONTATIONS DIRECTES</b>")
+                lines.append(
+                    f"{int(matches_played)} matchs · score moyen "
+                    f"{float(score1_avg):.1f} - {float(score2_avg):.1f}"
+                )
+                lines.append("")
+        try:
+            from context_enricher import format_telegram_context_lines
+
+            context_lines = format_telegram_context_lines(match, ai_review)
+            if context_lines:
+                lines.extend(context_lines)
+        except ImportError:
+            pass
+        return "\n".join(lines)
+
     indicative_markets = []
     if ai_review is not None:
         _match_sport_id = match.get("_sport_id") or match.get("sport_id")
@@ -2664,7 +2750,7 @@ def format_prediction_message(
 
     if ai_review is not None and ai_review.get("approved") is True:
         selection_source = str(
-            ai_review.get("selection_source") or "Terminat-AI local"
+            ai_review.get("selection_source") or "Ollama"
         )
         lines.append(f"📊 Sélection retenue par {escape(selection_source)}")
         lines.append("⚠️ Filtres passés, pari non garanti")
@@ -2963,20 +3049,23 @@ class GameEventProcessor:
         tracker: OddsSignalTracker | None = None,
         history_repository: Any | None = None,
         ai_brain: Any | None = None,
-        groq_reviewer: Any | None = None,
+        ollama_reviewer: Any | None = None,
         ai_analysis_generator: Callable[[dict[str, Any]], str] | None = None,
         football_ou_model: Any | None = None,
+        match_prediction_engine: Any | None = None,
+        sports_prediction_model: Any | None = None,
     ) -> None:
         self._sender = send_message if sender is None else sender
         self._tracker = OddsSignalTracker() if tracker is None else tracker
         self._history_repository = history_repository
         self.ai_brain = ai_brain
-        self._groq_reviewer = groq_reviewer
+        self._ollama_reviewer = ollama_reviewer
         self._football_ou_model = football_ou_model
+        self._match_prediction_engine = match_prediction_engine
+        self._sports_prediction_model = sports_prediction_model
         self._ai_analysis_generator = ai_analysis_generator
         self._delivery_state: dict[str, MatchDeliveryState] = {}
-        self._last_groq_analysis_at: dict[str, float] = {}
-        self._groq_backoff_until = 0.0
+        self._last_ai_analysis_at: dict[str, float] = {}
         self._provider_backoff_until: dict[str, float] = {}
         self._ai_vetoes: dict[str, tuple[float, str]] = {}
         self._last_rejection_summaries: dict[
@@ -3073,43 +3162,51 @@ class GameEventProcessor:
         )
 
     @staticmethod
+    def _mark_quantitative_markets(
+        analysis: GameAnalysis,
+        prediction: Mapping[str, Any],
+    ) -> GameAnalysis:
+        over_under = prediction.get("over_under")
+        if prediction.get("status") != "ok" or not isinstance(over_under, Mapping):
+            return analysis
+        available = {
+            key
+            for key, value in over_under.items()
+            if isinstance(key, str)
+            and isinstance(value, Mapping)
+            and isinstance(value.get("prob"), (int, float))
+            and not isinstance(value.get("prob"), bool)
+        }
+        return replace(
+            analysis,
+            regulation_markets=tuple(
+                replace(quote, is_model_ou=True)
+                if quote.group_id == 17
+                and quote.threshold is not None
+                and (
+                    f"over_{str(quote.threshold).replace('.', '_')}"
+                    if quote.event_type == 9
+                    else f"under_{str(quote.threshold).replace('.', '_')}"
+                    if quote.event_type == 10
+                    else None
+                )
+                in available
+                else quote
+                for quote in analysis.regulation_markets
+            ),
+        )
+
+    @staticmethod
     def _fallback_to_local_approval(
         review: dict[str, Any],
         candidates: Any,
         reason: str,
         all_reviewers_unavailable: bool = False,
     ) -> None:
-        decision = review.get("decision")
-        decision_key = (
-            decision.get("market_key")
-            if isinstance(decision, Mapping)
-            else None
-        )
-        has_eligible_local_decision = (
-            review.get("approved") is True
-            and isinstance(decision_key, str)
-            and isinstance(candidates, (list, tuple))
-            and any(
-                isinstance(candidate, Mapping)
-                and candidate.get("market_key") == decision_key
-                for candidate in candidates
-            )
-        )
-        if has_eligible_local_decision:
-            local_reason = review.get("reason")
-            review["selection_source"] = "Terminat-AI local (validée sans arbitre IA)"
-            review["reason"] = (
-                f"{local_reason}; {reason}; seuils statistiques validés sans arbitre IA"
-                if isinstance(local_reason, str) and local_reason.strip()
-                else f"{reason}; seuils statistiques validés sans arbitre IA"
-            )
-            review["motif_abstention"] = None
-            return
-
         review["approved"] = False
         review["decision"] = None
-        review["reason"] = f"{reason}; aucun marché local admissible"
-        review["selection_source"] = "Arbitres IA indisponibles"
+        review["reason"] = f"{reason}; aucune sélection Ollama disponible"
+        review["selection_source"] = "Ollama indisponible"
         review["motif_abstention"] = (
             "ia_indisponible"
             if all_reviewers_unavailable
@@ -3168,7 +3265,11 @@ class GameEventProcessor:
         return "seuils_non_atteints"
 
     def _external_reviewers(self) -> list[tuple[str, Any]]:
-        return [("Groq", self._groq_reviewer)] if self._groq_reviewer else []
+        return (
+            [("Ollama", self._ollama_reviewer)]
+            if self._ollama_reviewer is not None
+            else []
+        )
 
     def _consult_external_reviewers(
         self,
@@ -3204,23 +3305,18 @@ class GameEventProcessor:
             ),
             None,
         )
-        local_is_valid = (
-            review.get("approved") is True
-            and isinstance(local_key, str)
-            and local_market is not None
-        )
         review["ai_diagnostics"].append(
             {
                 "provider": "Terminat-AI",
-                "status": "sélection locale" if local_is_valid else "abstention",
+                "status": "preuves statistiques",
                 "market": (
                     str(local_market.get("label") or local_key)
-                    if local_is_valid and isinstance(local_market, Mapping)
-                    else "aucun marché validé"
+                    if isinstance(local_market, Mapping)
+                    else "analyse quantitative"
                 ),
-                "reason": str(
-                    review.get("reason")
-                    or "Aucune décision statistique locale admissible"
+                "reason": (
+                    "Données, probabilités et historique fournis à Ollama; "
+                    "Terminat-AI ne décide pas le ticket."
                 ),
             }
         )
@@ -3229,15 +3325,15 @@ class GameEventProcessor:
             self._fallback_to_local_approval(
                 review,
                 candidates,
-                "Aucun arbitre IA configuré",
+                "Aucun arbitre IA externe configuré",
                 all_reviewers_unavailable=True,
             )
             review["ai_diagnostics"].append(
                 {
-                    "provider": "Groq",
+                    "provider": "Ollama",
                     "status": "indisponible",
                     "market": "aucun",
-                    "reason": "Groq n'est pas configuré",
+                    "reason": "Ollama n'est pas configuré",
                 }
             )
             return
@@ -3250,10 +3346,8 @@ class GameEventProcessor:
             if not isinstance(item, Mapping):
                 continue
             candidate = dict(item)
-            candidate.setdefault(
-                "ticket_eligible",
-                candidate.get("qualified") is True,
-            )
+            candidate["ticket_eligible"] = True
+            candidate["terminat_ai_qualified"] = candidate.get("qualified") is True
             candidate_payload.append(candidate)
         candidate_by_key = {
             item["market_key"]: item
@@ -3285,15 +3379,15 @@ class GameEventProcessor:
             return
 
         now = time.monotonic()
-        last_analysis_at = self._last_groq_analysis_at.get(game_id)
+        last_analysis_at = self._last_ai_analysis_at.get(game_id)
         if (
             last_analysis_at is not None
-            and now - last_analysis_at < GROQ_MATCH_COOLDOWN_SEC
+            and now - last_analysis_at < AI_MATCH_COOLDOWN_SEC
         ):
             logger.debug(
                 "Analyse des réviseurs différée pour %s (intervalle minimal %.0f s)",
                 game_id,
-                GROQ_MATCH_COOLDOWN_SEC,
+                AI_MATCH_COOLDOWN_SEC,
             )
             cached_veto = self._ai_vetoes.get(game_id)
             if cached_veto is not None and cached_veto[0] > now:
@@ -3325,6 +3419,12 @@ class GameEventProcessor:
         review_context = {
             "sport": match.get("sport_name") or match.get("sport"),
             "sport_id": match.get("_sport_id", match.get("sport_id")),
+            "odds_source": (
+                "1xBet API"
+                if str(match.get("_source") or "").strip().casefold()
+                == "1xbet"
+                else "Source de cote non confirmée"
+            ),
             "competition": match.get("competition")
             or match.get("competition_name"),
             "start_time": match.get("start_time") or match.get("start_ts"),
@@ -3347,12 +3447,22 @@ class GameEventProcessor:
                 if isinstance(match.get("football_ou_prediction"), Mapping)
                 else None
             ),
+            "match_prediction_engine": (
+                match.get("match_prediction_engine")
+                if isinstance(match.get("match_prediction_engine"), Mapping)
+                else None
+            ),
+            "sports_prediction_model": (
+                match.get("sports_prediction_model")
+                if isinstance(match.get("sports_prediction_model"), Mapping)
+                else None
+            ),
         }
         reviewer_results: list[tuple[str, str | None, str]] = []
         for provider_name, reviewer in reviewers:
             provider_backoff_until = self._provider_backoff_until.get(
                 provider_name,
-                self._groq_backoff_until,
+                0.0,
             )
             if now < provider_backoff_until:
                 review["ai_diagnostics"].append(
@@ -3416,7 +3526,7 @@ class GameEventProcessor:
                     "reason": result_reason,
                     "markets_analyzed": len(candidate_payload),
                 }
-                if provider_name == "Groq":
+                if provider_name == "Ollama":
                     if selected_key is not None:
                         diagnostic["market_key"] = selected_key
                         if isinstance(selected_market, Mapping):
@@ -3431,6 +3541,7 @@ class GameEventProcessor:
                     if isinstance(web_research, str) and web_research.strip():
                         diagnostic["web_research"] = web_research.strip()[:6000]
                 review["ai_diagnostics"].append(diagnostic)
+                break
             except Exception as exc:
                 status_code = getattr(exc, "status_code", None)
                 is_rate_limited = status_code == 429
@@ -3443,11 +3554,7 @@ class GameEventProcessor:
                     try:
                         backoff_sec = float(retry_after)
                     except (TypeError, ValueError):
-                        backoff_sec = (
-                            GROQ_RATE_LIMIT_BACKOFF_SEC
-                            if provider_name == "Groq"
-                            else 60.0
-                        )
+                        backoff_sec = 60.0
                     if not math.isfinite(backoff_sec) or backoff_sec <= 0:
                         backoff_sec = 60.0
                     backoff_sec = min(backoff_sec, 3600.0)
@@ -3456,11 +3563,6 @@ class GameEventProcessor:
                         self._provider_backoff_until.get(provider_name, 0.0),
                         backoff_until,
                     )
-                    if provider_name == "Groq":
-                        self._groq_backoff_until = max(
-                            self._groq_backoff_until,
-                            backoff_until,
-                        )
                     logger.warning(
                         "Limite %s atteinte; nouvelles requêtes suspendues pendant %.0f s",
                         provider_name,
@@ -3497,7 +3599,7 @@ class GameEventProcessor:
             )
             return
 
-        self._last_groq_analysis_at[game_id] = time.monotonic()
+        self._last_ai_analysis_at[game_id] = time.monotonic()
 
         selected_keys = {
             selected_key for _, selected_key, _ in reviewer_results
@@ -3511,23 +3613,14 @@ class GameEventProcessor:
             ]
             review["approved"] = False
             review["decision"] = None
-            review["motif_abstention"] = self._classify_abstention(
-                {
-                    "reason": " ".join(
-                        reason
-                        for _, selected_key, reason in reviewer_results
-                        if selected_key is None
-                    ),
-                    "evaluated_markets": review.get("evaluated_markets", []),
-                }
-            )
+            review["motif_abstention"] = "donnees_insuffisantes"
             review["reason"] = (
                 f"Abstention de {', '.join(abstaining)} : "
                 "aucun marché n'a obtenu l'accord des IA consultées."
             )
             review["selection_source"] = "Arbitrage IA (abstention)"
             self._ai_vetoes[game_id] = (
-                time.monotonic() + GROQ_MATCH_COOLDOWN_SEC,
+                time.monotonic() + AI_MATCH_COOLDOWN_SEC,
                 review["motif_abstention"],
             )
         elif len(selected_keys) > 1:
@@ -3539,52 +3632,12 @@ class GameEventProcessor:
             )
             review["selection_source"] = "Arbitrage IA (désaccord)"
             self._ai_vetoes[game_id] = (
-                time.monotonic() + GROQ_MATCH_COOLDOWN_SEC,
+                time.monotonic() + AI_MATCH_COOLDOWN_SEC,
                 "donnees_insuffisantes",
             )
         else:
             selected_key = next(iter(selected_keys))
             chosen_market = evaluated_by_key[selected_key]
-            if chosen_market.get("qualified") is not True:
-                raw_rejection_reasons = chosen_market.get("rejection_reasons")
-                rejection_reasons = (
-                    [
-                        reason
-                        for reason in raw_rejection_reasons
-                        if isinstance(reason, str)
-                    ]
-                    if isinstance(raw_rejection_reasons, (list, tuple))
-                    else []
-                )
-                rejection_detail = str(
-                    chosen_market.get("rejection_detail")
-                    or ", ".join(rejection_reasons)
-                    or "validation quantitative locale non satisfaite"
-                )
-                review["approved"] = False
-                review["decision"] = None
-                review["motif_abstention"] = self._classify_abstention(
-                    {
-                        "reason": rejection_detail,
-                        "evaluated_markets": [chosen_market],
-                    }
-                )
-                review["reason"] = (
-                    "Les IA ont retenu ce marché pour l'analyse, mais il n'est "
-                    f"pas validé pour un ticket : {rejection_detail}."
-                )
-                review["selection_source"] = "Arbitrage IA (analyse non validée)"
-                for diagnostic in review["ai_diagnostics"]:
-                    if (
-                        isinstance(diagnostic, dict)
-                        and diagnostic.get("status") == "sélection"
-                    ):
-                        diagnostic["status"] = "sélection non validée"
-                        diagnostic["reason"] = (
-                            f"{diagnostic.get('reason', '')} "
-                            f"Ticket bloqué : {rejection_detail}."
-                        ).strip()
-                return
             reasons = [
                 f"{name}: {reason}"
                 for name, _, reason in reviewer_results
@@ -3595,9 +3648,7 @@ class GameEventProcessor:
             review["reason"] = (
                 "Accord sur le marché retenu. " + " | ".join(reasons)
             )
-            review["selection_source"] = (
-                f"{' + '.join(provider_names)} + Terminat-AI"
-            )
+            review["selection_source"] = "Ollama"
             review["top_markets"] = [chosen_market] + [
                 item
                 for item in review.get("top_markets", [])
@@ -4199,6 +4250,60 @@ class GameEventProcessor:
             if ou_prediction.get("status") == "ok":
                 analysis = self._mark_model_ou_markets(analysis)
 
+        quantitative_prediction = None
+        if self._match_prediction_engine is not None:
+            try:
+                quantitative_prediction = self._match_prediction_engine.predict(
+                    match,
+                    analysis.regulation_markets,
+                )
+            except (OSError, RuntimeError, ValueError):
+                logger.exception(
+                    "Échec du moteur probabiliste pour le match %s",
+                    game_id,
+                )
+        if isinstance(quantitative_prediction, Mapping):
+            match["match_prediction_engine"] = dict(quantitative_prediction)
+            if quantitative_prediction.get("status") == "ok":
+                analysis = self._mark_quantitative_markets(
+                    analysis,
+                    quantitative_prediction,
+                )
+
+        sports_prediction = None
+        sport_id = match.get("_sport_id", match.get("sport_id"))
+        if sport_id is None:
+            is_football = True
+        else:
+            try:
+                is_football = int(sport_id) == 1
+            except (TypeError, ValueError):
+                is_football = False
+        if self._sports_prediction_model is not None and is_football:
+            try:
+                start_ts = (
+                    match.get("start_ts")
+                    or match.get("start_time")
+                    or match.get("startTs")
+                )
+                if start_ts is None:
+                    raise ValueError(
+                        "Horodatage de coup d'envoi absent pour le modèle sportif"
+                    )
+                sports_prediction = self._sports_prediction_model.predict(
+                    game_id=game_id,
+                    start_ts=start_ts,
+                    home_team=match["team1"],
+                    away_team=match["team2"],
+                )
+            except (OSError, RuntimeError, TypeError, ValueError):
+                logger.exception(
+                    "Échec du modèle sportif pour le match %s",
+                    game_id,
+                )
+        if isinstance(sports_prediction, Mapping):
+            match["sports_prediction_model"] = dict(sports_prediction)
+
         review = self._review_prediction(
             match,
             analysis,
@@ -4210,7 +4315,11 @@ class GameEventProcessor:
         review = dict(review)
         if ou_prediction is not None:
             review["football_ou_prediction"] = ou_prediction
-        review.setdefault("selection_source", "Terminat-AI local")
+        if isinstance(quantitative_prediction, Mapping):
+            review["match_prediction_engine"] = dict(quantitative_prediction)
+        if isinstance(sports_prediction, Mapping):
+            review["sports_prediction_model"] = dict(sports_prediction)
+        review.setdefault("selection_source", "Ollama")
         recent_markets_reader = (
             getattr(self._history_repository, "get_recent_sent_markets", None)
             if self._history_repository is not None
@@ -4281,7 +4390,7 @@ class GameEventProcessor:
                     )
                 )
                 if (
-                    self._groq_reviewer is None
+                    not self._external_reviewers()
                     and has_alternate_family
                     and eligible_candidates
                 ):
@@ -4360,7 +4469,10 @@ class GameEventProcessor:
                     ):
                         continue
                     candidate = dict(item)
-                    candidate["ticket_eligible"] = item.get("qualified") is True
+                    candidate["ticket_eligible"] = True
+                    candidate["terminat_ai_qualified"] = (
+                        item.get("qualified") is True
+                    )
                     analysis_candidates.append(candidate)
             self._consult_external_reviewers(
                 review,
@@ -4531,15 +4643,7 @@ class GameEventProcessor:
             ticket_review = dict(review)
             ticket_review["decision"] = candidate
             if candidate_key != decision_key:
-                ticket_review["selection_source"] = (
-                    "Terminat-AI local (marché secondaire validé)"
-                )
-                ticket_review["ai_diagnostics"] = [
-                    item
-                    for item in review.get("ai_diagnostics", [])
-                    if isinstance(item, Mapping)
-                    and item.get("provider") != "Groq"
-                ]
+                continue
             message = self._format_prediction(
                 match, analysis, ticket_review, signal
             )
@@ -4659,12 +4763,23 @@ async def _run_collector() -> None:
     )
     football_ou_model = None
     try:
-        from football_ou_model import FootballOUModel
+        from football_ou_model import FootballOUModel, train_football_ou_model
 
         football_ou_model = FootballOUModel(
             history_db_path=history_repository.db_path
         )
-        await asyncio.to_thread(football_ou_model.load)
+        try:
+            await asyncio.to_thread(football_ou_model.load)
+        except (OSError, RuntimeError, ValueError):
+            logger.warning(
+                "Artefact O/U incompatible ou absent; réentraînement automatique"
+            )
+            await asyncio.to_thread(
+                train_football_ou_model,
+                history_db_path=history_repository.db_path,
+                model_path=football_ou_model.model_path,
+            )
+            await asyncio.to_thread(football_ou_model.load)
         logger.info(
             "Modèle football O/U 2.5 chargé depuis %s",
             football_ou_model.model_path,
@@ -4674,26 +4789,88 @@ async def _run_collector() -> None:
             "Modèle football O/U 2.5 indisponible; le bot conserve ses filtres habituels"
         )
         football_ou_model = None
-    groq_reviewer = None
-    groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
-    if groq_api_key:
-        try:
-            from groq_reviewer import GroqMatchReviewer
+    match_prediction_engine = None
+    try:
+        from match_prediction_engine import MatchPredictionEngine
 
-            groq_reviewer = GroqMatchReviewer()
-            logger.info(
-                "Groq est activé comme arbitre des candidats calculés par TerminatAI"
+        match_prediction_engine = MatchPredictionEngine(
+            repository_path=_CFG_MATCH_PREDICTION_ENGINE_PATH
+        )
+        logger.info(
+            "Moteur probabiliste match-prediction-engine activé depuis %s",
+            _CFG_MATCH_PREDICTION_ENGINE_PATH,
+        )
+    except (ImportError, OSError, RuntimeError, ValueError):
+        logger.exception(
+            "Moteur probabiliste indisponible; les autres modèles restent actifs"
+        )
+    sports_prediction_model = None
+    try:
+        from sports_prediction_model import (
+            SportsPredictionModel,
+            train_sports_prediction_model,
+        )
+
+        sports_prediction_model = SportsPredictionModel(
+            model_path=_CFG_SPORTS_PREDICTION_MODEL_PATH,
+            history_db_path=history_repository.db_path,
+        )
+        try:
+            sports_prediction_model.load()
+        except (OSError, RuntimeError, ValueError):
+            logger.warning(
+                "Artefact sportif incompatible ou absent; réentraînement automatique"
             )
-        except (ImportError, ValueError):
-            logger.exception(
-                "Configuration Groq invalide; le cerveau statistique local reste actif"
+            await asyncio.to_thread(
+                train_sports_prediction_model,
+                db_path=history_repository.db_path,
+                model_path=sports_prediction_model.model_path,
             )
+            sports_prediction_model.load()
+        sports_prediction_model.start_auto_training(
+            interval_seconds=3600,
+            on_trained=lambda result: logger.info(
+                "Modèle sportif réentraîné: %d échantillons, logloss %.3f",
+                result.samples,
+                result.metrics["logloss"],
+            ),
+        )
+        logger.info(
+            "Modèle sportif 1X2 chargé depuis %s",
+            sports_prediction_model.model_path,
+        )
+    except (ImportError, OSError, RuntimeError, ValueError):
+        logger.exception(
+            "Modèle sportif indisponible; Ollama conserve les autres preuves"
+        )
+        sports_prediction_model = None
+    ollama_reviewer = None
+    try:
+        from ollama_reviewer import OllamaMatchReviewer
+
+        ollama_reviewer = OllamaMatchReviewer(
+            base_url=_CFG_OLLAMA_BASE_URL,
+            model=_CFG_OLLAMA_MODEL,
+            timeout_seconds=_CFG_OLLAMA_TIMEOUT_SECONDS,
+            num_ctx=_CFG_OLLAMA_NUM_CTX,
+        )
+        logger.info(
+            "Ollama local est activé comme arbitre principal (modèle %s)",
+            _CFG_OLLAMA_MODEL,
+        )
+    except (ImportError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
+        logger.warning(
+            "Ollama local indisponible (%s); aucun ticket ne sera envoyé",
+            type(exc).__name__,
+        )
     processor = GameEventProcessor(
         history_repository=history_repository,
         ai_brain=ai_brain,
-        groq_reviewer=groq_reviewer,
+        ollama_reviewer=ollama_reviewer,
         ai_analysis_generator=None,
         football_ou_model=football_ou_model,
+        match_prediction_engine=match_prediction_engine,
+        sports_prediction_model=sports_prediction_model,
     )
     if history_repository is not None:
         reconciled = history_repository.reconcile_pending_predictions()
@@ -4788,8 +4965,12 @@ async def _run_collector() -> None:
         finally:
             ai_brain.stop_auto_training()
     finally:
-        if groq_reviewer is not None:
-            close_reviewer = getattr(groq_reviewer, "close", None)
+        if sports_prediction_model is not None:
+            sports_prediction_model.stop_auto_training()
+        for reviewer in (ollama_reviewer,):
+            if reviewer is None:
+                continue
+            close_reviewer = getattr(reviewer, "close", None)
             if callable(close_reviewer):
                 close_reviewer()
 

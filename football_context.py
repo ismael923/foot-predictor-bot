@@ -427,6 +427,33 @@ class FootballContextProvider:
             )
             if not isinstance(own, dict) or not isinstance(opponent, dict):
                 continue
+            top_scorers: list[dict[str, Any]] = []
+            for leader_group in own.get("leaders") or []:
+                if not isinstance(leader_group, dict):
+                    continue
+                category = _as_text(
+                    leader_group.get("name")
+                    or leader_group.get("displayName")
+                    or leader_group.get("abbreviation")
+                ).casefold()
+                if "goal" not in category and "buteur" not in category:
+                    continue
+                for leader in leader_group.get("leaders") or []:
+                    if not isinstance(leader, dict):
+                        continue
+                    athlete = leader.get("athlete")
+                    name = _as_text(
+                        (athlete or {}).get("displayName")
+                        or (athlete or {}).get("shortName")
+                    )
+                    if name:
+                        top_scorers.append(
+                            {
+                                "name": name,
+                                "goals": leader.get("value"),
+                                "source": "ESPN",
+                            }
+                        )
             own_team = own.get("team") if isinstance(own.get("team"), dict) else {}
             opponent_team = (
                 opponent.get("team")
@@ -443,23 +470,24 @@ class FootballContextProvider:
                 outcome = "L"
             else:
                 outcome = "D"
-            recent.append(
-                {
-                    "date": _as_text(event.get("date")),
-                    "opponent": _as_text(
-                        opponent_team.get("displayName")
-                        or opponent_team.get("name")
-                    ),
-                    "score": f"{int(own_score)}-{int(opponent_score)}",
-                    "outcome": outcome,
-                    "home": own.get("homeAway") == "home",
-                    "venue": (
-                        competition.get("venue", {}).get("fullName")
-                        if isinstance(competition.get("venue"), dict)
-                        else None
-                    ),
-                }
-            )
+            recent_entry = {
+                "date": _as_text(event.get("date")),
+                "opponent": _as_text(
+                    opponent_team.get("displayName")
+                    or opponent_team.get("name")
+                ),
+                "score": f"{int(own_score)}-{int(opponent_score)}",
+                "outcome": outcome,
+                "home": own.get("homeAway") == "home",
+                "venue": (
+                    competition.get("venue", {}).get("fullName")
+                    if isinstance(competition.get("venue"), dict)
+                    else None
+                ),
+            }
+            if top_scorers:
+                recent_entry["top_scorers"] = top_scorers[:5]
+            recent.append(recent_entry)
         return recent[:5]
 
     def _fetch_team_injuries(
@@ -497,6 +525,7 @@ class FootballContextProvider:
                         "player": player_name,
                         "status": _as_text(status) or "Inconnu",
                         "detail": _as_text(detail) or None,
+                        "source": "ESPN",
                     }
                 )
             for nested in value.values():
@@ -595,6 +624,7 @@ class FootballContextProvider:
             "conditions": _WEATHER_CODES.get(int(code), "Conditions inconnues")
             if isinstance(code, (int, float))
             else "Conditions inconnues",
+            "source": "Open-Meteo",
         }
         self._cache[cache_key] = (
             time.monotonic() + 3 * 60 * 60,
@@ -699,6 +729,7 @@ class FootballContextProvider:
                                 "player": player,
                                 "status": "Absent de la composition",
                                 "detail": "Hors de la formation",
+                                "source": "EventsStat",
                             }
                         )
             if isinstance(coach, str) and coach.strip():
@@ -767,9 +798,38 @@ class FootballContextProvider:
                     "domestic_league_slug": domestic_slug,
                     "recent_matches": [],
                     "injuries": [],
+                    "top_scorers": [],
                     "data_status": data_status,
                 }
                 continue
+            recent_matches = (
+                self._fetch_team_schedule(slug, team_id) if slug else []
+            )
+            scorer_totals: dict[str, dict[str, Any]] = {}
+            for recent_match in recent_matches:
+                for scorer in recent_match.get("top_scorers") or []:
+                    if not isinstance(scorer, dict):
+                        continue
+                    key = _normalize(scorer.get("name"))
+                    if not key:
+                        continue
+                    existing = scorer_totals.setdefault(
+                        key,
+                        {
+                            "name": scorer.get("name"),
+                            "goals": 0,
+                            "source": "ESPN",
+                        },
+                    )
+                    try:
+                        existing["goals"] += float(scorer.get("goals") or 0)
+                    except (TypeError, ValueError):
+                        pass
+            top_scorers = sorted(
+                scorer_totals.values(),
+                key=lambda item: float(item.get("goals") or 0),
+                reverse=True,
+            )[:5]
             team_context[f"team{index}"] = {
                 "name": name,
                 "standing": standing,
@@ -780,12 +840,11 @@ class FootballContextProvider:
                     else None
                 ),
                 "domestic_league_slug": domestic_slug,
-                "recent_matches": (
-                    self._fetch_team_schedule(slug, team_id) if slug else []
-                ),
+                "recent_matches": recent_matches,
                 "injuries": (
                     self._fetch_team_injuries(slug, team_id) if slug else []
                 ),
+                "top_scorers": top_scorers,
                 "data_status": data_status,
             }
         self._merge_match_statistics(team_context, match)
@@ -813,7 +872,7 @@ class FootballContextProvider:
                 match.get("startTs", match.get("start_ts")),
             )
         return {
-            "source": "1xBet / ESPN / Open-Meteo",
+            "source": "ESPN",
             "league": slug,
             "league_name": league_name or None,
             "domestic_competition": slug in DOMESTIC_LEAGUE_NAMES,

@@ -12,6 +12,8 @@ __pycache__/
 *.sqlite3
 ai_memory.json
 model_ou.joblib
+model_ou.json
+artifacts/
 rapport_match.txt
 bot_output.txt
 botlog.txt

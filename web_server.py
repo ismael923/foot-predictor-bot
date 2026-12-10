@@ -2289,7 +2289,7 @@ INDEX_HTML = """<!DOCTYPE html>
     </div>
 
     <footer>
-        Terminat-AI Bot Engine · Analyse quantitative, arbitrage Groq IA &amp; collecte multi-sports (1xBet · ESPN · Open-Meteo)
+        Terminat-AI Bot Engine · Analyse quantitative, arbitrage Ollama local &amp; collecte multi-sports (1xBet · ESPN · Open-Meteo)
     </footer>
 
     <script>
@@ -2611,7 +2611,7 @@ INDEX_HTML = """<!DOCTYPE html>
                     : null;
                 const abstention = getAbstentionForMatch(match);
                 const abstentionLabels = {
-                    seuils_non_atteints: 'Seuils statistiques non atteints',
+                    seuils_non_atteints: 'Analyse Ollama sans sélection',
                     ia_indisponible: 'Arbitres IA indisponibles — nouvelle évaluation au prochain cycle',
                     marche_non_rentable: 'Marché non rentable',
                     donnees_insuffisantes: 'Données insuffisantes'
@@ -2630,14 +2630,14 @@ INDEX_HTML = """<!DOCTYPE html>
                         <div class="live-prediction-details">
                             ${Number.isFinite(odds) && odds > 0 ? `<span class="live-prediction-odds">@${odds.toFixed(2)}</span>` : ''}
                             ${Number.isFinite(confidence) ? `<span>Confiance : <strong>${confidence.toFixed(1)}%</strong></span>` : ''}
-                            <span>${escapeHtml(prediction.selection_source || 'Terminat-AI')}</span>
+                            <span>${escapeHtml(prediction.selection_source || 'Ollama')}</span>
                         </div>
                         ${prediction.reason ? `<p class="live-prediction-reason">${escapeHtml(prediction.reason)}</p>` : ''}
                         ${contextMarkup}
                     </div>`
                     : `<div class="live-prediction is-abstention">
-                        <span class="live-prediction-label">Décision du modèle</span>
-                        <strong>Aucun pronostic sélectionné</strong>
+                        <span class="live-prediction-label">Décision Ollama</span>
+                        <strong>Aucun ticket envoyé</strong>
                         <div class="live-prediction-details">${escapeHtml(abstentionLabels[abstention?.motif_abstention] || 'Aucune sélection approuvée ou envoyée pour ce match.')}</div>
                         ${abstention?.reason ? `<p class="live-prediction-reason">${escapeHtml(abstention.reason)}</p>` : ''}
                         ${contextMarkup}
@@ -2679,7 +2679,7 @@ INDEX_HTML = """<!DOCTYPE html>
                 }).join('');
 
                 const aiApis = apis.filter(api =>
-                    ['groq', 'gemini', 'cerebras', 'mistral', 'openrouter'].includes(api.id)
+                    ['ollama'].includes(api.id)
                 );
                 const aiStatuses = aiApis.map(api => {
                     const labels = {
@@ -2705,7 +2705,7 @@ INDEX_HTML = """<!DOCTYPE html>
                             ? 'Moteur(s) IA configuré(s), sans réponse récente confirmée.'
                             : 'Aucun moteur IA externe n’est actuellement disponible.';
                     availability.innerHTML = `<strong>${title}</strong>
-                        <span>Les sélections affichées restent celles enregistrées par le bot; l’analyse statistique locale continue.</span>
+                        <span>Ollama analyse les données historiques, les cotes et les modèles en continu; seules ses sélections sont envoyées.</span>
                         <span class="trader-ai-statuses">${aiStatuses || '<span class="trader-ai-status">État IA indisponible</span>'}</span>`;
                 }
             } catch (err) {

@@ -9,14 +9,27 @@ import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
+from urllib.request import ProxyHandler, Request, build_opener
+
+try:
+    from curl_cffi import requests as curl_requests
+except ImportError:
+    curl_requests = None
 
 from domain_models import SUPPORTED_MATCH_TOTAL_LINES
 from team_logo_registry import get_locked_team_logos
 
 try:
-    from src.config import HISTORY_DB_PATH as _CFG_HISTORY_DB_PATH
+    from src.config import (
+        HISTORY_DB_PATH as _CFG_HISTORY_DB_PATH,
+        OLLAMA_BASE_URL as _CFG_OLLAMA_BASE_URL,
+        OLLAMA_MODEL as _CFG_OLLAMA_MODEL,
+    )
 except ImportError:
     _CFG_HISTORY_DB_PATH = str(Path(__file__).with_name("football_history.db"))
+    _CFG_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+    _CFG_OLLAMA_MODEL = "qwen3:0.6b"
 
 DB_PATH = Path(_CFG_HISTORY_DB_PATH)
 
@@ -430,7 +443,7 @@ def get_live_feed(
 def get_ai_analyses_history(
     limit: int = 25, db_path: Path | None = None
 ) -> list[dict[str, Any]]:
-    """Retourne les dernières analyses et décisions du moteur Terminat-AI + Groq."""
+    """Retourne les dernières analyses et décisions du moteur Terminat-AI + Ollama."""
     limit = min(max(int(limit), 1), 100)
     with closing(get_db_connection(db_path)) as conn:
         tables = {
@@ -476,7 +489,7 @@ def get_ai_analyses_history(
                 item.get("sport_id") if has_sport_id else None,
                 item.get("sport_name") if has_sport_name else None,
             )
-            selection_source = "Terminat-AI"
+            selection_source = "Ollama"
             decision_label = item.get("market_key") or "Aucun pari"
             decision_odds = None
             decision_conf = None
@@ -559,18 +572,85 @@ def get_ai_analyses_history(
 
 def get_api_health_status(db_path: Path | None = None) -> dict[str, Any]:
     """Retourne l'état réel de connexion des APIs du bot (sans exposer les clés)."""
-    provider_specs = (
-        ("groq", "Groq IA", "GROQ_API_KEY", "GROQ_MODEL", "openai/gpt-oss-120b"),
-    )
+    ollama_status = "standby"
+    try:
+        request = Request(
+            f"{_CFG_OLLAMA_BASE_URL.rstrip('/')}/api/chat",
+            data=json.dumps(
+                {
+                    "model": _CFG_OLLAMA_MODEL,
+                    "stream": False,
+                    "think": False,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Réponds uniquement par OK.",
+                        }
+                    ],
+                    "options": {"num_predict": 2},
+                },
+                ensure_ascii=False,
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = build_opener(ProxyHandler({}))
+        with opener.open(request, timeout=60) as response:
+            chat = json.loads(response.read().decode("utf-8"))
+        message = chat.get("message") if isinstance(chat, dict) else None
+        ollama_status = (
+            "connected"
+            if isinstance(message, dict)
+            and isinstance(message.get("content"), str)
+            and message["content"].strip()
+            else "error"
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, URLError):
+        ollama_status = "standby"
     ai_providers = {
-        provider_id: {
-            "id": provider_id,
-            "name": name,
-            "status": "configured" if os.getenv(key, "").strip() else "missing",
-            "detail": os.getenv(model_key, default_model).strip(),
+        "ollama": {
+            "id": "ollama",
+            "name": "Ollama local",
+            "status": ollama_status,
+            "detail": _CFG_OLLAMA_MODEL,
         }
-        for provider_id, name, key, model_key, default_model in provider_specs
     }
+    espn_status = "standby"
+    try:
+        espn_url = (
+            "https://site.web.api.espn.com/apis/site/v2/sports/"
+            "soccer/eng.1/scoreboard"
+        )
+        if curl_requests is not None:
+            espn_response = curl_requests.get(
+                espn_url,
+                params={
+                    "dates": time.strftime("%Y%m%d", time.gmtime()),
+                    "region": "us",
+                    "lang": "en",
+                    "limit": 1000,
+                },
+                timeout=15,
+                proxy=None,
+                impersonate="chrome131",
+            )
+        else:
+            import requests
+
+            espn_response = requests.get(
+                espn_url,
+                params={
+                    "dates": time.strftime("%Y%m%d", time.gmtime()),
+                    "region": "us",
+                    "lang": "en",
+                    "limit": 1000,
+                },
+                timeout=15,
+                proxies={"http": None, "https": None},
+            )
+        espn_status = "connected" if espn_response.status_code == 200 else "error"
+    except Exception:
+        espn_status = "standby"
     with closing(get_db_connection(db_path)) as conn:
         tables = {
             row[0]
@@ -680,8 +760,12 @@ def get_api_health_status(db_path: Path | None = None) -> dict[str, Any]:
             {
                 "id": "espn",
                 "name": "ESPN Multi-Sports",
-                "status": "connected" if espn_info["fresh"] else "standby",
-                "detail": f"{espn_info['recent_count']} match(s) récents",
+                "status": espn_status,
+                "detail": (
+                    f"API accessible · {espn_info['recent_count']} match(s) récents"
+                    if espn_status == "connected"
+                    else "Connexion ESPN indisponible"
+                ),
                 "updated_at": espn_info["updated_at"],
             },
             *ai_providers.values(),

@@ -948,6 +948,8 @@ class RealFootballCollector:
             )
             response.raise_for_status()
             statistics = parse_match_statistics_html(response.text)
+            if isinstance(statistics, dict):
+                statistics["source"] = "EventsStat"
         except (requests.RequestException, ValueError):
             logger.warning(
                 "Statistiques pré-match indisponibles pour %s",

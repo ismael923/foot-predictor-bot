@@ -683,6 +683,54 @@ class MultiSportContextEnricher:
                 if parsed_inj:
                     ctx["teams"][target_key]["injuries"] = parsed_inj[:8]
 
+        leaders = summary.get("leaders") or []
+        if isinstance(leaders, list):
+            for group in leaders:
+                if not isinstance(group, Mapping):
+                    continue
+                category = str(
+                    group.get("name")
+                    or group.get("displayName")
+                    or group.get("abbreviation")
+                    or ""
+                ).casefold()
+                if "goal" not in category and "buteur" not in category:
+                    continue
+                team = group.get("team")
+                team_name = str(
+                    (team or {}).get("displayName")
+                    or (team or {}).get("name")
+                    or ""
+                ).casefold()
+                target_key = None
+                if team_name and team_name == team1_name:
+                    target_key = "team1"
+                elif team_name and team_name == team2_name:
+                    target_key = "team2"
+                if target_key is None:
+                    continue
+                scorers = []
+                for leader in group.get("leaders") or []:
+                    if not isinstance(leader, Mapping):
+                        continue
+                    athlete = leader.get("athlete")
+                    name = str(
+                        (athlete or {}).get("displayName")
+                        or (athlete or {}).get("shortName")
+                        or ""
+                    ).strip()
+                    value = leader.get("value")
+                    if name:
+                        scorers.append(
+                            {
+                                "name": name,
+                                "goals": value,
+                                "source": "ESPN",
+                            }
+                        )
+                if scorers:
+                    ctx["teams"][target_key]["top_scorers"] = scorers[:5]
+
         boxscore = summary.get("boxscore") or {}
         if isinstance(boxscore, Mapping) and sport_id == 4:
             for idx, team_box in enumerate((boxscore.get("teams") or [])[:2]):
@@ -1159,7 +1207,38 @@ def format_telegram_context_lines(
                     else:
                         inj_parts.append(f"{escape(label)} : {len(inj)} absent(s)")
             if inj_parts:
-                items.append("• Absences : " + " | ".join(inj_parts))
+                items.append(
+                    "• Absences : "
+                    + " | ".join(inj_parts)
+                    + " · sources ESPN / EventsStat"
+                )
+
+            scorer_parts: list[str] = []
+            for label, team in ((team1, t1), (team2, t2)):
+                if not isinstance(team, Mapping):
+                    continue
+                scorers = team.get("top_scorers")
+                if not isinstance(scorers, list) or not scorers:
+                    continue
+                names = []
+                for scorer in scorers[:3]:
+                    if not isinstance(scorer, Mapping):
+                        continue
+                    name = str(scorer.get("name") or "").strip()
+                    goals = scorer.get("goals")
+                    if not name:
+                        continue
+                    names.append(
+                        f"{escape(name)} ({escape(str(goals))} buts)"
+                        if goals is not None
+                        else escape(name)
+                    )
+                if names:
+                    scorer_parts.append(
+                        f"{escape(label)} : {', '.join(names)}"
+                    )
+            if scorer_parts:
+                items.append("• Butteurs ESPN : " + " | ".join(scorer_parts))
 
             stat_parts: list[str] = []
             for label, t in ((team1, t1), (team2, t2)):
@@ -1174,7 +1253,7 @@ def format_telegram_context_lines(
                 if values:
                     stat_parts.append(f"{escape(label)} : {', '.join(values)}")
             if stat_parts:
-                items.append("• Statistiques : " + " | ".join(stat_parts))
+                items.append("• Statistiques EventsStat : " + " | ".join(stat_parts))
 
             recent_parts: list[str] = []
             for label, t in ((team1, t1), (team2, t2)):
@@ -1216,7 +1295,9 @@ def format_telegram_context_lines(
             if wind is not None:
                 w_bits.append(f"vent {wind} km/h")
             if w_bits:
-                items.append("• Météo : " + escape(" · ".join(w_bits)))
+                items.append(
+                    "• Météo Open-Meteo : " + escape(" · ".join(w_bits))
+                )
 
     if isinstance(stats, Mapping):
         h2h = stats.get("head_to_head")

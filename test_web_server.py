@@ -59,7 +59,7 @@ class DashboardAuthenticationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Rencontres suivies", web_server.INDEX_HTML)
         self.assertIn("item.approved === true", web_server.INDEX_HTML)
         self.assertIn("Sélection du bot", web_server.INDEX_HTML)
-        self.assertIn("Aucun pronostic sélectionné", web_server.INDEX_HTML)
+        self.assertIn("Aucun ticket envoyé", web_server.INDEX_HTML)
         self.assertIn("✅ TERMINÉ", web_server.INDEX_HTML)
         self.assertIn("match.final_score1", web_server.INDEX_HTML)
         self.assertIn("getAbstentionForMatch", web_server.INDEX_HTML)
@@ -254,16 +254,31 @@ class DashboardApiHealthTests(unittest.TestCase):
             )
             repository.close()
 
-    def test_only_groq_is_reported_as_an_ai_provider(self):
+    def test_only_ollama_is_reported_as_an_ai_provider(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "dashboard.db"
             with patch.dict(os.environ, {}, clear=True):
                 health = web_server._dashboard_data.get_api_health_status(database)
 
         ai_providers = [
-            api for api in health["apis"] if api["id"] == "groq"
+            api for api in health["apis"] if api["id"] == "ollama"
         ]
         self.assertEqual(len(ai_providers), 1)
+        self.assertIn(ai_providers[0]["status"], {"connected", "missing", "standby"})
+
+    def test_espn_status_depends_on_api_access_not_current_match_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "dashboard.db"
+            response = unittest.mock.Mock(status_code=200)
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch("dashboard_data.curl_requests.get", return_value=response),
+            ):
+                health = web_server._dashboard_data.get_api_health_status(database)
+
+        espn = next(api for api in health["apis"] if api["id"] == "espn")
+        self.assertEqual(espn["status"], "connected")
+        self.assertIn("API accessible", espn["detail"])
 
     def test_credentials_can_be_loaded_from_local_env_file(self):
         with tempfile.TemporaryDirectory() as directory:

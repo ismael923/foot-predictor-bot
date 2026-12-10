@@ -88,8 +88,18 @@ def get(key: str, default: Any = None, cast: type | None = None) -> Any:
 # =====================================================================
 TELEGRAM_BOT_TOKEN: str = get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID: str = get("TELEGRAM_CHAT_ID", "")
-GROQ_API_KEY: str = get("GROQ_API_KEY", "")
-GROQ_MODEL: str = get("GROQ_MODEL", "openai/gpt-oss-120b")
+OLLAMA_BASE_URL: str = get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+OLLAMA_MODEL: str = get("OLLAMA_MODEL", "qwen3:0.6b")
+OLLAMA_TIMEOUT_SECONDS: float = get("OLLAMA_TIMEOUT_SECONDS", 180.0, cast=float)
+OLLAMA_NUM_CTX: int = get("OLLAMA_NUM_CTX", 4096, cast=int)
+MATCH_PREDICTION_ENGINE_PATH: str = get(
+    "MATCH_PREDICTION_ENGINE_PATH",
+    r"D:\AI-Models\match-prediction-engine",
+)
+SPORTS_PREDICTION_MODEL_PATH: str = get(
+    "SPORTS_PREDICTION_MODEL_PATH",
+    str(Path(__file__).resolve().parent.parent / "artifacts" / "sports_prediction_model.joblib"),
+)
 API_BEARER_TOKEN: str = get("API_BEARER_TOKEN", "")
 
 # =====================================================================

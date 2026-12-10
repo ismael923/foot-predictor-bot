@@ -202,6 +202,62 @@ class MultiSportContextEnricherTests(unittest.TestCase):
         self.assertEqual(result["score"], "112-108")
         self.assertEqual(result["outcome"], "W")
 
+    def test_football_schedule_extracts_verified_top_scorers(self):
+        from football_context import FootballContextProvider
+
+        provider = FootballContextProvider()
+        provider._get_json = Mock(
+            return_value={
+                "events": [
+                    {
+                        "date": "2026-12-01T20:00:00Z",
+                        "competitions": [
+                            {
+                                "competitors": [
+                                    {
+                                        "id": "1",
+                                        "homeAway": "home",
+                                        "score": "2",
+                                        "leaders": [
+                                            {
+                                                "name": "Goals",
+                                                "leaders": [
+                                                    {
+                                                        "athlete": {
+                                                            "displayName": "Buteur Vérifié"
+                                                        },
+                                                        "value": 2,
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                        "team": {"id": "1", "displayName": "Home"},
+                                    },
+                                    {
+                                        "id": "2",
+                                        "homeAway": "away",
+                                        "score": "1",
+                                        "team": {
+                                            "id": "2",
+                                            "displayName": "Away",
+                                        },
+                                    },
+                                ]
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+
+        recent = provider._fetch_team_schedule("eng.1", "1")
+
+        self.assertEqual(
+            recent[0]["top_scorers"][0]["name"],
+            "Buteur Vérifié",
+        )
+        self.assertEqual(recent[0]["top_scorers"][0]["goals"], 2)
+
     def test_telegram_context_shows_competition_form_and_api_stats(self):
         lines = format_telegram_context_lines(
             {
@@ -224,6 +280,13 @@ class MultiSportContextEnricherTests(unittest.TestCase):
                             ],
                             "stats": {"points": "112", "rebounds": "45"},
                             "injuries": [],
+                            "top_scorers": [
+                                {
+                                    "name": "Buteur Vérifié",
+                                    "goals": 8,
+                                    "source": "ESPN",
+                                }
+                            ],
                         },
                         "team2": {
                             "name": "New York Knicks",
@@ -242,6 +305,69 @@ class MultiSportContextEnricherTests(unittest.TestCase):
         self.assertIn("forme W", rendered)
         self.assertIn("112-105", rendered)
         self.assertIn("points 112", rendered)
+        self.assertIn("Statistiques EventsStat", rendered)
+        self.assertIn("Butteurs ESPN", rendered)
+        self.assertIn("Buteur Vérifié", rendered)
+
+    def test_ollama_context_preserves_weather_injuries_and_top_scorers(self):
+        from market_selection import build_market_selection_prompt
+
+        prompt = build_market_selection_prompt(
+            {
+                "sport": "Football",
+                "sport_id": 1,
+                "external_context": {
+                    "source": "ESPN + Open-Meteo + EventsStat",
+                    "weather": {
+                        "temperature_c": 12,
+                        "precipitation_probability_pct": 60,
+                        "wind_kmh": 11,
+                        "conditions": "Pluie",
+                        "source": "Open-Meteo",
+                    },
+                    "teams": {
+                        "team1": {
+                            "injuries": [
+                                {
+                                    "player": "Joueur A",
+                                    "status": "Out",
+                                    "detail": "Blessure",
+                                }
+                            ],
+                            "top_scorers": [
+                                {
+                                    "name": "Buteur A",
+                                    "goals": 8,
+                                    "source": "ESPN",
+                                }
+                            ],
+                        },
+                        "team2": {"injuries": []},
+                    },
+                },
+                "match_statistics": {
+                    "source": "EventsStat",
+                    "recent_form": {
+                        "sample_matches": {"team1": 5, "team2": 5},
+                        "team1": {"goals": 1.8},
+                        "team2": {"goals": 1.2},
+                    },
+                },
+            },
+            [
+                {
+                    "market_key": "winner:1",
+                    "label": "Domicile gagne",
+                    "odds": 1.8,
+                    "ticket_eligible": True,
+                }
+            ],
+        )
+
+        self.assertIn("Open-Meteo", prompt)
+        self.assertIn("EventsStat", prompt)
+        self.assertIn("Buteur A", prompt)
+        self.assertIn("Joueur A", prompt)
 
 
 if __name__ == "__main__":

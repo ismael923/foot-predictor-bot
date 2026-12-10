@@ -511,7 +511,7 @@ class GameEventProcessorTests(unittest.TestCase):
                 for line in persisted_review["dashboard_context_lines"])
         )
         self.assertTrue(
-            any("Météo : Ensoleillé" in line for line in persisted_review["dashboard_context_lines"])
+            any("Météo Open-Meteo : Ensoleillé" in line for line in persisted_review["dashboard_context_lines"])
         )
         self.assertTrue(
             any("Moy. buts récents" in line for line in persisted_review["dashboard_context_lines"])
@@ -2128,25 +2128,67 @@ class GameEventProcessorTests(unittest.TestCase):
             },
         )
 
-        self.assertIn("📊 CONFRONTATIONS DIRECTES", message)
+        self.assertIn("📊 <b>CONFRONTATIONS DIRECTES</b>", message)
         self.assertIn("1 matchs · score moyen 4.0 - 3.0", message)
 
-        self.assertIn("🧠 DÉCISION IA", message)
-        self.assertIn("Réussite historique de ce marché : 72.0% (72/100)", message)
-        self.assertIn("<b>👉 Plus de 4.5 buts</b>\n✅ Cote : @1.8", message)
-        self.assertIn(
-            "Estimation hybride (cotes + historique) : 60.0%", message
-        )
+        self.assertIn("🧠 <b>PRONOSTIC OLLAMA</b>", message)
+        self.assertIn("Historique du marché : <b>72.0% (72/100)</b>", message)
+        self.assertIn("<b>Plus de 4.5 buts</b>\n💶 Cote : <b>@1.8</b>", message)
+        self.assertIn("Probabilité estimée : <b>60.0%</b>", message)
         self.assertNotIn("CHOIX CONTRADICTOIRE", message)
         self.assertNotIn("🧠 IA TERMINATAI", message)
-        self.assertIn("✅ AUTRES MARCHÉS VALIDÉS", message)
-        self.assertLess(
-            message.index("DÉCISION IA"),
-            message.index("AUTRES MARCHÉS VALIDÉS"),
+        self.assertNotIn("AUTRES MARCHÉS VALIDÉS", message)
+        self.assertNotIn("NON VALIDÉ", message)
+        self.assertNotIn("SCORES PROLONGÉS", message)
+        self.assertNotIn("AVIS DES IA", message)
+        self.assertNotIn("AUTRES MARCHÉS", message)
+        self.assertNotIn("SCORES EXACTS VALIDÉS", message)
+
+    def test_notification_reports_ollama_as_the_only_decision_maker(self):
+        message = format_prediction_message(
+            {
+                "game_id": 44,
+                "status": "PRE-MATCH",
+                "team1": "Riga FC",
+                "team2": "Atalanta",
+            },
+            GameAnalysis(exact_scores=(), balanced_total=None),
+            ai_review={
+                "approved": True,
+                "selection_source": "Ollama",
+                "decision": {
+                    "market_key": "total:9:2.5",
+                    "label": "Total : Plus de 2.5 buts",
+                    "odds": 1.529,
+                    "confidence_pct": 68.8,
+                },
+                "ai_diagnostics": [
+                    {
+                        "provider": "Terminat-AI",
+                        "status": "preuves statistiques",
+                        "market": "analyse quantitative",
+                        "reason": (
+                            "Données, probabilités et historique fournis à Ollama; "
+                            "Terminat-AI ne décide pas le ticket."
+                        ),
+                    },
+                    {
+                        "provider": "Ollama",
+                        "status": "sélection",
+                        "market": "Total : Plus de 2.5 buts",
+                        "reason": "La preuve statistique soutient ce marché.",
+                    },
+                ],
+                "top_markets": [],
+                "top_exact_scores": [],
+            },
         )
-        self.assertLess(
-            message.index("CONFRONTATIONS DIRECTES"), message.index("TENDANCE")
-        )
+
+        self.assertIn("Sélection confirmée par Ollama", message)
+        self.assertNotIn("preuves statistiques", message)
+        self.assertNotIn("sélection locale", message)
+        self.assertNotIn("validée sans arbitre IA", message)
+        self.assertNotIn("Terminat-AI local", message)
 
     def test_stats_read_distinct_matches_and_latest_score_per_match(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2619,9 +2661,22 @@ class GameEventProcessorTests(unittest.TestCase):
     def test_prematch_sends_once_without_live_signal(self):
         sent_messages = []
         brain = approving_ai()
+        candidate = {
+            **brain.review_and_approve.return_value["decision"],
+            "qualified": True,
+        }
+        brain.review_and_approve.return_value["ai_candidates"] = [candidate]
+        brain.review_and_approve.return_value["evaluated_markets"] = [candidate]
+        brain.review_and_approve.return_value["top_markets"] = [candidate]
+        ollama_reviewer = unittest.mock.Mock()
+        ollama_reviewer.analyze_match.return_value = {
+            "market_key": "winner:1",
+            "reason": "Sélection Ollama validée.",
+        }
         processor = GameEventProcessor(
             sender=lambda text, *_: sent_messages.append(text),
             ai_brain=brain,
+            ollama_reviewer=ollama_reviewer,
         )
 
         self.assertTrue(
@@ -2635,15 +2690,31 @@ class GameEventProcessorTests(unittest.TestCase):
         )
         self.assertEqual(len(sent_messages), 1)
         self.assertIn("PRE-MATCH", sent_messages[0])
-        self.assertIn("📊 Sélection retenue par Terminat-AI", sent_messages[0])
-        self.assertIn("⚠️ Filtres passés, pari non garanti", sent_messages[0])
+        self.assertIn("Sélection confirmée par Ollama", sent_messages[0])
+        self.assertIn("Pronostic non garanti", sent_messages[0])
         self.assertNotIn("indicatif non filtré", sent_messages[0])
         brain.review_and_approve.assert_called_once()
 
     def test_prematch_sends_when_mock_ai_approves(self):
         sender = unittest.mock.Mock()
         brain = approving_ai()
-        processor = GameEventProcessor(sender=sender, ai_brain=brain)
+        candidate = {
+            **brain.review_and_approve.return_value["decision"],
+            "qualified": True,
+        }
+        brain.review_and_approve.return_value["ai_candidates"] = [candidate]
+        brain.review_and_approve.return_value["evaluated_markets"] = [candidate]
+        brain.review_and_approve.return_value["top_markets"] = [candidate]
+        ollama_reviewer = unittest.mock.Mock()
+        ollama_reviewer.analyze_match.return_value = {
+            "market_key": "winner:1",
+            "reason": "Sélection Ollama validée.",
+        }
+        processor = GameEventProcessor(
+            sender=sender,
+            ai_brain=brain,
+            ollama_reviewer=ollama_reviewer,
+        )
 
         self.assertTrue(
             processor.process_game_event(game_event(240, odds=9.0, time_sec=120))
@@ -2654,7 +2725,7 @@ class GameEventProcessorTests(unittest.TestCase):
         self.assertFalse(brain.review_and_approve.call_args.kwargs["unfiltered"])
         sender.assert_called_once()
 
-    def _processor_with_groq_candidates(self):
+    def _processor_with_ollama_candidates(self):
         sender = unittest.mock.Mock()
         brain = approving_ai()
         review = brain.review_and_approve.return_value
@@ -2662,32 +2733,54 @@ class GameEventProcessorTests(unittest.TestCase):
         review["ai_candidates"] = [candidate]
         review["evaluated_markets"] = [candidate]
         review["top_markets"] = [candidate]
-        groq_reviewer = unittest.mock.Mock()
+        ollama_reviewer = unittest.mock.Mock()
         processor = GameEventProcessor(
             sender=sender,
             ai_brain=brain,
-            groq_reviewer=groq_reviewer,
+            ollama_reviewer=ollama_reviewer,
         )
-        return processor, sender, groq_reviewer
+        return processor, sender, ollama_reviewer
 
-    def test_processor_keeps_approved_local_prediction_when_groq_fails(self):
-        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
-        groq_reviewer.analyze_match.side_effect = RuntimeError("service unavailable")
+    def test_ollama_is_the_only_external_reviewer(self):
+        ollama_reviewer = unittest.mock.Mock()
+        processor = GameEventProcessor(
+            ollama_reviewer=ollama_reviewer,
+        )
 
-        self.assertTrue(
+        self.assertEqual(
+            processor._external_reviewers(),
+            [("Ollama", ollama_reviewer)],
+        )
+
+    def test_ollama_selection_is_sent_once(self):
+        processor, sender, ollama_reviewer = self._processor_with_ollama_candidates()
+        ollama_reviewer = unittest.mock.Mock()
+        ollama_reviewer.analyze_match.return_value = {
+            "market_key": "winner:1",
+            "reason": "Statistiques récentes cohérentes.",
+        }
+        processor._ollama_reviewer = ollama_reviewer
+
+        self.assertTrue(processor.process_game_event(game_event(2412, odds=9.0)))
+
+        ollama_reviewer.analyze_match.assert_called_once()
+        sender.assert_called_once()
+        self.assertIn("PRONOSTIC OLLAMA", sender.call_args.args[0])
+
+    def test_processor_does_not_send_when_ollama_fails(self):
+        processor, sender, ollama_reviewer = self._processor_with_ollama_candidates()
+        ollama_reviewer.analyze_match.side_effect = RuntimeError("service unavailable")
+
+        self.assertFalse(
             processor.process_game_event(game_event(2410, odds=9.0))
         )
 
-        groq_reviewer.analyze_match.assert_called_once()
-        sender.assert_called_once()
-        self.assertIn(
-            "Terminat-AI local (validée sans arbitre IA)",
-            sender.call_args.args[0],
-        )
+        ollama_reviewer.analyze_match.assert_called_once()
+        sender.assert_not_called()
 
-    def test_football_ou_model_context_is_sent_to_groq_for_any_market(self):
-        processor, _, groq_reviewer = self._processor_with_groq_candidates()
-        groq_reviewer.analyze_match.return_value = {
+    def test_football_ou_model_context_is_sent_to_ollama_for_any_market(self):
+        processor, _, ollama_reviewer = self._processor_with_ollama_candidates()
+        ollama_reviewer.analyze_match.return_value = {
             "market_key": "winner:1",
             "reason": "Sélection issue des marchés admissibles.",
         }
@@ -2705,6 +2798,7 @@ class GameEventProcessorTests(unittest.TestCase):
             "status": "PRE-MATCH",
             "team1": "Home",
             "team2": "Away",
+            "_source": "1xbet",
             "football_ou_prediction": prediction,
         }
 
@@ -2723,27 +2817,110 @@ class GameEventProcessorTests(unittest.TestCase):
                 [candidate],
             )
 
-        review_context = groq_reviewer.analyze_match.call_args.args[0]
+        review_context = ollama_reviewer.analyze_match.call_args.args[0]
         self.assertEqual(review_context["football_ou_prediction"], prediction)
+        self.assertEqual(review_context["odds_source"], "1xBet API")
 
-    def test_processor_keeps_local_prediction_during_groq_backoff(self):
-        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
-        processor._groq_backoff_until = float("inf")
+    def test_sports_prediction_model_context_is_sent_to_ollama(self):
+        processor, _, ollama_reviewer = self._processor_with_ollama_candidates()
+        sports_model = unittest.mock.Mock()
+        sports_model.predict.return_value = {
+            "status": "ok",
+            "provider": "sports-prediction-model",
+            "match_result": {
+                "home": 0.55,
+                "draw": 0.23,
+                "away": 0.22,
+            },
+            "history": {
+                "home_matches": 8,
+                "away_matches": 9,
+                "h2h_matches": 2,
+            },
+        }
+        processor._sports_prediction_model = sports_model
+        ollama_reviewer.analyze_match.return_value = {
+            "market_key": "winner:1",
+            "reason": "Probabilité 1X2 soutenue par le modèle sportif.",
+        }
 
-        self.assertTrue(
+        match = game_event(2419, odds=9.0)
+        match["start_ts"] = 1797000000
+        self.assertTrue(processor.process_game_event(match))
+
+        sports_model.predict.assert_called_once()
+        review_context = ollama_reviewer.analyze_match.call_args.args[0]
+        self.assertEqual(
+            review_context["sports_prediction_model"]["match_result"]["home"],
+            0.55,
+        )
+
+    def test_quantitative_engine_marks_available_total_lines_as_model_markets(self):
+        analysis = GameAnalysis(
+            exact_scores=(),
+            balanced_total=None,
+            regulation_markets=(
+                MarketQuote(
+                    "total:9:2.5",
+                    "Plus de 2.5",
+                    17,
+                    9,
+                    1.75,
+                    2.5,
+                ),
+                MarketQuote(
+                    "total:10:3.5",
+                    "Moins de 3.5",
+                    17,
+                    10,
+                    2.10,
+                    3.5,
+                ),
+            ),
+        )
+
+        marked = GameEventProcessor._mark_quantitative_markets(
+            analysis,
+            {
+                "status": "ok",
+                "over_under": {
+                    "over_2_5": {"prob": 0.72},
+                    "under_3_5": {"prob": 0.68},
+                },
+            },
+        )
+
+        self.assertTrue(marked.regulation_markets[0].is_model_ou)
+        self.assertTrue(marked.regulation_markets[1].is_model_ou)
+
+    def test_football_half_point_total_lines_are_settleable(self):
+        brain = TerminatAI(db_path=":memory:", memory_path="unused-memory.json")
+        for threshold in (1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5):
+            quote = MarketQuote(
+                f"total:9:{threshold}",
+                f"Plus de {threshold}",
+                17,
+                9,
+                1.8,
+                threshold,
+                sport_id=1,
+            )
+            self.assertTrue(brain._is_settleable_regulation_market(quote))
+
+    def test_processor_does_not_send_during_ollama_backoff(self):
+        processor, sender, ollama_reviewer = self._processor_with_ollama_candidates()
+        processor._provider_backoff_until["Ollama"] = float("inf")
+
+        self.assertFalse(
             processor.process_game_event(game_event(2411, odds=9.0))
         )
 
-        groq_reviewer.analyze_match.assert_not_called()
-        sender.assert_called_once()
-        self.assertIn(
-            "Terminat-AI local (validée sans arbitre IA)",
-            sender.call_args.args[0],
-        )
+        ollama_reviewer.analyze_match.assert_not_called()
+        sender.assert_not_called()
 
     def test_explicit_ai_abstention_remains_a_veto_during_cooldown(self):
-        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
-        groq_reviewer.analyze_match.return_value = {
+        processor, sender, ollama_reviewer = self._processor_with_ollama_candidates()
+        ollama_reviewer.analyze_match.return_value = {
             "market_key": None,
             "reason": "Données insuffisantes pour ce match.",
         }
@@ -2766,7 +2943,7 @@ class GameEventProcessorTests(unittest.TestCase):
                 processor.process_game_event(game_event(2417, odds=9.0))
             )
 
-        groq_reviewer.analyze_match.assert_called_once()
+        ollama_reviewer.analyze_match.assert_called_once()
         sender.assert_not_called()
         self.assertTrue(
             all(
@@ -2827,7 +3004,7 @@ class GameEventProcessorTests(unittest.TestCase):
                 "top_markets": [candidate],
             }
             sender = unittest.mock.Mock()
-            groq_reviewer = unittest.mock.Mock(
+            ollama_reviewer = unittest.mock.Mock(
                 analyze_match=unittest.mock.Mock(
                     side_effect=RuntimeError("service indisponible")
                 )
@@ -2836,7 +3013,7 @@ class GameEventProcessorTests(unittest.TestCase):
                 sender=sender,
                 history_repository=repository,
                 ai_brain=brain,
-                groq_reviewer=groq_reviewer,
+                ollama_reviewer=ollama_reviewer,
             )
 
             self.assertFalse(
@@ -2858,35 +3035,35 @@ class GameEventProcessorTests(unittest.TestCase):
             self.assertFalse(
                 processor.process_game_event(game_event(2418, odds=9.0))
             )
-            self.assertEqual(groq_reviewer.analyze_match.call_count, 2)
+            self.assertEqual(ollama_reviewer.analyze_match.call_count, 2)
             sender.assert_not_called()
             repository.close()
 
-    def test_processor_keeps_local_prediction_during_groq_cooldown(self):
-        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
-        processor._last_groq_analysis_at["2412"] = 100
+    def test_processor_does_not_send_during_ollama_cooldown(self):
+        processor, sender, ollama_reviewer = self._processor_with_ollama_candidates()
+        processor._last_ai_analysis_at["2412"] = 100
 
         with patch("telegram_bot.time.monotonic", return_value=100):
-            self.assertTrue(
+            self.assertFalse(
                 processor.process_game_event(game_event(2412, odds=9.0))
             )
 
-        groq_reviewer.analyze_match.assert_not_called()
-        sender.assert_called_once()
+        ollama_reviewer.analyze_match.assert_not_called()
+        sender.assert_not_called()
 
-    def test_processor_consults_groq_without_a_local_approved_candidate(self):
-        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
+    def test_processor_consults_ollama_without_a_local_approved_candidate(self):
+        processor, sender, ollama_reviewer = self._processor_with_ollama_candidates()
         processor.ai_brain.review_and_approve.return_value["ai_candidates"] = []
 
         self.assertFalse(
             processor.process_game_event(game_event(2413, odds=9.0))
         )
 
-        groq_reviewer.analyze_match.assert_called_once()
+        ollama_reviewer.analyze_match.assert_called_once()
         sender.assert_not_called()
 
-    def test_groq_reviews_all_settleable_markets_but_cannot_approve_rejected_one(self):
-        processor, sender, groq_reviewer = self._processor_with_groq_candidates()
+    def test_ollama_can_approve_a_market_rejected_by_local_filters(self):
+        processor, sender, ollama_reviewer = self._processor_with_ollama_candidates()
         review = processor.ai_brain.review_and_approve.return_value
         first_candidate = review["evaluated_markets"][0]
         rejected_candidate = {
@@ -2899,21 +3076,22 @@ class GameEventProcessorTests(unittest.TestCase):
         }
         review["ai_candidates"] = []
         review["evaluated_markets"] = [first_candidate, rejected_candidate]
-        groq_reviewer.analyze_match.return_value = {
+        ollama_reviewer.analyze_match.return_value = {
             "market_key": "winner:2",
             "reason": "Analyse des statistiques disponibles.",
         }
 
-        self.assertFalse(
+        self.assertTrue(
             processor.process_game_event(game_event(2417, odds=9.0))
         )
 
-        groq_reviewer.analyze_match.assert_called_once()
-        supplied_candidates = groq_reviewer.analyze_match.call_args.args[1]
+        ollama_reviewer.analyze_match.assert_called_once()
+        supplied_candidates = ollama_reviewer.analyze_match.call_args.args[1]
         self.assertEqual(len(supplied_candidates), 2)
         self.assertTrue(supplied_candidates[0]["ticket_eligible"])
-        self.assertFalse(supplied_candidates[1]["ticket_eligible"])
-        sender.assert_not_called()
+        self.assertTrue(supplied_candidates[1]["ticket_eligible"])
+        self.assertFalse(supplied_candidates[1]["terminat_ai_qualified"])
+        sender.assert_called_once()
 
     def test_sends_prematch_prediction_and_tracks_live_phase(self):
         from collector import MatchHistoryRepository
@@ -3179,7 +3357,7 @@ class GameEventProcessorTests(unittest.TestCase):
 
         sender.assert_not_called()
 
-    def test_groq_fallback_never_sends_indicative_markets(self):
+    def test_ollama_fallback_never_sends_indicative_markets(self):
         sender = unittest.mock.Mock()
         brain = unittest.mock.Mock()
         brain.review_and_approve.return_value = {
@@ -3199,11 +3377,11 @@ class GameEventProcessorTests(unittest.TestCase):
             ],
         }
         brain.maybe_train.return_value = False
-        groq_reviewer = unittest.mock.Mock()
+        ollama_reviewer = unittest.mock.Mock()
         processor = GameEventProcessor(
             sender=sender,
             ai_brain=brain,
-            groq_reviewer=groq_reviewer,
+            ollama_reviewer=ollama_reviewer,
         )
 
         with (
@@ -3218,7 +3396,7 @@ class GameEventProcessorTests(unittest.TestCase):
                 )
             )
 
-        groq_reviewer.analyze_match.assert_not_called()
+        ollama_reviewer.analyze_match.assert_not_called()
         sender.assert_not_called()
 
     def test_missing_history_never_sends_indicative_analysis(self):
@@ -3252,15 +3430,15 @@ class GameEventProcessorTests(unittest.TestCase):
             ],
         }
         brain.maybe_train.return_value = False
-        groq_reviewer = unittest.mock.Mock()
-        groq_reviewer.analyze_match.return_value = {
+        ollama_reviewer = unittest.mock.Mock()
+        ollama_reviewer.analyze_match.return_value = {
             "market_key": "winner:1",
             "reason": "La recherche Web n'a pas remplacé l'historique manquant.",
         }
         processor = GameEventProcessor(
             sender=sender,
             ai_brain=brain,
-            groq_reviewer=groq_reviewer,
+            ollama_reviewer=ollama_reviewer,
         )
 
         with (
@@ -3275,9 +3453,9 @@ class GameEventProcessorTests(unittest.TestCase):
                 )
             )
 
-        groq_reviewer.analyze_match.assert_called_once()
+        ollama_reviewer.analyze_match.assert_called_once()
         self.assertFalse(
-            groq_reviewer.analyze_match.call_args.args[1][0]["ticket_eligible"]
+            ollama_reviewer.analyze_match.call_args.args[1][0]["ticket_eligible"]
         )
         sender.assert_not_called()
 
@@ -3346,13 +3524,13 @@ class GameEventProcessorTests(unittest.TestCase):
         self.assertIn("Tickets envoyés : 0", stats_message)
         sender.assert_not_called()
 
-    def test_live_matches_are_tracked_without_sending_or_calling_groq(self):
+    def test_live_matches_are_tracked_without_sending_or_calling_ollama(self):
         sent_messages = []
-        groq_reviewer = unittest.mock.Mock()
+        ollama_reviewer = unittest.mock.Mock()
         processor = GameEventProcessor(
             sender=lambda text, signal=None: sent_messages.append((text, signal)),
             ai_brain=approving_ai(),
-            groq_reviewer=groq_reviewer,
+            ollama_reviewer=ollama_reviewer,
         )
         first = game_event(25, odds=10.0, live=True, score=(2, 2))
         second = game_event(25, odds=8.4, live=True, score=(2, 2))
@@ -3371,7 +3549,7 @@ class GameEventProcessorTests(unittest.TestCase):
             self.assertFalse(high_score_processor.process_game_event(high_score_first))
             self.assertFalse(high_score_processor.process_game_event(high_score_next))
         self.assertEqual(sent_messages, [])
-        groq_reviewer.analyze_match.assert_not_called()
+        ollama_reviewer.analyze_match.assert_not_called()
 
     def test_live_processing_never_sends_a_new_ticket(self):
         sent_messages = []
