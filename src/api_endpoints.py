@@ -20,7 +20,6 @@ from src.config import (
     FEED_LNG,
     FEED_MARKET_TYPE,
     FEED_REF,
-    GROQ_MODEL,
 )
 
 

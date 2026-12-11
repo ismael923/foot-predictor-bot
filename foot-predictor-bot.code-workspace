@@ -7,6 +7,13 @@
 	"settings": {
 		"python.defaultInterpreterPath": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
 		"python-envs.defaultEnvManager": "ms-python.python:venv",
-		"geminicodeassist.outlines.automaticOutlineGeneration": true
+		"geminicodeassist.outlines.automaticOutlineGeneration": true,
+		"files.readonlyInclude": {
+			"{**/.c4z/.extsrcs/*.PROTSYM.cbl,**/.c4z/.extsrcs/*.PROTSYM.listing}": true
+		},
+		"envWatcher.enabled": true,
+		"chat.sessionSync.enabled": true,
+		"chat.editor.preferCopilotHarness": false,
+		"chat.defaultToCopilotHarness": false
 	}
 }

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "environmentName": {
+      "value": "foot-dev-97f5"
+    },
+    "location": {
+      "value": "westeurope"
+    },
+    "sessionId": {
+      "value": "97f57b4f-25bb-4bfd-8da7-8634de498f69"
+    },
+    "deployedBy": {
+      "value": "BIBANDA TERMINAT ISMAEL"
+    },
+    "createdAt": {
+      "value": "2026-12-01T03:58:37.9710746Z"
+    },
+    "deployerObjectId": {
+      "value": "3dd6215d-755f-4e2e-a726-326459a5376f"
+    },
+    "resourceGroupName": {
+      "value": "rg-foot-dev-97f5"
+    },
+    "containerAppName": {
+      "value": "ca-foot-dev-97f5"
+    },
+    "containerAppsEnvironmentName": {
+      "value": "cae-foot-dev-97f5"
+    },
+    "containerRegistryName": {
+      "value": "crfootdev97f5"
+    },
+    "identityName": {
+      "value": "id-foot-dev-97f5"
+    },
+    "keyVaultName": {
+      "value": "kv-foot-dev-97f5"
+    },
+    "logAnalyticsWorkspaceName": {
+      "value": "log-foot-dev-97f5"
+    },
+    "applicationInsightsName": {
+      "value": "appi-foot-dev-97f5"
+    }
+  }
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Serveur Web Dashboard en Direct pour Terminat-AI (FC24 Penalty)
+Serveur Web Dashboard en Direct pour Terminat-AI
 Fournit une interface web moderne, responsive et temps réel pour suivre les pronostics en direct.
 """
 
@@ -109,6 +109,22 @@ def get_predictions_history(limit: int = 100) -> list[dict[str, Any]]:
     return _dashboard_data.get_predictions_history(limit, DB_PATH)
 
 
+def get_finished_matches(
+    *,
+    page: int = 1,
+    page_size: int = 25,
+    sport_id: int | None = None,
+    search: str = "",
+) -> dict[str, Any]:
+    return _dashboard_data.get_finished_matches(
+        page=page,
+        page_size=page_size,
+        sport_id=sport_id,
+        search=search,
+        db_path=DB_PATH,
+    )
+
+
 def get_live_feed() -> dict[str, Any]:
     return _dashboard_data.get_live_feed(db_path=DB_PATH)
 
@@ -156,6 +172,35 @@ async def coupons_page(request: web.Request) -> web.Response:
 
 async def api_matches(request: web.Request) -> web.Response:
     return web.json_response(get_live_feed(), headers={"Cache-Control": "no-store"})
+
+
+async def api_finished_matches(request: web.Request) -> web.Response:
+    try:
+        page = int(request.query.get("page", "1"))
+        page_size = int(request.query.get("page_size", "25"))
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text="page et page_size doivent être des entiers") from exc
+
+    sport_value = request.query.get("sport", "").strip()
+    if sport_value in ("", "all"):
+        sport_id = None
+    else:
+        try:
+            sport_id = int(sport_value)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text="sport doit valoir 1, 4, 5 ou all") from exc
+        if sport_id not in (1, 4, 5):
+            raise web.HTTPBadRequest(text="sport doit valoir 1, 4, 5 ou all")
+
+    return web.json_response(
+        get_finished_matches(
+            page=page,
+            page_size=page_size,
+            sport_id=sport_id,
+            search=request.query.get("q", ""),
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 async def api_analyses(request: web.Request) -> web.Response:
@@ -669,6 +714,89 @@ INDEX_HTML = """<!DOCTYPE html>
             display: flex;
             flex-direction: column;
             gap: 16px;
+        }
+
+        .finished-results-toolbar {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+
+        .finished-results-toolbar label {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            color: var(--text-muted);
+            font-size: 0.78rem;
+            font-weight: 600;
+        }
+
+        .finished-results-toolbar input,
+        .finished-results-toolbar select {
+            min-height: 42px;
+            min-width: 190px;
+            padding: 9px 12px;
+            border: 1px solid var(--border);
+            border-radius: 9px;
+            background: rgba(8, 15, 24, 0.76);
+            color: var(--text-main);
+            font: inherit;
+        }
+
+        .finished-results-summary {
+            margin-left: auto;
+            color: var(--text-muted);
+            font-size: 0.85rem;
+        }
+
+        .finished-score {
+            color: var(--primary);
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 1rem;
+            font-weight: 800;
+            white-space: nowrap;
+        }
+
+        .finished-results-pagination {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 10px;
+            color: var(--text-muted);
+        }
+
+        .finished-results-pagination button {
+            min-height: 38px;
+            padding: 8px 13px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: rgba(255, 255, 255, 0.05);
+            color: var(--text-main);
+            font: inherit;
+            cursor: pointer;
+        }
+
+        .finished-results-pagination button:disabled {
+            cursor: not-allowed;
+            opacity: 0.45;
+        }
+
+        @media (max-width: 600px) {
+            .finished-results-toolbar {
+                align-items: stretch;
+            }
+
+            .finished-results-toolbar label,
+            .finished-results-toolbar input,
+            .finished-results-toolbar select {
+                width: 100%;
+            }
+
+            .finished-results-summary {
+                width: 100%;
+                margin-left: 0;
+            }
         }
 
         .section-header {
@@ -2084,6 +2212,485 @@ INDEX_HTML = """<!DOCTYPE html>
                 max-width: 100%;
             }
         }
+
+        /* Interface bookmaker : navigation compacte, repères de marché et cotes lisibles. */
+        :root {
+            --bg-base: #07131d;
+            --bg-card: #101f2b;
+            --bg-card-hover: #162a37;
+            --border: rgba(167, 190, 202, 0.13);
+            --border-glow: rgba(176, 220, 79, 0.42);
+            --text-main: #f3f7f8;
+            --text-muted: #9aabb4;
+            --primary: #b7dc4f;
+            --primary-glow: rgba(183, 220, 79, 0.18);
+            --accent-green: #a9d943;
+            --accent-green-glow: rgba(169, 217, 67, 0.2);
+            --neon-blue: #75c8d3;
+        }
+
+        body {
+            max-width: none;
+            padding: 0 0 36px;
+            gap: 0;
+            background:
+                linear-gradient(180deg, #0d1d29 0, #07131d 250px, #07131d 100%);
+        }
+
+        body > *:not(script) {
+            width: min(100% - 40px, 1440px);
+            max-width: 1440px;
+        }
+
+        header {
+            position: relative;
+            width: 100% !important;
+            max-width: none !important;
+            min-height: 76px;
+            padding: 12px max(20px, calc((100% - 1400px) / 2));
+            border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            background: #0b1924;
+        }
+
+        .brand-logo {
+            width: 42px;
+            height: 42px;
+            border-radius: 12px;
+            background: #b7dc4f;
+            color: #14210c;
+            font-size: 21px;
+            box-shadow: none;
+        }
+
+        .brand-info h1 {
+            font-size: 1.22rem;
+            letter-spacing: -0.035em;
+        }
+
+        .brand-info p {
+            margin-top: 3px;
+            font-size: 0.75rem !important;
+        }
+
+        .app-nav {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            margin-inline: auto;
+        }
+
+        .app-nav a {
+            padding: 10px 13px;
+            border-radius: 8px;
+            color: #afbec6;
+            font-size: 0.84rem;
+            font-weight: 650;
+            text-decoration: none;
+            transition: color 0.18s ease, background 0.18s ease;
+        }
+
+        .app-nav a:hover,
+        .app-nav a:focus-visible {
+            color: #f3f7f8;
+            background: rgba(255, 255, 255, 0.07);
+            outline: none;
+        }
+
+        .btn-sound {
+            background: #142532;
+            border-color: var(--border);
+            border-radius: 9px;
+        }
+
+        .api-strip {
+            margin-top: 18px;
+            border-radius: 10px;
+            background: rgba(14, 30, 42, 0.88);
+        }
+
+        .trader-ai-banner {
+            margin-top: 10px;
+            border-radius: 10px;
+        }
+
+        .studio-hero {
+            margin-top: 22px;
+            min-height: 230px;
+            padding: clamp(24px, 4vw, 42px);
+            border: 1px solid rgba(183, 220, 79, 0.16);
+            border-radius: 16px;
+            background:
+                radial-gradient(ellipse at 82% 30%, rgba(183, 220, 79, 0.12), transparent 25rem),
+                linear-gradient(115deg, #142a34, #10232e 58%, #152a2b);
+        }
+
+        .studio-kicker {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            color: var(--primary);
+            letter-spacing: 0.12em;
+        }
+
+        .studio-kicker::before {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: currentColor;
+            content: "";
+        }
+
+        .studio-hero h2 {
+            max-width: 650px;
+            margin-top: 14px;
+            font-size: clamp(2rem, 4.2vw, 3.35rem);
+            line-height: 1.03;
+        }
+
+        .studio-hero p {
+            max-width: 700px;
+            margin-top: 12px;
+            font-size: 0.9rem;
+        }
+
+        .studio-hero-note {
+            border-left-color: var(--primary);
+        }
+
+        #sportFilterBar {
+            margin-top: 22px;
+            gap: 8px;
+            padding-bottom: 12px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .sport-btn {
+            min-height: 42px;
+            padding: 9px 15px;
+            border-radius: 9px;
+            background: #10212d;
+            color: #b6c4ca;
+        }
+
+        .sport-btn.active {
+            border-color: rgba(183, 220, 79, 0.42);
+            background: rgba(183, 220, 79, 0.12);
+            color: #d7f293;
+            box-shadow: inset 0 -2px 0 var(--primary);
+        }
+
+        .trader-toolbar {
+            margin-top: 15px;
+        }
+
+        .trader-search input,
+        .trader-sort select {
+            min-height: 44px;
+            border-radius: 9px;
+            background: #0e1e29;
+        }
+
+        .trader-summary {
+            margin-top: 14px;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 8px;
+        }
+
+        .trader-tile {
+            min-height: 76px;
+            align-content: center;
+            padding: 12px 15px;
+            border-radius: 10px;
+            background: #0e1d28;
+        }
+
+        .trader-tile strong {
+            font-size: 1.35rem;
+        }
+
+        .live-feed-section {
+            margin-top: 24px;
+            padding: 20px;
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            background: #0c1a25;
+        }
+
+        .section-header h2,
+        .history-controls h2 {
+            font-size: 1.18rem;
+            letter-spacing: -0.02em;
+        }
+
+        .live-feed-meta {
+            font-size: 0.78rem;
+        }
+
+        .live-match-list {
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+            gap: 12px;
+        }
+
+        .live-match-card {
+            gap: 13px;
+            padding: 16px;
+            border: 1px solid rgba(164, 188, 198, 0.14);
+            border-radius: 12px;
+            background: #11232f;
+            transition: border-color 0.18s ease, transform 0.18s ease;
+        }
+
+        .live-match-card:hover {
+            transform: translateY(-2px);
+            border-color: rgba(183, 220, 79, 0.32);
+        }
+
+        .live-match-status {
+            color: #b8c5ca;
+            font-size: 0.68rem;
+        }
+
+        .live-match-teams {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+            align-items: center;
+            gap: 10px;
+        }
+
+        .live-match-teams .team-block {
+            min-width: 0;
+            min-height: 42px;
+            gap: 9px;
+        }
+
+        .live-match-teams .team-block:last-child {
+            flex-direction: row-reverse;
+            text-align: right;
+        }
+
+        .live-match-teams .team-block strong {
+            font-size: 0.93rem;
+            overflow-wrap: anywhere;
+        }
+
+        .live-match-teams .vs-tag {
+            padding: 0;
+            color: #8ca1ab;
+            font-size: 0.78rem;
+            text-align: center;
+        }
+
+        .live-card-meta {
+            padding-top: 10px;
+            font-size: 0.72rem;
+        }
+
+        .live-prediction {
+            grid-template-columns: minmax(0, 1fr) auto;
+            align-items: center;
+            gap: 6px 12px;
+            padding: 12px;
+            border: 1px solid rgba(183, 220, 79, 0.18);
+            border-left: 3px solid var(--primary);
+            border-radius: 9px;
+            background: rgba(183, 220, 79, 0.055);
+        }
+
+        .live-prediction-label {
+            grid-column: 1 / -1;
+            color: #a8b7bd;
+            letter-spacing: 0.08em;
+        }
+
+        .live-prediction > strong {
+            font-size: 0.92rem;
+        }
+
+        .live-prediction-details {
+            grid-column: 1 / -1;
+            gap: 7px 11px;
+        }
+
+        .live-prediction-odds {
+            padding: 6px 11px;
+            border: 1px solid rgba(183, 220, 79, 0.3);
+            border-radius: 7px;
+            background: #263a26;
+            color: #d4ef91;
+            font: 800 1rem 'JetBrains Mono', monospace;
+        }
+
+        .live-prediction-reason,
+        .live-match-context {
+            grid-column: 1 / -1;
+        }
+
+        .live-analysis-details {
+            grid-column: 1 / -1;
+            padding-top: 8px;
+            border-top: 1px solid var(--border);
+        }
+
+        .live-analysis-details summary {
+            color: #a9bac2;
+            font-size: 0.75rem;
+            font-weight: 650;
+            cursor: pointer;
+        }
+
+        .live-analysis-details[open] summary {
+            margin-bottom: 8px;
+        }
+
+        .live-analysis-details .live-match-context {
+            margin-top: 8px;
+            padding-top: 8px;
+        }
+
+        .live-prediction.is-abstention {
+            border-color: var(--border);
+            border-left-color: #83949d;
+            background: rgba(255, 255, 255, 0.025);
+        }
+
+        .history-controls {
+            margin-top: 26px;
+            padding: 0 0 12px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .history-tabs {
+            gap: 5px;
+        }
+
+        .tab-btn {
+            border-radius: 8px;
+            background: transparent;
+        }
+
+        .tab-btn.active {
+            background: rgba(183, 220, 79, 0.13);
+            border-color: rgba(183, 220, 79, 0.32);
+            color: #d7f293;
+            box-shadow: none;
+        }
+
+        .dual-tables-grid,
+        .history-section,
+        .split-card {
+            margin-top: 14px;
+            border-radius: 12px;
+            background: #0c1a25;
+        }
+
+        footer {
+            width: min(100% - 40px, 1440px);
+            max-width: 1440px;
+            margin: 28px auto 0;
+            border-top-color: var(--border);
+        }
+
+        @media (max-width: 900px) {
+            .app-nav {
+                display: none;
+            }
+
+            .trader-summary {
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+            }
+        }
+
+        @media (max-width: 600px) {
+            body > *:not(script),
+            footer {
+                width: min(100% - 24px, 1440px);
+            }
+
+            .app-nav {
+                display: flex;
+                width: 100%;
+                justify-content: space-around;
+                gap: 2px;
+                margin: 0;
+                overflow-x: auto;
+                border-top: 1px solid var(--border);
+            }
+
+            .app-nav a {
+                flex: 0 0 auto;
+                padding: 10px 12px;
+            }
+
+            header {
+                width: 100% !important;
+                padding: 12px;
+            }
+
+            .studio-hero {
+                margin-top: 14px;
+                min-height: 0;
+                padding: 22px 18px;
+            }
+
+            .studio-hero-note {
+                padding-block: 10px;
+            }
+
+            #sportFilterBar {
+                flex-wrap: nowrap;
+                overflow-x: auto;
+                padding-bottom: 12px;
+                scrollbar-width: none;
+            }
+
+            #sportFilterBar::-webkit-scrollbar {
+                display: none;
+            }
+
+            .sport-btn {
+                flex: 0 0 auto;
+            }
+
+            .trader-summary {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            .trader-tile:last-child {
+                grid-column: 1 / -1;
+            }
+
+            .live-feed-section {
+                padding: 14px;
+            }
+
+            .live-match-card:hover {
+                transform: none;
+            }
+
+            .history-controls {
+                align-items: flex-start;
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            *,
+            *::before,
+            *::after {
+                scroll-behavior: auto !important;
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+            }
+        }
+
+        @supports (padding: env(safe-area-inset-top)) {
+            body {
+                padding-top: env(safe-area-inset-top);
+                padding-right: env(safe-area-inset-right);
+                padding-bottom: calc(36px + env(safe-area-inset-bottom));
+                padding-left: env(safe-area-inset-left);
+            }
+        }
     </style>
 </head>
 <body>
@@ -2097,6 +2704,12 @@ INDEX_HTML = """<!DOCTYPE html>
                 <p style="color: var(--text-muted); font-size: 0.85rem;">Pré-match · Analyse indépendante · Football · Basket · Tennis</p>
             </div>
         </div>
+        <nav class="app-nav" aria-label="Navigation principale">
+            <a href="#sportFilterBar">Rencontres</a>
+            <a href="#liveFeedTitle">Sélections</a>
+            <a href="#historyTitle">Historique</a>
+            <a href="#finishedResultsTitle">Résultats</a>
+        </nav>
         <div class="header-actions">
             <button class="btn-sound" id="btnSound" onclick="toggleSound()">
                 <span id="soundIcon">🔊</span> Son activé
@@ -2121,7 +2734,7 @@ INDEX_HTML = """<!DOCTYPE html>
     <section class="studio-hero" aria-labelledby="studioHeroTitle">
         <div>
             <div class="studio-kicker">TerminatTrader · Pré-match</div>
-            <h2 id="studioHeroTitle">Des rencontres à suivre.<br>Des choix expliqués.</h2>
+            <h2 id="studioHeroTitle">Vos rencontres.<br>Vos sélections.</h2>
             <p>Consultez les matchs collectés et les sélections réellement retenues par le modèle. Une abstention reste une décision; aucun résultat n’est garanti.</p>
         </div>
         <div class="studio-hero-note">
@@ -2174,7 +2787,7 @@ INDEX_HTML = """<!DOCTYPE html>
 
     <!-- HISTORY CONTROLS & DUAL TABLES -->
     <div class="history-controls">
-        <h2 style="font-size: 1.2rem; font-weight: 700;">Historique des signaux</h2>
+        <h2 id="historyTitle" style="font-size: 1.2rem; font-weight: 700;">Historique des signaux</h2>
         <div class="history-tabs">
             <button class="tab-btn active" id="btnTabDual" onclick="setTab('dual')">✨ <span class="tab-full">Vue Séparée</span><span class="tab-short">Séparée</span></button>
             <button class="tab-btn tab-won" id="btnTabWon" onclick="setTab('won')">🟢 <span class="tab-full">Gagnés</span><span class="tab-short">G</span> (<span id="countWon">0</span>)</button>
@@ -2288,6 +2901,51 @@ INDEX_HTML = """<!DOCTYPE html>
         </div>
     </div>
 
+    <section class="history-section" id="finishedResults" aria-labelledby="finishedResultsTitle">
+        <div class="section-header">
+            <h2 id="finishedResultsTitle">Résultats terminés</h2>
+            <span class="live-feed-meta">Tous les matchs archivés avec score final</span>
+        </div>
+        <div class="finished-results-toolbar">
+            <label for="finishedSportFilter">Sport
+                <select id="finishedSportFilter">
+                    <option value="all">Tous les sports</option>
+                    <option value="1">Football</option>
+                    <option value="4">Basketball</option>
+                    <option value="5">Tennis</option>
+                </select>
+            </label>
+            <label for="finishedSearch">Rechercher une équipe
+                <input id="finishedSearch" type="search" maxlength="100"
+                       placeholder="Ex. Arsenal, Lakers, Nadal">
+            </label>
+            <div class="finished-results-summary" id="finishedResultsSummary" aria-live="polite">
+                Chargement des résultats…
+            </div>
+        </div>
+        <div class="table-responsive">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Sport</th>
+                        <th>Rencontre</th>
+                        <th>Score final</th>
+                        <th>Source</th>
+                    </tr>
+                </thead>
+                <tbody id="finishedResultsBody">
+                    <tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:24px;">Chargement…</td></tr>
+                </tbody>
+            </table>
+        </div>
+        <div class="finished-results-pagination" aria-label="Pagination des résultats">
+            <button type="button" id="finishedResultsPrevious" onclick="changeFinishedPage(-1)" disabled>← Précédent</button>
+            <span id="finishedResultsPage">Page 1 sur 1</span>
+            <button type="button" id="finishedResultsNext" onclick="changeFinishedPage(1)" disabled>Suivant →</button>
+        </div>
+    </section>
+
     <footer>
         Terminat-AI Bot Engine · Analyse quantitative, arbitrage Ollama local &amp; collecte multi-sports (1xBet · ESPN · Open-Meteo)
     </footer>
@@ -2300,6 +2958,8 @@ INDEX_HTML = """<!DOCTYPE html>
         let latestRows = [];
         let latestMatches = [];
         let latestAnalyses = [];
+        let finishedMatchesPage = 1;
+        let finishedSearchTimer = null;
 
         function setTab(tab) {
             activeTab = tab;
@@ -2488,6 +3148,65 @@ INDEX_HTML = """<!DOCTYPE html>
             return `📅 ${day}/${month}/${year} · ${hour}:${minute} UTC`;
         }
 
+        function changeFinishedPage(delta) {
+            finishedMatchesPage = Math.max(1, finishedMatchesPage + delta);
+            fetchFinishedMatches();
+        }
+
+        function renderFinishedMatches(data) {
+            const body = document.getElementById('finishedResultsBody');
+            const matches = Array.isArray(data.matches) ? data.matches : [];
+            const summary = data.summary || {};
+            document.getElementById('finishedResultsSummary').innerText =
+                `${Number(data.total || 0)} résultat(s) · ⚽ ${Number(summary.football || 0)} · 🏀 ${Number(summary.basketball || 0)} · 🎾 ${Number(summary.tennis || 0)}`;
+            document.getElementById('finishedResultsPage').innerText =
+                `Page ${Number(data.page || 1)} sur ${Math.max(1, Number(data.pages || 0))}`;
+            document.getElementById('finishedResultsPrevious').disabled =
+                Number(data.page || 1) <= 1;
+            document.getElementById('finishedResultsNext').disabled =
+                Number(data.page || 1) >= Number(data.pages || 0);
+
+            if (!matches.length) {
+                body.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:24px;">Aucun résultat ne correspond à ces filtres.</td></tr>';
+                return;
+            }
+
+            body.innerHTML = matches.map(match => `
+                <tr>
+                    <td class="time-tag">${escapeHtml(formatMatchDate(match.start_ts))}</td>
+                    <td>${escapeHtml(match.sport_icon || '⚽')} ${escapeHtml(match.sport_name || 'Football')}</td>
+                    <td>${renderMiniTeam(match.team1 || 'Équipe 1', match.team1_logo_id, match.team1_logo_url)}
+                        <span class="vs-tag">vs</span>
+                        ${renderMiniTeam(match.team2 || 'Équipe 2', match.team2_logo_id, match.team2_logo_url)}</td>
+                    <td><strong class="finished-score">${escapeHtml(match.final_score1)} - ${escapeHtml(match.final_score2)}</strong></td>
+                    <td>${escapeHtml(match.source || '—')}</td>
+                </tr>
+            `).join('');
+        }
+
+        async function fetchFinishedMatches() {
+            const params = new URLSearchParams({
+                page: String(finishedMatchesPage),
+                page_size: '25',
+                sport: document.getElementById('finishedSportFilter').value,
+                q: document.getElementById('finishedSearch').value.trim()
+            });
+            try {
+                const res = await fetch(`/api/finished-matches?${params}`, { cache: 'no-store' });
+                if (res.status === 401) {
+                    window.location.replace('/login');
+                    return;
+                }
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                renderFinishedMatches(await res.json());
+            } catch (err) {
+                document.getElementById('finishedResultsSummary').innerText = 'Impossible de charger les résultats.';
+                document.getElementById('finishedResultsBody').innerHTML =
+                    '<tr><td colspan="5" style="text-align:center;color:var(--accent-red);padding:24px;">Erreur de chargement. Réessayez dans un instant.</td></tr>';
+                console.error('Erreur résultats terminés:', err);
+            }
+        }
+
         function getPredictionForMatch(match) {
             const gameId = String(match.game_id);
             const analysis = latestAnalyses.find(item =>
@@ -2625,22 +3344,32 @@ INDEX_HTML = """<!DOCTYPE html>
                     : '';
                 const predictionMarkup = prediction
                     ? `<div class="live-prediction">
-                        <span class="live-prediction-label">Sélection du bot</span>
+                        <span class="live-prediction-label">Sélection du bot · confirmée</span>
                         <strong>${escapeHtml(prediction.market_label)}</strong>
                         <div class="live-prediction-details">
                             ${Number.isFinite(odds) && odds > 0 ? `<span class="live-prediction-odds">@${odds.toFixed(2)}</span>` : ''}
-                            ${Number.isFinite(confidence) ? `<span>Confiance : <strong>${confidence.toFixed(1)}%</strong></span>` : ''}
+                            ${Number.isFinite(confidence) ? `<span>Estimation <strong>${confidence.toFixed(1)}%</strong></span>` : ''}
                             <span>${escapeHtml(prediction.selection_source || 'Ollama')}</span>
                         </div>
-                        ${prediction.reason ? `<p class="live-prediction-reason">${escapeHtml(prediction.reason)}</p>` : ''}
-                        ${contextMarkup}
+                        ${prediction.reason || contextMarkup
+                            ? `<details class="live-analysis-details">
+                                <summary>Détails de l'analyse</summary>
+                                ${prediction.reason ? `<p class="live-prediction-reason">${escapeHtml(prediction.reason)}</p>` : ''}
+                                ${contextMarkup}
+                            </details>`
+                            : ''}
                     </div>`
                     : `<div class="live-prediction is-abstention">
                         <span class="live-prediction-label">Décision Ollama</span>
                         <strong>Aucun ticket envoyé</strong>
                         <div class="live-prediction-details">${escapeHtml(abstentionLabels[abstention?.motif_abstention] || 'Aucune sélection approuvée ou envoyée pour ce match.')}</div>
-                        ${abstention?.reason ? `<p class="live-prediction-reason">${escapeHtml(abstention.reason)}</p>` : ''}
-                        ${contextMarkup}
+                        ${abstention?.reason || contextMarkup
+                            ? `<details class="live-analysis-details">
+                                <summary>Détails de l'analyse</summary>
+                                ${abstention?.reason ? `<p class="live-prediction-reason">${escapeHtml(abstention.reason)}</p>` : ''}
+                                ${contextMarkup}
+                            </details>`
+                            : ''}
                     </div>`;
 
                 return `<article class="live-match-card ${prediction ? 'is-approved' : ''}">
@@ -2932,24 +3661,39 @@ INDEX_HTML = """<!DOCTYPE html>
             }
         }
 
-        // Rafraîchissement automatique toutes les 3 secondes
+        // Rafraîchissement léger pour éviter les requêtes concurrentes au serveur.
         fetchDashboard();
         fetchHistory();
         fetchLiveMatches();
+        fetchFinishedMatches();
         fetchAiAnalyses();
         fetchApiHealth();
         setInterval(() => {
+            if (document.hidden) return;
             fetchDashboard();
             fetchHistory();
             fetchLiveMatches();
             fetchAiAnalyses();
             fetchApiHealth();
-        }, 3000);
+        }, 15000);
+        setInterval(fetchFinishedMatches, 60000);
+        document.getElementById('finishedSportFilter').addEventListener('change', () => {
+            finishedMatchesPage = 1;
+            fetchFinishedMatches();
+        });
+        document.getElementById('finishedSearch').addEventListener('input', () => {
+            window.clearTimeout(finishedSearchTimer);
+            finishedSearchTimer = window.setTimeout(() => {
+                finishedMatchesPage = 1;
+                fetchFinishedMatches();
+            }, 250);
+        });
         document.addEventListener('visibilitychange', () => {
             if (!document.hidden) {
                 fetchDashboard();
                 fetchHistory();
                 fetchLiveMatches();
+                fetchFinishedMatches();
                 fetchAiAnalyses();
                 fetchApiHealth();
             }
@@ -2957,6 +3701,7 @@ INDEX_HTML = """<!DOCTYPE html>
         window.addEventListener('pageshow', () => {
             fetchLiveMatches();
             fetchHistory();
+            fetchFinishedMatches();
         });
     </script>
 </body>
@@ -3258,6 +4003,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/coupons", api_coupons)
     app.router.add_get("/coupons.html", coupons_page)
     app.router.add_get("/api/matches", api_matches)
+    app.router.add_get("/api/finished-matches", api_finished_matches)
     app.router.add_get("/api/analyses", api_analyses)
     app.router.add_get("/api/health", api_health)
     return app

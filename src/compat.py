@@ -47,7 +47,6 @@ def get_all_endpoints() -> dict[str, Any]:
 # Expositions pratiques pour les modules historiques
 TELEGRAM_BOT_TOKEN = get_config("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = get_config("TELEGRAM_CHAT_ID", "")
-GROQ_API_KEY = get_config("GROQ_API_KEY", "")
 FEED_API_URL = get_config(
     "FEED_API_URL",
     "https://1xbet.sn/service-api/main-line-feed/v3/games1x2",

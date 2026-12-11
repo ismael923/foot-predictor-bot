@@ -35,16 +35,11 @@ var plainEnvironment = [
     name: 'SQLITE_JOURNAL_MODE'
     value: 'DELETE'
   }
-  {
-    name: 'GROQ_MODEL'
-    value: 'openai/gpt-oss-120b'
-  }
 ]
 
 var appSecrets = [
   { envName: 'TELEGRAM_BOT_TOKEN', secretName: 'telegram-bot-token' }
   { envName: 'TELEGRAM_CHAT_ID', secretName: 'telegram-chat-id' }
-  { envName: 'GROQ_API_KEY', secretName: 'groq-api-key' }
   { envName: 'DASHBOARD_USERNAME', secretName: 'dashboard-username' }
   { envName: 'DASHBOARD_PASSWORD', secretName: 'dashboard-password' }
   { envName: 'API_FOOTBALL_KEY', secretName: 'api-football-key' }

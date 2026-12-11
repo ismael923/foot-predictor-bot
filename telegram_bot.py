@@ -41,6 +41,8 @@ try:
         MATCH_PREDICTION_ENGINE_PATH as _CFG_MATCH_PREDICTION_ENGINE_PATH,
         SPORTS_PREDICTION_MODEL_PATH as _CFG_SPORTS_PREDICTION_MODEL_PATH,
         HISTORY_DB_PATH as _CFG_HISTORY_DB_PATH,
+        FEED_API_URL as _CFG_FEED_API_URL,
+        POLL_INTERVAL_SEC as _CFG_POLL_INTERVAL_SEC,
         SIGNAL_DROP_PCT as _CFG_SIGNAL_DROP_PCT,
         SIGNAL_WINDOW_SEC as _CFG_SIGNAL_WINDOW_SEC,
         MIN_ODDS as _CFG_MIN_ODDS,
@@ -63,6 +65,8 @@ except ImportError:
         Path(__file__).with_name("artifacts")
         / "sports_prediction_model.joblib"
     )
+    _CFG_FEED_API_URL = ""
+    _CFG_POLL_INTERVAL_SEC = 5.0
 
 from team_logo_registry import normalize_logo_id
 from domain_models import (
@@ -258,8 +262,6 @@ def log_rejected_match_report(
                 if isinstance(hist_rate, (int, float))
                 else "N/A"
             )
-            val = m.get("value")
-            val_str = f"{float(val):.3f}" if isinstance(val, (int, float)) else "N/A"
             score = m.get("selection_score")
             score_str = (
                 f"{float(score):.4f}" if isinstance(score, (int, float)) else "N/A"
@@ -273,7 +275,7 @@ def log_rejected_match_report(
             detail_part = f" | détail={detail}" if detail else ""
             lines.append(
                 f"  - [{sport}] {label} ({key}) | cote={odds_str} | prob={conf_str} "
-                f"| freq_hist={hist_str} | value={val_str} | score={score_str} "
+                f"| freq_hist={hist_str} | score={score_str} "
                 f"| motifs=[{reasons_str}]{detail_part}"
             )
     else:
@@ -2014,19 +2016,134 @@ class OddsSignalTracker:
         return SignalReport(tuple(signals))
 
 
+def _add_strong_signal_badge(
+    text: str, signal: SignalReport | None
+) -> str:
+    if signal is None or not signal.STRONG_SIGNAL or text.startswith("🚨 SIGNAL FORT ("):
+        return text
+    largest_drop = max(item.drop_pct for item in signal.signals)
+    return (
+        f"🚨 <b>SIGNAL FORT</b> "
+        f"(Chute de cote -{largest_drop:.1f}%)\n\n{text}"
+    )
+
+
+def _telegram_team_logo_url(
+    match: Mapping[str, Any], team_number: int
+) -> str | None:
+    image_url = match.get(f"team{team_number}_logo_url")
+    if isinstance(image_url, str) and image_url.strip():
+        candidate = image_url.strip()
+        try:
+            parsed = urlsplit(candidate)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            host = (parsed.hostname or "").casefold()
+            trusted_host = (
+                host == "traincdn.com"
+                or host.endswith(".traincdn.com")
+                or host == "espncdn.com"
+                or host.endswith(".espncdn.com")
+            )
+            if (
+                parsed.scheme == "https"
+                and trusted_host
+                and parsed.username is None
+                and parsed.password is None
+            ):
+                return candidate
+
+    logo_id = normalize_logo_id(match.get(f"team{team_number}_logo_id"))
+    if logo_id is None:
+        return None
+    return (
+        "https://v3.traincdn.com/resized/size160/"
+        f"sfiles/logo_teams/{logo_id}.png"
+    )
+
+
+def send_prediction_message(
+    text: str,
+    match: Mapping[str, Any],
+    signal: SignalReport | None = None,
+) -> bool:
+    logo_urls = [
+        logo_url
+        for team_number in (1, 2)
+        if (logo_url := _telegram_team_logo_url(match, team_number)) is not None
+    ]
+    if not logo_urls:
+        return send_message(text, signal)
+
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN ou TELEGRAM_CHAT_ID manquant dans .env")
+
+    caption = _add_strong_signal_badge(text, signal)
+    media = [{"type": "photo", "media": logo_url} for logo_url in logo_urls]
+    media[0]["caption"] = caption
+    media[0]["parse_mode"] = "HTML"
+    method = "sendMediaGroup" if len(media) > 1 else "sendPhoto"
+    payload: dict[str, Any] = {"chat_id": chat_id}
+    if method == "sendMediaGroup":
+        payload["media"] = media
+    else:
+        payload.update(
+            {
+                "photo": media[0]["media"],
+                "caption": caption,
+                "parse_mode": "HTML",
+            }
+        )
+
+    restore_getaddrinfo = _temporarily_force_ipv4()
+    try:
+        for attempt in range(1, 4):
+            try:
+                request = Request(
+                    f"{TELEGRAM_API}/bot{token}/{method}",
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urlopen(request, timeout=20) as response:
+                    result = json.loads(response.read().decode("utf-8"))
+                if result.get("ok"):
+                    logger.info("Pronostic Telegram envoyé avec les logos des équipes")
+                    return True
+                logger.warning(
+                    "Envoi Telegram avec logos refusé (code %s)",
+                    result.get("error_code", 500),
+                )
+                if result.get("error_code") in (400, 401, 403):
+                    break
+            except HTTPError as exc:
+                logger.warning("HTTP Telegram avec logos : %s", exc.code)
+                if exc.code in (400, 401, 403):
+                    break
+            except (URLError, TimeoutError, OSError, ValueError) as exc:
+                logger.warning(
+                    "Envoi Telegram avec logos échoué (%s), tentative %s/3",
+                    type(exc).__name__,
+                    attempt,
+                )
+            if attempt < 3:
+                time.sleep(2 * attempt)
+    finally:
+        restore_getaddrinfo()
+
+    logger.info("Envoi du pronostic Telegram en texte seul après échec des logos")
+    return send_message(text, signal)
+
+
 def send_message(text: str, signal: SignalReport | None = None) -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         raise RuntimeError("TELEGRAM_BOT_TOKEN ou TELEGRAM_CHAT_ID manquant dans .env")
 
-    if signal is not None and signal.STRONG_SIGNAL:
-        largest_drop = max(item.drop_pct for item in signal.signals)
-        if not text.startswith("🚨 SIGNAL FORT ("):
-            text = (
-                f"🚨 <b>SIGNAL FORT</b> "
-                f"(Chute de cote -{largest_drop:.1f}%)\n\n{text}"
-            )
+    text = _add_strong_signal_badge(text, signal)
 
     restore_getaddrinfo = _temporarily_force_ipv4()
     try:
@@ -2513,7 +2630,13 @@ def format_prediction_message(
     else:
         lines.append(f"🔴 LIVE · Score : {int(score1)} - {int(score2)}")
     lines.append(f"🏟 <b>{escape(team1_name.upper())} vs {escape(team2_name.upper())}</b>")
-    lines.append(match_identity)
+    approved_decision = (
+        ai_review.get("decision")
+        if isinstance(ai_review, Mapping) and ai_review.get("approved") is True
+        else None
+    )
+    if not isinstance(approved_decision, Mapping):
+        lines.append(match_identity)
     if is_prematch:
         kickoff_line = _format_kickoff_countdown(match)
         if kickoff_line:
@@ -2524,7 +2647,11 @@ def format_prediction_message(
         if isinstance(ai_review, Mapping)
         else None
     )
-    if isinstance(ou_prediction, Mapping) and ou_prediction.get("status") == "ok":
+    if (
+        isinstance(ou_prediction, Mapping)
+        and ou_prediction.get("status") == "ok"
+        and not isinstance(approved_decision, Mapping)
+    ):
         over_probability = ou_prediction.get("over_25_probability")
         under_probability = ou_prediction.get("under_25_probability")
         if (
@@ -2601,54 +2728,31 @@ def format_prediction_message(
         odds = decision.get("odds")
         confidence = decision.get("confidence_pct")
         history_summary = _market_history_summary(decision)
+        selection_source = str(
+            ai_review.get("selection_source") or "Ollama"
+        ).strip()
         ollama_reason = next(
             (
                 str(item.get("reason") or "").strip()
                 for item in ai_review.get("ai_diagnostics", [])
                 if isinstance(item, Mapping)
-                and item.get("provider") == "Ollama"
+                and str(item.get("provider") or "").casefold()
+                == selection_source.casefold()
                 and item.get("status") == "sélection"
             ),
             "",
         )
-        lines.append("🧠 <b>PRONOSTIC OLLAMA</b>")
-        lines.append("✅ Sélection confirmée par Ollama")
+        lines.append(f"🎯 <b>PRONOSTIC · {escape(selection_source.upper())}</b>")
         lines.append(f"<b>{escape(label)}</b>")
         if isinstance(odds, (int, float)) and math.isfinite(float(odds)):
-            lines.append(f"💶 Cote : <b>@{float(odds):g}</b>")
+            lines.append(f"💹 Cote : <b>@{float(odds):g}</b>")
         if isinstance(confidence, (int, float)) and math.isfinite(float(confidence)):
-            lines.append(f"📊 Probabilité estimée : <b>{float(confidence):.1f}%</b>")
+            lines.append(f"📊 Estimation : <b>{float(confidence):.1f}%</b>")
         if history_summary:
-            lines.append(f"📚 Historique du marché : <b>{history_summary}</b>")
+            lines.append(f"📈 Historique : <b>{history_summary}</b>")
         if ollama_reason:
-            lines.append(f"📝 Analyse : {escape(ollama_reason[:700])}")
-        lines.append("⚠️ Pronostic non garanti — vérification recommandée.")
-        lines.append("")
-        matchup = ai_review.get("matchup")
-        h2h = matchup.get("h2h") if isinstance(matchup, Mapping) else None
-        if isinstance(h2h, Mapping):
-            matches_played = h2h.get("matches_played")
-            score1_avg = h2h.get("average_score_team1")
-            score2_avg = h2h.get("average_score_team2")
-            if (
-                isinstance(matches_played, (int, float))
-                and isinstance(score1_avg, (int, float))
-                and isinstance(score2_avg, (int, float))
-            ):
-                lines.append("📊 <b>CONFRONTATIONS DIRECTES</b>")
-                lines.append(
-                    f"{int(matches_played)} matchs · score moyen "
-                    f"{float(score1_avg):.1f} - {float(score2_avg):.1f}"
-                )
-                lines.append("")
-        try:
-            from context_enricher import format_telegram_context_lines
-
-            context_lines = format_telegram_context_lines(match, ai_review)
-            if context_lines:
-                lines.extend(context_lines)
-        except ImportError:
-            pass
+            lines.append(f"📝 {escape(ollama_reason[:220])}")
+        lines.append("⚠️ Pronostic non garanti · estimation indicative.")
         return "\n".join(lines)
 
     indicative_markets = []
@@ -2706,7 +2810,6 @@ def format_prediction_message(
                 label = str(best_signal.get("label") or "")
                 odds = best_signal.get("odds")
                 confidence = best_signal.get("confidence_pct")
-                value = best_signal.get("value")
                 if label and isinstance(odds, (int, float)) and math.isfinite(float(odds)):
                     summary = (
                         f"Signal le plus probable, non validé : "
@@ -2714,8 +2817,6 @@ def format_prediction_message(
                     )
                     if isinstance(confidence, (int, float)) and math.isfinite(float(confidence)):
                         summary += f" · estimation {float(confidence):.1f}%"
-                    if isinstance(value, (int, float)) and math.isfinite(float(value)):
-                        summary += f" · value x{float(value):.2f}"
                     lines.append(summary)
         lines.append("")
         diagnostics = ai_review.get("ai_diagnostics")
@@ -2863,9 +2964,6 @@ def format_prediction_message(
                     float(confidence)
                 ):
                     entry += f" · estimation {float(confidence):.1f}%"
-                value = market.get("value")
-                if isinstance(value, (int, float)) and math.isfinite(float(value)):
-                    entry += f" · value x{float(value):.2f}"
                 lines.append(entry)
                 rejection_reasons = market.get("rejection_reasons", ())
                 reasons = [
@@ -3343,11 +3441,11 @@ class GameEventProcessor:
         )
         candidate_payload = []
         for item in candidates_for_analysis:
-            if not isinstance(item, Mapping):
+            if not isinstance(item, Mapping) or item.get("qualified") is not True:
                 continue
             candidate = dict(item)
             candidate["ticket_eligible"] = True
-            candidate["terminat_ai_qualified"] = candidate.get("qualified") is True
+            candidate["terminat_ai_qualified"] = True
             candidate_payload.append(candidate)
         candidate_by_key = {
             item["market_key"]: item
@@ -3373,6 +3471,24 @@ class GameEventProcessor:
                         "status": "non consultée",
                         "market": "aucun",
                         "reason": "Aucun candidat statistiquement admissible",
+                        "markets_analyzed": 0,
+                    }
+                )
+            return
+
+        if str(match.get("_source") or "").strip().casefold() != "1xbet":
+            self._fallback_to_local_approval(
+                review,
+                candidates,
+                "Cotes 1xBet non confirmées; analyse Ollama ignorée",
+            )
+            for provider_name, _ in reviewers:
+                review["ai_diagnostics"].append(
+                    {
+                        "provider": provider_name,
+                        "status": "non consultée",
+                        "market": "aucun",
+                        "reason": "La source des cotes du match n'est pas 1xBet",
                         "markets_analyzed": 0,
                     }
                 )
@@ -3500,10 +3616,33 @@ class GameEventProcessor:
                 if selected_key is not None and (
                     selected_key not in candidate_by_key
                     or selected_key not in evaluated_by_key
+                    or evaluated_by_key[selected_key].get("qualified") is not True
                 ):
-                    raise ValueError(
-                        "L'IA a retourné un marché hors des candidats autorisés"
+                    rejection_reason = (
+                        "Sélection bloquée : marché non admissible selon les filtres "
+                        "statistiques locaux."
                     )
+                    review["ai_diagnostics"].append(
+                        {
+                            "provider": provider_name,
+                            "status": "sélection rejetée",
+                            "market": str(selected_key),
+                            "reason": rejection_reason,
+                            "markets_analyzed": (
+                                response.get("markets_analyzed", len(candidate_payload))
+                                if isinstance(response, Mapping)
+                                else getattr(
+                                    response,
+                                    "markets_analyzed",
+                                    len(candidate_payload),
+                                )
+                            ),
+                        }
+                    )
+                    reviewer_results.append(
+                        (provider_name, None, rejection_reason)
+                    )
+                    break
                 if not isinstance(selection_reason, str) or not selection_reason.strip():
                     raise ValueError("L'IA n'a fourni aucune justification textuelle")
                 result_reason = selection_reason.strip()
@@ -3524,7 +3663,15 @@ class GameEventProcessor:
                         else "aucun marché"
                     ),
                     "reason": result_reason,
-                    "markets_analyzed": len(candidate_payload),
+                    "markets_analyzed": (
+                        response.get("markets_analyzed", len(candidate_payload))
+                        if isinstance(response, Mapping)
+                        else getattr(
+                            response,
+                            "markets_analyzed",
+                            len(candidate_payload),
+                        )
+                    ),
                 }
                 if provider_name == "Ollama":
                     if selected_key is not None:
@@ -3613,10 +3760,23 @@ class GameEventProcessor:
             ]
             review["approved"] = False
             review["decision"] = None
-            review["motif_abstention"] = "donnees_insuffisantes"
+            rejected_selection = any(
+                "marché non admissible" in reason.casefold()
+                for _, selected_key, reason in reviewer_results
+                if selected_key is None
+            )
+            review["motif_abstention"] = (
+                "seuils_non_atteints"
+                if rejected_selection
+                else "donnees_insuffisantes"
+            )
             review["reason"] = (
                 f"Abstention de {', '.join(abstaining)} : "
-                "aucun marché n'a obtenu l'accord des IA consultées."
+                + (
+                    "la sélection proposée ne passe pas les filtres statistiques."
+                    if rejected_selection
+                    else "aucun marché n'a obtenu l'accord des IA consultées."
+                )
             )
             review["selection_source"] = "Arbitrage IA (abstention)"
             self._ai_vetoes[game_id] = (
@@ -3759,6 +3919,16 @@ class GameEventProcessor:
             signal,
             ai_analysis,
         )
+
+    def _send_prediction(
+        self,
+        message: str,
+        match: Mapping[str, Any],
+        signal: SignalReport,
+    ) -> Any:
+        if self._sender is send_message:
+            return send_prediction_message(message, match, signal)
+        return self._sender(message, signal)
 
     @staticmethod
     def _build_ai_analysis_data(
@@ -4089,7 +4259,7 @@ class GameEventProcessor:
             return False
 
         message = self._format_prediction(match, analysis, review, signal)
-        if self._sender(message, signal) is False:
+        if self._send_prediction(message, match, signal) is False:
             raise RuntimeError("L'envoi de l'analyse indicative Telegram a échoué")
         if is_live:
             state.live_analysis_sent = True
@@ -4281,11 +4451,7 @@ class GameEventProcessor:
                 is_football = False
         if self._sports_prediction_model is not None and is_football:
             try:
-                start_ts = (
-                    match.get("start_ts")
-                    or match.get("start_time")
-                    or match.get("startTs")
-                )
+                start_ts = _match_start_timestamp(match)
                 if start_ts is None:
                     raise ValueError(
                         "Horodatage de coup d'envoi absent pour le modèle sportif"
@@ -4455,6 +4621,8 @@ class GameEventProcessor:
                     rejection_reasons = item.get("rejection_reasons", ())
                     if not isinstance(market_key, str) or not market_key.strip():
                         continue
+                    if item.get("qualified") is not True:
+                        continue
                     if (
                         not isinstance(odds, (int, float))
                         or isinstance(odds, bool)
@@ -4470,9 +4638,7 @@ class GameEventProcessor:
                         continue
                     candidate = dict(item)
                     candidate["ticket_eligible"] = True
-                    candidate["terminat_ai_qualified"] = (
-                        item.get("qualified") is True
-                    )
+                    candidate["terminat_ai_qualified"] = True
                     analysis_candidates.append(candidate)
             self._consult_external_reviewers(
                 review,
@@ -4652,7 +4818,7 @@ class GameEventProcessor:
                     state.live_alert_sent = True
                 else:
                     state.prematch_alert_sent = True
-            send_result = self._sender(message, signal)
+            send_result = self._send_prediction(message, match, signal)
             if send_result is False:
                 raise RuntimeError("L'envoi du ticket Telegram a échoué")
             candidate_snapshot_id = snapshot_ids.get(candidate_key)
@@ -4748,11 +4914,17 @@ class GameEventProcessor:
 
 async def _run_collector() -> None:
     _load_env_file()
-    from collector import (
-        DEFAULT_POLL_INTERVAL_SEC,
-        LocalFileCollector,
-        MatchHistoryRepository,
-    )
+    data_source = os.getenv("DATA_SOURCE", "").strip().upper() or "API"
+    if data_source != "API":
+        raise RuntimeError(
+            "DATA_SOURCE doit être API; le mode de fichier local n'est plus pris en charge"
+        )
+    feed_api_url = os.getenv("FEED_API_URL", "").strip()
+    football_feed_url = feed_api_url or str(_CFG_FEED_API_URL).strip()
+    if not football_feed_url:
+        raise RuntimeError("FEED_API_URL doit être configurée pour démarrer le bot")
+
+    from collector import MatchHistoryRepository
     from football_collector import RealFootballCollector
     from my_ai_brain import TerminatAI
 
@@ -4881,57 +5053,40 @@ async def _run_collector() -> None:
             )
     if getattr(ai_brain, "training_completed_on_load", False) is True:
         logger.info("%s", ai_brain.format_training_summary())
-    data_source = os.getenv("DATA_SOURCE", "").strip().upper()
-    feed_api_url = os.getenv("FEED_API_URL", "").strip()
-    if not data_source and feed_api_url:
-        data_source = "API"
-    if not data_source:
-        data_source = "LOCAL"
+    from src.config import (
+        BASKETBALL_FEED_URL as _CFG_BASKETBALL_FEED_URL,
+        TENNIS_FEED_URL as _CFG_TENNIS_FEED_URL,
+    )
 
-    if data_source == "LOCAL":
-        collector = LocalFileCollector(processor)
-        collectors: list[AsyncCollector] = [collector]
-    elif data_source == "API":
-        from src.config import (
-            BASKETBALL_FEED_URL as _CFG_BASKETBALL_FEED_URL,
-            FEED_API_URL as _CFG_FEED_API_URL,
-            TENNIS_FEED_URL as _CFG_TENNIS_FEED_URL,
-        )
-
-        poll_interval = _read_positive_setting(
-            "POLL_INTERVAL_SEC", DEFAULT_POLL_INTERVAL_SEC
-        )
-        football_feed_url = feed_api_url or _CFG_FEED_API_URL
-        if not football_feed_url:
-            raise RuntimeError("FEED_API_URL doit être configurée en mode API")
-        sport_feed_urls = {
-            "1": football_feed_url,
-            "3": (
-                _feed_url_for_sport(football_feed_url, "3")
-                if feed_api_url
-                else _CFG_BASKETBALL_FEED_URL
+    poll_interval = _read_positive_setting(
+        "POLL_INTERVAL_SEC", _CFG_POLL_INTERVAL_SEC
+    )
+    sport_feed_urls = {
+        "1": football_feed_url,
+        "3": (
+            _feed_url_for_sport(football_feed_url, "3")
+            if feed_api_url
+            else _CFG_BASKETBALL_FEED_URL
+        ),
+        "4": (
+            _feed_url_for_sport(football_feed_url, "4")
+            if feed_api_url
+            else _CFG_TENNIS_FEED_URL
+        ),
+    }
+    collectors: list[AsyncCollector] = [
+        RealFootballCollector(
+            feed_api_url=sport_feed_urls[sport_id],
+            processor=processor,
+            poll_interval_sec=(
+                poll_interval
+                if sport_id == "1"
+                else max(poll_interval, 30.0)
             ),
-            "4": (
-                _feed_url_for_sport(football_feed_url, "4")
-                if feed_api_url
-                else _CFG_TENNIS_FEED_URL
-            ),
-        }
-        collectors = [
-            RealFootballCollector(
-                feed_api_url=sport_feed_urls[sport_id],
-                processor=processor,
-                poll_interval_sec=(
-                    poll_interval
-                    if sport_id == "1"
-                    else max(poll_interval, 30.0)
-                ),
-                expected_sport_id=sport_id,
-            )
-            for sport_id in ("1", "3", "4")
-        ]
-    else:
-        raise ValueError("DATA_SOURCE doit être API ou LOCAL")
+            expected_sport_id=sport_id,
+        )
+        for sport_id in ("1", "3", "4")
+    ]
 
     ai_brain.start_auto_training(
         on_trained=lambda: logger.info(
@@ -4952,10 +5107,9 @@ async def _run_collector() -> None:
             logger.warning(
                 "espn_collector indisponible; le basketball et le tennis ne seront pas collectés"
             )
-        if data_source == "API":
-            logger.info(
-                "Collecteurs 1xBet activés pour le football, le basketball et le tennis"
-            )
+        logger.info(
+            "Collecteurs 1xBet activés pour le football, le basketball et le tennis"
+        )
 
         try:
             await asyncio.gather(

@@ -21,13 +21,13 @@ import requests
 logger = logging.getLogger(__name__)
 
 ESPN_BASKETBALL_URLS = [
-    "http://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard",
-    "http://site.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard",
+    "https://site.web.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard",
+    "https://site.web.api.espn.com/apis/site/v2/sports/basketball/mens-college-basketball/scoreboard",
 ]
 
 ESPN_TENNIS_URLS = [
-    "http://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard",
-    "http://site.api.espn.com/apis/site/v2/sports/tennis/wta/scoreboard",
+    "https://site.web.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard",
+    "https://site.web.api.espn.com/apis/site/v2/sports/tennis/wta/scoreboard",
 ]
 
 ESPN_FOOTBALL_LEAGUES = (
@@ -43,6 +43,7 @@ SPORT_FOOTBALL_ID = 1
 SPORT_BASKETBALL_ID = 4
 SPORT_TENNIS_ID = 5
 MAX_UNFINISHED_EVENT_AGE_SEC = 6 * 60 * 60
+HISTORICAL_BACKFILL_INTERVAL_SEC = 15 * 60
 
 HEADERS = {
     "Accept": "application/json",
@@ -486,6 +487,7 @@ class ESPNCollector:
         self._processor = processor
         self._poll_interval_sec = poll_interval_sec
         self._session = _make_session()
+        self._historical_backfill_last_run: dict[tuple[str, int], float] = {}
         try:
             from context_enricher import MultiSportContextEnricher
             self._context_enricher = MultiSportContextEnricher()
@@ -494,27 +496,102 @@ class ESPNCollector:
 
     def _fetch_url(self, url: str, date: str | None = None) -> list[dict]:
         """Récupère et parse une URL ESPN scoreboard."""
+        params = {
+            "dates": (
+                date.replace("-", "")
+                if date is not None
+                else datetime.now(timezone.utc).strftime("%Y%m%d")
+            ),
+            "region": "us",
+            "lang": "en",
+            "limit": 1000,
+        }
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                r = self._session.get(
+                    url,
+                    params=params,
+                    timeout=15,
+                    proxy=None,
+                )
+                r.raise_for_status()
+                d = r.json()
+                return d.get("events", [])
+            except Exception as exc:
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+
         try:
-            r = self._session.get(
+            fallback_session = (
+                curl_requests.Session(impersonate="chrome131")
+                if curl_requests is not None
+                else requests.Session()
+            )
+            fallback_session.headers.update(HEADERS)
+            r = fallback_session.get(
                 url,
-                params={
-                    "dates": (
-                        date.replace("-", "")
-                        if date is not None
-                        else datetime.now(timezone.utc).strftime("%Y%m%d")
-                    ),
-                    "region": "us",
-                    "lang": "en",
-                    "limit": 1000,
-                },
-                timeout=15,
+                params=params,
+                timeout=20,
+                proxy=None,
             )
             r.raise_for_status()
             d = r.json()
             return d.get("events", [])
         except Exception as exc:
-            logger.warning("ESPN fetch failed for %s: %s", url, exc)
+            logger.warning(
+                "ESPN fetch failed for %s after retries: %s",
+                url,
+                exc if last_error is None else last_error,
+            )
             return []
+
+    def _fetch_historical_matches(
+        self, date: str, sport_id: int
+    ) -> list[dict[str, Any]]:
+        """Charge les matchs terminés d'une journée pour le sport demandé."""
+        normalized_matches: list[dict[str, Any]] = []
+        if sport_id == SPORT_FOOTBALL_ID:
+            for league_slug, league_name in ESPN_FOOTBALL_LEAGUES:
+                url = (
+                    "https://site.web.api.espn.com/apis/site/v2/sports/soccer/"
+                    f"{league_slug}/scoreboard"
+                )
+                events = self._fetch_url(url, date)
+                for event in events:
+                    normalized = _normalize_espn_event(
+                        event, SPORT_FOOTBALL_ID, "Football", league_name
+                    )
+                    if normalized is not None:
+                        normalized_matches.append(normalized)
+        elif sport_id == SPORT_BASKETBALL_ID:
+            for url in ESPN_BASKETBALL_URLS:
+                league_name = "NBA" if "nba" in url else "NCAA Basketball"
+                for event in self._fetch_url(url, date):
+                    normalized = _normalize_espn_event(
+                        event,
+                        SPORT_BASKETBALL_ID,
+                        "Basketball",
+                        league_name,
+                    )
+                    if normalized is not None:
+                        normalized_matches.append(normalized)
+        elif sport_id == SPORT_TENNIS_ID:
+            for url in ESPN_TENNIS_URLS:
+                league_name = "ATP" if "atp" in url else "WTA"
+                for event in self._fetch_url(url, date):
+                    for competition in _iter_espn_competitions(event):
+                        normalized = _normalize_espn_event(
+                            event,
+                            SPORT_TENNIS_ID,
+                            "Tennis",
+                            league_name,
+                            comp_override=competition,
+                        )
+                        if normalized is not None:
+                            normalized_matches.append(normalized)
+        return normalized_matches
 
     def poll_once(self) -> int:
         """Un cycle de collecte ESPN. Retourne le nombre de matchs traités."""
@@ -525,7 +602,7 @@ class ESPNCollector:
         # --- Football ---
         for league_slug, league_name in ESPN_FOOTBALL_LEAGUES:
             url = (
-                "http://site.api.espn.com/apis/site/v2/sports/soccer/"
+                "https://site.web.api.espn.com/apis/site/v2/sports/soccer/"
                 f"{league_slug}/scoreboard"
             )
             for event in self._fetch_url(url):
@@ -659,8 +736,12 @@ class ESPNCollector:
         if callable(get_pending) and callable(process_finished):
             pending_matches = get_pending(limit=500)
             now = time.time()
+            now_monotonic = time.monotonic()
             earliest = now - 14 * 24 * 60 * 60
-            dates: set[str] = set()
+            current_date = datetime.fromtimestamp(
+                now, tz=timezone.utc
+            ).strftime("%Y-%m-%d")
+            sports_by_date: dict[str, set[int]] = {}
             if isinstance(pending_matches, list):
                 for pending in pending_matches:
                     if not isinstance(pending, dict):
@@ -671,28 +752,40 @@ class ESPNCollector:
                         and not isinstance(start_ts, bool)
                         and earliest <= float(start_ts) <= now
                     ):
-                        dates.add(
-                            datetime.fromtimestamp(
-                                float(start_ts),
-                                tz=timezone.utc,
-                            ).strftime("%Y-%m-%d")
-                        )
-            for date in sorted(dates, reverse=True)[:7]:
-                for league_slug, league_name in ESPN_FOOTBALL_LEAGUES:
-                    url = (
-                        "http://site.api.espn.com/apis/site/v2/sports/soccer/"
-                        f"{league_slug}/scoreboard"
+                        sport_id = pending.get("sport_id")
+                        sport_name = str(pending.get("sport_name") or "").casefold()
+                        game_id = str(pending.get("game_id") or "")
+                        if sport_id in (3, SPORT_BASKETBALL_ID) or "basket" in sport_name or game_id.startswith("espn_4_"):
+                            sport_id = SPORT_BASKETBALL_ID
+                        elif sport_id == SPORT_TENNIS_ID or "tennis" in sport_name or game_id.startswith("espn_5_"):
+                            sport_id = SPORT_TENNIS_ID
+                        else:
+                            sport_id = SPORT_FOOTBALL_ID
+                        date = datetime.fromtimestamp(
+                            float(start_ts),
+                            tz=timezone.utc,
+                        ).strftime("%Y-%m-%d")
+                        sports_by_date.setdefault(date, set()).add(sport_id)
+            for date in sorted(sports_by_date, reverse=True)[:7]:
+                if date == current_date:
+                    continue
+                for sport_id in sorted(sports_by_date[date]):
+                    backfill_key = (date, sport_id)
+                    last_run = self._historical_backfill_last_run.get(
+                        backfill_key
                     )
-                    for event in self._fetch_url(url, date):
-                        normalized = _normalize_espn_event(
-                            event,
-                            SPORT_FOOTBALL_ID,
-                            "Football",
-                            league_name,
-                        )
+                    if (
+                        last_run is not None
+                        and now_monotonic - last_run
+                        < HISTORICAL_BACKFILL_INTERVAL_SEC
+                    ):
+                        continue
+                    self._historical_backfill_last_run[backfill_key] = (
+                        now_monotonic
+                    )
+                    for normalized in self._fetch_historical_matches(date, sport_id):
                         if (
-                            normalized is not None
-                            and normalized.get("status") == "FINISHED"
+                            normalized.get("status") == "FINISHED"
                             and normalized.get("_score_confirmed") is True
                         ):
                             try:

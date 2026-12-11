@@ -66,6 +66,13 @@ class FootballOUModel:
         else:
             model = loaded
             feature_names = getattr(model, "feature_names_in_", None)
+        if hasattr(model, "get_params"):
+            for estimator in model.get_params(deep=True).values():
+                if (
+                    isinstance(estimator, LogisticRegression)
+                    and "multi_class" not in estimator.__dict__
+                ):
+                    estimator.multi_class = "auto"
         if feature_names is None or tuple(map(str, feature_names)) != MODEL_FEATURES:
             raise ValueError(
                 "model_ou.joblib n'attend pas les huit variables O/U prévues"

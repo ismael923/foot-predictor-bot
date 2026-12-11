@@ -1,38 +1,32 @@
-"""Collecteur HTTP et local adapté pour FC24. Penalty (1xbet.sn) et Telegram."""
+"""Persistance de l'historique des matchs et pronostics."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import math
-import os
 import sqlite3
-import time
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 from urllib.parse import urlsplit
 
-import aiohttp
-import requests
 from livescore_results import team_names_match
-from src.config import SQLITE_DATA_DIR, SQLITE_JOURNAL_MODE
+from src.config import (
+    HISTORY_DB_PATH as _CFG_HISTORY_DB_PATH,
+    SQLITE_JOURNAL_MODE,
+)
 from team_logo_registry import (
     ensure_team_logo_registry,
     lock_team_logo_id,
     normalize_logo_id,
 )
 
-try:
-    from curl_cffi import requests as curl_requests  # pyright: ignore[reportMissingImports]
-except ImportError:  # pragma: no cover - optional dependency for browser-like TLS
-    curl_requests = None
-
 logger = logging.getLogger(__name__)
-_history_team_logo_id = normalize_logo_id
+HISTORY_DB_PATH = Path(_CFG_HISTORY_DB_PATH)
+LIVESCORE_MATCH_START_TOLERANCE_SEC = 6 * 60 * 60
 
 
 def _history_logo_url(value: Any) -> str | None:
@@ -84,61 +78,6 @@ def _match_start_timestamp(match: Mapping[str, Any]) -> int | None:
         except (OverflowError, ValueError):
             logger.debug("Horaire de match hors limites ignoré: %r", value)
     return None
-
-
-DEFAULT_POLL_INTERVAL_SEC = 5.0
-DEFAULT_CHAMPIONSHIP_ID = 2627439
-LIVESCORE_MATCH_START_TOLERANCE_SEC = 6 * 60 * 60
-MIRROR_DOMAINS = (
-    "https://1xbet.com",
-    "https://1xbet.sn",
-    "https://1xbet.mobi",
-)
-DB_NAME = "penalty_matches.db"
-HISTORY_DB_NAME = "penalty_history.db"
-DB_PATH = SQLITE_DATA_DIR / DB_NAME
-HISTORY_DB_PATH = SQLITE_DATA_DIR / HISTORY_DB_NAME
-
-LEFT_MENU_PATH = "/cyber-api/mainfeedlive/web/cyber/v3/leftmenu/virtual"
-LEGACY_LEFT_MENU_PATH = "/service-api/main-live-feed/v3/leftMenuSports"
-GAME_EVENTS_PATH = "/service-api/main-live-feed/v3/gameEvents"
-TOP_GAMES_BY_STAT_PATH = "/service-api/main-live-feed/v3/topGamesByStat"
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "X-Requested-With": "XMLHttpRequest",
-    "x-app-n": "__BETTING_APP__",
-    "x-svc-source": "__BETTING_APP__",
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "fr-FR,fr;q=0.9",
-    "Connection": "keep-alive",
-}
-
-COOKIES = {
-    "lng": "fr",
-    "platform_type": "desktop",
-    "cur": "XOF",
-    "v3fr": "1",
-}
-
-
-class EventProcessor(Protocol):
-    def process_game_event(self, event: Mapping[str, Any], /) -> bool: ...
-
-
-class InvalidFeedResponseError(RuntimeError):
-    """Erreur lorsque la réponse n'est pas un JSON valide."""
-
-
-class FeedAccessError(RuntimeError):
-    """Erreur d'accès au flux HTTP."""
-
-
-FeedRequestError = FeedAccessError
 
 
 class MatchHistoryRepository:
@@ -592,7 +531,7 @@ class MatchHistoryRepository:
             )
             connection.execute(
                 """
-                CREATE TABLE IF NOT EXISTS groq_prediction_feedback (
+                CREATE TABLE IF NOT EXISTS ollama_prediction_feedback (
                     game_id TEXT NOT NULL,
                     phase TEXT NOT NULL,
                     market_key TEXT NOT NULL,
@@ -610,20 +549,20 @@ class MatchHistoryRepository:
                 )
                 """
             )
-            groq_feedback_columns = {
+            ollama_feedback_columns = {
                 row[1]
                 for row in connection.execute(
-                    "PRAGMA table_info(groq_prediction_feedback)"
+                    "PRAGMA table_info(ollama_prediction_feedback)"
                 )
             }
-            if "odds" not in groq_feedback_columns:
+            if "odds" not in ollama_feedback_columns:
                 connection.execute(
-                    "ALTER TABLE groq_prediction_feedback ADD COLUMN odds REAL"
+                    "ALTER TABLE ollama_prediction_feedback ADD COLUMN odds REAL"
                 )
             connection.execute(
                 """
-                CREATE INDEX IF NOT EXISTS idx_groq_prediction_feedback_training
-                ON groq_prediction_feedback(outcome, market_key)
+                CREATE INDEX IF NOT EXISTS idx_ollama_prediction_feedback_training
+                ON ollama_prediction_feedback(outcome, market_key)
                 """
             )
             connection.execute(
@@ -1493,21 +1432,21 @@ class MatchHistoryRepository:
                 ),
             )
             diagnostics = review.get("ai_diagnostics")
-            groq_selection = next(
+            ollama_selection = next(
                 (
                     item
                     for item in diagnostics
                     if isinstance(item, Mapping)
-                    and str(item.get("provider", "")).casefold() == "groq"
+                    and str(item.get("provider", "")).casefold() == "ollama"
                     and item.get("status") == "sélection"
                 ),
                 None,
             ) if isinstance(diagnostics, (list, tuple)) else None
-            if groq_selection is not None:
-                selected_key = groq_selection.get("market_key")
-                group_id = _history_int(groq_selection.get("group_id"))
-                event_type = _history_int(groq_selection.get("event_type"))
-                threshold = _history_float(groq_selection.get("threshold"))
+            if ollama_selection is not None:
+                selected_key = ollama_selection.get("market_key")
+                group_id = _history_int(ollama_selection.get("group_id"))
+                event_type = _history_int(ollama_selection.get("event_type"))
+                threshold = _history_float(ollama_selection.get("threshold"))
                 if (
                     isinstance(selected_key, str)
                     and selected_key
@@ -1516,7 +1455,7 @@ class MatchHistoryRepository:
                 ):
                     connection.execute(
                         """
-                        INSERT INTO groq_prediction_feedback (
+                        INSERT INTO ollama_prediction_feedback (
                             game_id, phase, market_key, group_id, event_type,
                             threshold, odds
                         )
@@ -1528,7 +1467,7 @@ class MatchHistoryRepository:
                             threshold = excluded.threshold,
                             odds = excluded.odds,
                             picked_at = CURRENT_TIMESTAMP
-                        WHERE groq_prediction_feedback.outcome = 'PENDING'
+                        WHERE ollama_prediction_feedback.outcome = 'PENDING'
                         """,
                         (
                             str(game_id),
@@ -1537,7 +1476,7 @@ class MatchHistoryRepository:
                             group_id,
                             event_type,
                             threshold,
-                            _history_float(groq_selection.get("odds")),
+                            _history_float(ollama_selection.get("odds")),
                         ),
                     )
 
@@ -2100,15 +2039,15 @@ class MatchHistoryRepository:
                 """,
                 updates,
             )
-            groq_predictions = connection.execute(
+            ollama_predictions = connection.execute(
                 """
                 SELECT game_id, phase, market_key, group_id, event_type, threshold
-                FROM groq_prediction_feedback
+                FROM ollama_prediction_feedback
                 WHERE game_id = ? AND outcome = 'PENDING'
                 """,
                 (str(game_id),),
             ).fetchall()
-            groq_settlement_updates = [
+            ollama_settlement_updates = [
                 (
                     self._prediction_result(
                         group_id,
@@ -2124,31 +2063,31 @@ class MatchHistoryRepository:
                     ),
                     score1,
                     score2,
-                    groq_game_id,
-                    groq_phase,
+                    ollama_game_id,
+                    ollama_phase,
                 )
                 for (
-                    groq_game_id,
-                    groq_phase,
+                    ollama_game_id,
+                    ollama_phase,
                     market_key,
                     group_id,
                     event_type,
                     threshold,
-                ) in groq_predictions
+                ) in ollama_predictions
             ]
-            groq_updates = [
+            ollama_updates = [
                 update
-                for update in groq_settlement_updates
+                for update in ollama_settlement_updates
                 if update[0] is not None
             ]
             connection.executemany(
                 """
-                UPDATE groq_prediction_feedback
+                UPDATE ollama_prediction_feedback
                 SET outcome = ?, final_score1 = ?, final_score2 = ?,
                     settled_at = CURRENT_TIMESTAMP
                 WHERE game_id = ? AND phase = ? AND outcome = 'PENDING'
                 """,
-                groq_updates,
+                ollama_updates,
             )
         return len(updates)
 
@@ -2470,683 +2409,3 @@ def _history_float(value: Any) -> float | None:
         return None
 
 
-def _feed_team_name(game: Mapping[str, Any], team_number: int) -> str | None:
-    for key in (
-        f"opponent{team_number}",
-        f"team{team_number}",
-        f"opponent{team_number}Name",
-        f"team{team_number}Name",
-    ):
-        value = game.get(key)
-        if isinstance(value, Mapping):
-            value = next(
-                (
-                    value[name_key]
-                    for name_key in (
-                        "fullName",
-                        "name",
-                        "shortName",
-                        "nameEn",
-                        "nameFr",
-                        "nameRu",
-                        "title",
-                    )
-                    if isinstance(value.get(name_key), str)
-                    and value[name_key].strip()
-                ),
-                None,
-            )
-        if not isinstance(value, str) or not value.strip():
-            continue
-        name = value.strip()
-        if name.casefold() in {
-            "équipe 1",
-            "équipe 2",
-            "équipe locale",
-            "équipe visiteuse",
-        }:
-            continue
-        return name
-    return None
-
-
-def _feed_team_logo_id(game: Mapping[str, Any], team_number: int) -> str | None:
-    direct_id = _history_team_logo_id(game.get(f"team{team_number}_logo_id"))
-    if direct_id is not None:
-        return direct_id
-
-    for key in (f"opponent{team_number}", f"team{team_number}"):
-        team = game.get(key)
-        if not isinstance(team, Mapping):
-            continue
-
-        direct_id = _history_team_logo_id(team.get("id"))
-        if direct_id is not None:
-            return direct_id
-
-        opponents = team.get("opps")
-        if isinstance(opponents, Mapping):
-            candidates = (opponents,)
-        elif isinstance(opponents, list):
-            candidates = opponents
-        else:
-            candidates = ()
-        for candidate in candidates:
-            if not isinstance(candidate, Mapping):
-                continue
-            image = candidate.get("image")
-            prefix = "/sfiles/logo_teams/"
-            suffix = ".png"
-            if isinstance(image, str) and image.startswith(prefix) and image.endswith(suffix):
-                logo_id = _history_team_logo_id(
-                    image[len(prefix):-len(suffix)]
-                )
-                if logo_id is not None:
-                    return logo_id
-    return None
-
-
-def _is_finished_game(game: Mapping[str, Any]) -> bool:
-    if any(
-        game.get(key) is True
-        for key in ("isFinished", "finished", "isEnded", "ended", "completed")
-    ):
-        return True
-    labels = " ".join(
-        str(game.get(key, ""))
-        for key in ("status", "gameStatus", "state", "statusName", "statusLineStr")
-    ).lower()
-    finished_labels = (
-        "finished",
-        "ended",
-        "complete",
-        "final",
-        "terminé",
-        "termine",
-        "fin du match",
-    )
-    return any(label in labels for label in finished_labels) or labels.strip() == "ft"
-
-
-def _iter_game_events(payload: Any) -> Iterator[Mapping[str, Any]]:
-    if isinstance(payload, Mapping):
-        if "id" in payload and "scores" in payload:
-            yield payload
-            return
-        for key in ("gameEvents", "gameEvent", "events", "data", "result", "results"):
-            if key in payload:
-                yield from _iter_game_events(payload[key])
-    elif isinstance(payload, list):
-        for item in payload:
-            yield from _iter_game_events(item)
-
-
-def _is_fc24_penalty_event(event: Mapping[str, Any]) -> bool:
-    league_id = event.get("championship_id", event.get("league_id"))
-    if league_id is None:
-        for key in ("liga", "league", "championship"):
-            league = event.get(key)
-            if isinstance(league, Mapping):
-                league_id = league.get("id")
-                break
-    return str(league_id) == str(DEFAULT_CHAMPIONSHIP_ID)
-
-
-class _RetryableHTTPStatus(RuntimeError):
-    def __init__(self, status: int, retry_after: int | None = None) -> None:
-        self.status = status
-        self.retry_after = retry_after
-        message = f"HTTP {status} a exigé une nouvelle tentative"
-        if retry_after is not None:
-            message = f"{message} (Retry-After: {retry_after}s)"
-        super().__init__(message)
-
-
-class APICollector:
-    """Collecteur en direct et pré-match pour FC24. Penalty avec sauvegarde SQLite."""
-
-    def __init__(
-        self,
-        feed_api_url: str,
-        processor: EventProcessor,
-        poll_interval_sec: float = DEFAULT_POLL_INTERVAL_SEC,
-        championship_id: int = DEFAULT_CHAMPIONSHIP_ID,
-    ) -> None:
-        if str(championship_id) != str(DEFAULT_CHAMPIONSHIP_ID):
-            raise ValueError(
-                f"Seule la ligue FC24. Penalty ({DEFAULT_CHAMPIONSHIP_ID}) est autorisée"
-            )
-        parsed = urlsplit(feed_api_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError("FEED_API_URL doit être une URL HTTP ou HTTPS valide")
-        self._feed_url = feed_api_url
-        self._base_url = f"{parsed.scheme}://{parsed.netloc}"
-        self._mirror_domains = self._candidate_domains(feed_api_url)
-        self._processor = processor
-        self._poll_interval_sec = poll_interval_sec
-        self._championship_id = DEFAULT_CHAMPIONSHIP_ID
-        self._left_menu_params = {
-            "fcountry": "165",
-            "gr": "448",
-            "lng": "fr",
-            "ref": "161",
-            "selectedMs": (
-                f"1.85.{self._championship_id},"
-                f"2.85.{self._championship_id},"
-                f"10.85.{self._championship_id}"
-            ),
-        }
-        self._cyber_left_menu_params = {
-            "champIds": str(self._championship_id),
-            "fcountry": "165",
-            "gr": "448",
-            "lng": "fr",
-            "ref": "161",
-            "sportIds": "85",
-        }
-        self._game_events_params = {
-            "cfView": "3",
-            "countEvents": "250",
-            "fcountry": "165",
-            "gameId": "",
-            "gr": "448",
-            "grMode": "4",
-            "lng": "fr",
-            "marketType": "1",
-            "ref": "161",
-        }
-        self._top_games_params = {
-            "cfView": "3",
-            "excludeSportIds": "66",
-            "fcountry": "165",
-            "gr": "448",
-            "lng": "fr",
-            "ref": "161",
-        }
-        self._headers = {
-            "Accept": "application/json",
-            "X-Requested-With": "XMLHttpRequest",
-            "x-app-n": "__BETTING_APP__",
-            "x-svc-source": "__BETTING_APP__",
-        }
-
-        self.session = self._create_session()
-        self._warmup_cookies()
-
-        bearer_token = os.getenv("API_BEARER_TOKEN", "").strip()
-        api_key = os.getenv("API_KEY", "").strip()
-        if bearer_token:
-            self.session.headers["Authorization"] = f"Bearer {bearer_token}"
-            self._headers["Authorization"] = f"Bearer {bearer_token}"
-        if api_key:
-            self.session.headers["X-API-Key"] = api_key
-            self._headers["X-API-Key"] = api_key
-
-        self._init_db()
-
-    def _create_session(self):
-        if curl_requests is not None:
-            session = curl_requests.Session(impersonate="chrome131")
-        else:
-            session = requests.Session()
-        session.headers.update(HEADERS)
-        session.cookies.update(COOKIES)
-        return session
-
-    def _candidate_domains(self, current_url: str) -> list[str]:
-        parsed = urlsplit(current_url)
-        current_domain = f"{parsed.scheme}://{parsed.netloc}"
-        ordered = [current_domain]
-        host = parsed.netloc.lower()
-        if "127.0.0.1" in host or "localhost" in host:
-            return ordered
-        for mirror in MIRROR_DOMAINS:
-            if mirror not in ordered and mirror != current_domain:
-                ordered.append(mirror)
-        return ordered
-
-    def _warmup_cookies(self) -> None:
-        warmup_headers = {
-            **HEADERS,
-            "Referer": "https://1xbet.com/fr",
-        }
-        for domain in self._mirror_domains:
-            if "127.0.0.1" in domain or "localhost" in domain:
-                continue
-            try:
-                warmup_headers["Referer"] = f"{domain}/fr"
-                self.session.get(f"{domain}/fr", headers=warmup_headers, timeout=15)
-            except Exception as exc:  # pragma: no cover - best effort warm-up
-                logger.debug("Warmup cookie failed for %s: %s", domain, exc)
-
-    def _request_with_fallback(self, url: str, *, params: Mapping[str, Any] | None = None, timeout: int = 10):
-        last_error = None
-        candidate_domains = [self._base_url] if "127.0.0.1" in self._base_url or "localhost" in self._base_url else self._mirror_domains
-        for domain in candidate_domains:
-            request_url = url if url.startswith("http") else f"{domain}{url}"
-            try:
-                response = self.session.get(request_url, params=params, headers=HEADERS, timeout=timeout)
-                if response.status_code in (403, 429):
-                    logger.warning("Le domaine %s a bloqué la demande (HTTP %s)", domain, response.status_code)
-                    self.session = self._create_session()
-                    self._warmup_cookies()
-                    continue
-                if response.status_code == 200 and response.text and not response.text.lstrip().startswith("<"):
-                    try:
-                        return response.json()
-                    except ValueError as exc:
-                        last_error = exc
-                        logger.warning("JSON invalide sur %s pour %s: %s", domain, request_url, exc)
-                        continue
-                if response.status_code == 200:
-                    last_error = RuntimeError("Réponse HTML au lieu de JSON")
-                    logger.warning("Réponse HTML détectée sur %s pour %s", domain, request_url)
-                    continue
-                last_error = RuntimeError(f"HTTP {response.status_code}")
-                logger.warning("Échec HTTP %s sur %s", response.status_code, request_url)
-            except Exception as exc:  # pragma: no cover - network failures are environment-dependent
-                last_error = exc
-                logger.warning("Erreur réseau sur %s : %s", domain, exc)
-                self.session = self._create_session()
-                self._warmup_cookies()
-        if last_error is not None:
-            raise last_error
-        return None
-
-    def _init_db(self) -> None:
-        with closing(sqlite3.connect(DB_PATH)) as conn, conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS penalty_matches (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    match_id INTEGER,
-                    equipe_1 TEXT,
-                    equipe_2 TEXT,
-                    chrono_sec INTEGER,
-                    score_global TEXT,
-                    score_id1 INTEGER,
-                    score_id2 INTEGER,
-                    timestamp_enregistrement INTEGER,
-                    UNIQUE (match_id, chrono_sec)
-                )
-                """
-            )
-            conn.commit()
-
-    def _save_snapshot(
-        self, match_id: int, eq1: str, eq2: str, chrono: int, score_str: str, s1: int, s2: int
-    ) -> None:
-        with closing(sqlite3.connect(DB_PATH)) as conn, conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(
-                    """
-                    INSERT INTO penalty_matches (
-                        match_id, equipe_1, equipe_2, chrono_sec,
-                        score_global, score_id1, score_id2, timestamp_enregistrement
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (match_id, chrono_sec) DO NOTHING
-                    """,
-                    (match_id, eq1, eq2, chrono, score_str, s1, s2, int(time.time())),
-                )
-                conn.commit()
-            except sqlite3.Error as exc:
-                logger.debug("Erreur SQLite : %s", exc)
-
-    async def _fetch_json(
-        self,
-        session,
-        url: str | None = None,
-        params: Mapping[str, Any] | None = None,
-    ) -> Any | None:
-        request_url = self._feed_url if url is None else url
-        if hasattr(self.session, "cookies"):
-            try:
-                cookie_dict = {key: value for key, value in self.session.cookies.items()}
-                if cookie_dict:
-                    session.cookie_jar.update_cookies(cookie_dict)
-            except Exception:  # pragma: no cover - best effort only
-                pass
-
-        last_error: Exception | None = None
-        candidate_urls = [request_url]
-        parsed = urlsplit(request_url)
-        host = parsed.netloc.lower()
-        if parsed.scheme and parsed.netloc and "127.0.0.1" not in host and "localhost" not in host:
-            base_domain = f"{parsed.scheme}://{parsed.netloc}"
-            for mirror in self._mirror_domains:
-                if mirror != base_domain and mirror not in candidate_urls:
-                    candidate_urls.append(f"{mirror}{parsed.path}")
-        for attempt_url in candidate_urls:
-            request_headers = dict(self._headers)
-            try:
-                base_domain = urlsplit(attempt_url).scheme + "://" + urlsplit(attempt_url).netloc
-                request_headers["Referer"] = f"{base_domain}/fr"
-                async with session.get(
-                    attempt_url, params=params, headers=request_headers
-                ) as response:
-                    status = response.status
-                    if status in (204, 304):
-                        return None
-                    if status in (429, 503):
-                        retry_after_header = response.headers.get("Retry-After")
-                        try:
-                            retry_after = (
-                                int(retry_after_header)
-                                if retry_after_header is not None
-                                else None
-                            )
-                        except ValueError:
-                            retry_after = None
-                        raise _RetryableHTTPStatus(status, retry_after)
-                    if status == 403:
-                        raise FeedAccessError(f"Accès refusé au flux (HTTP {status})")
-                    if status == 400:
-                        raise FeedRequestError(f"Paramètres rejetés par le flux (HTTP {status})")
-                    if status != 200:
-                        last_error = FeedAccessError(f"Erreur HTTP {status} sur le flux")
-                        continue
-                    text = await response.text()
-                    if not text.strip() or text.lstrip().startswith("<"):
-                        last_error = InvalidFeedResponseError(
-                            f"Réponse HTTP {status} ne contient pas du JSON valide"
-                        )
-                        continue
-                    try:
-                        return json.loads(text)
-                    except json.JSONDecodeError as exc:
-                        last_error = InvalidFeedResponseError(
-                            f"Réponse HTTP {status} ne contient pas du JSON valide"
-                        )
-                        logger.warning("JSON invalide sur %s : %s", attempt_url, exc)
-                        continue
-            except _RetryableHTTPStatus:
-                raise
-            except (FeedAccessError, FeedRequestError, InvalidFeedResponseError):
-                raise
-            except Exception as exc:
-                last_error = InvalidFeedResponseError(
-                    f"Réponse HTTP 200 ne contient pas du JSON valide : {exc}"
-                )
-                logger.warning("Erreur réseau sur %s : %s", attempt_url, exc)
-                continue
-        if last_error is not None:
-            raise last_error
-        return None
-
-    def _fetch_matches_list(self) -> list[dict[str, Any]]:
-        for path, params in (
-            (LEFT_MENU_PATH, self._cyber_left_menu_params),
-            (LEGACY_LEFT_MENU_PATH, self._left_menu_params),
-        ):
-            url = f"{self._base_url}{path}"
-            try:
-                data = self._request_with_fallback(
-                    url,
-                    params=params,
-                    timeout=10,
-                )
-            except Exception as exc:
-                logger.warning("Échec du flux de matchs %s : %s", path, exc)
-                continue
-            matches = self._extract_league_matches(
-                data,
-                include_placeholder_names=True,
-            )
-            if matches:
-                return matches
-        return []
-
-    def _iter_league_games(self, payload: Any) -> Iterator[Mapping[str, Any]]:
-        if isinstance(payload, Mapping):
-            league = payload.get("liga")
-            league_id = (
-                league.get("id")
-                if isinstance(league, Mapping)
-                else payload.get("id")
-            )
-            games = payload.get("games")
-            if (
-                str(league_id) == str(self._championship_id)
-                and isinstance(games, list)
-            ):
-                yield from (game for game in games if isinstance(game, Mapping))
-            for value in payload.values():
-                yield from self._iter_league_games(value)
-        elif isinstance(payload, list):
-            for item in payload:
-                yield from self._iter_league_games(item)
-
-    def _extract_league_matches(
-        self,
-        payload: Any,
-        *,
-        include_placeholder_names: bool = False,
-    ) -> list[dict[str, Any]]:
-        matches: list[dict[str, Any]] = []
-        seen: set[int] = set()
-        for game in self._iter_league_games(payload):
-            try:
-                game_id = int(game["id"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if game_id in seen:
-                continue
-
-            scores = game.get("scores")
-            timer = scores.get("timer") if isinstance(scores, Mapping) else None
-            if not isinstance(timer, Mapping):
-                timer = {}
-            try:
-                imminent = int(timer.get("timeSec", 999)) <= 240
-            except (TypeError, ValueError):
-                imminent = False
-            time_run = bool(timer.get("timeRun", False))
-            video = game.get("video")
-            video_enabled = isinstance(video, Mapping) and video.get("enabled") is True
-            finished = _is_finished_game(game)
-            if not (time_run or video_enabled or imminent or finished):
-                continue
-
-            seen.add(game_id)
-            team1 = _feed_team_name(game, 1)
-            team2 = _feed_team_name(game, 2)
-            match_number = str(game.get("dopInfo") or game.get("num") or "")
-            match = {
-                "id": game_id,
-                "dopInfo": match_number,
-                "is_live": time_run,
-                "match_number": match_number,
-                "team1_logo_id": _feed_team_logo_id(game, 1),
-                "team2_logo_id": _feed_team_logo_id(game, 2),
-                "video_enabled": video_enabled,
-                "is_finished": finished,
-                "status": "FINISHED" if finished else game.get("status", ""),
-                "statusLineStr": "",
-            }
-            if team1 is not None:
-                match["team1"] = team1
-            if team2 is not None:
-                match["team2"] = team2
-            if include_placeholder_names:
-                match["team1"] = team1 or "Équipe 1"
-                match["team2"] = team2 or "Équipe 2"
-                match["equipe1"] = match["team1"]
-                match["equipe2"] = match["team2"]
-            matches.append(match)
-        return matches
-
-    async def _poll_league(self, session) -> list[dict[str, Any]]:
-        matches: list[dict[str, Any]] = []
-        for path, params in (
-            (LEFT_MENU_PATH, self._cyber_left_menu_params),
-            (LEGACY_LEFT_MENU_PATH, self._left_menu_params),
-        ):
-            url = f"{self._base_url}{path}"
-            try:
-                payload = await self._fetch_json(session, url, params=params)
-            except (FeedAccessError, FeedRequestError, InvalidFeedResponseError) as exc:
-                logger.warning("Flux FC24 Penalty %s indisponible : %s", path, exc)
-                continue
-            matches = self._extract_league_matches(payload)
-            if matches:
-                break
-
-        rejected_match_ids: set[int] = set()
-        for match in matches:
-            try:
-                await self._fetch_and_process_match(match, session)
-            except (FeedAccessError, FeedRequestError, InvalidFeedResponseError) as exc:
-                rejected_match_ids.add(match["id"])
-                logger.warning(
-                    "Flux d'événements indisponible pour le match %s : %s",
-                    match["id"],
-                    exc,
-                )
-        if rejected_match_ids:
-            await self._fetch_top_games_fallback(rejected_match_ids, session)
-        return matches
-
-    async def _fetch_top_games_fallback(self, match_ids: set[int], session) -> None:
-        url = f"{self._base_url}{TOP_GAMES_BY_STAT_PATH}"
-        payload = await self._fetch_json(session, url, params=self._top_games_params)
-        if payload is None:
-            return
-
-        for game in _iter_game_events(payload):
-            try:
-                game_id = int(game["id"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            league = game.get("liga")
-            if (
-                game_id not in match_ids
-                or not isinstance(league, Mapping)
-                or str(league.get("id")) != str(self._championship_id)
-            ):
-                continue
-            game_payload = dict(game)
-            for team_number in (1, 2):
-                logo_id = _feed_team_logo_id(game, team_number)
-                if logo_id is not None:
-                    game_payload[f"team{team_number}_logo_id"] = logo_id
-            self._processor.process_game_event(game_payload)
-
-    async def _fetch_and_process_match(self, match: dict[str, Any], session) -> bool:
-        url = f"{self._base_url}{GAME_EVENTS_PATH}"
-        params = dict(self._game_events_params)
-        params["gameId"] = str(match["id"])
-        payload = await self._fetch_json(session, url, params=params)
-        if payload is None:
-            return False
-        if not isinstance(payload, Mapping):
-            return False
-        payload = dict(payload)
-
-        if match.get("match_number"):
-            payload.setdefault("match_number", str(match["match_number"]))
-        if match.get("team1") and _feed_team_name(payload, 1) is None:
-            payload["team1"] = match["team1"]
-        if match.get("team2") and _feed_team_name(payload, 2) is None:
-            payload["team2"] = match["team2"]
-        for team_number in (1, 2):
-            logo_id = _feed_team_logo_id(payload, team_number) or _feed_team_logo_id(
-                match, team_number
-            )
-            if logo_id is not None:
-                payload[f"team{team_number}_logo_id"] = logo_id
-        if match.get("video_enabled") is not None:
-            payload.setdefault("video_enabled", bool(match["video_enabled"]))
-        if match.get("is_finished") is True:
-            payload["is_finished"] = True
-            payload["status"] = "FINISHED"
-
-        return bool(self._processor.process_game_event(payload)) is not False
-
-    async def _poll_sync(self) -> int:
-        # Compatibility wrapper for the non-async bot entry point and the async loop.
-        return 0
-
-    def _fetch_and_process_match_legacy(self, match: dict[str, Any]) -> bool:
-        url = f"{self._base_url}{GAME_EVENTS_PATH}"
-        params = {
-            "cfView": "3",
-            "countEvents": "250",
-            "fcountry": "165",
-            "gameId": str(match["id"]),
-            "gr": "448",
-            "grMode": "4",
-            "lng": "fr",
-            "marketType": "1",
-            "ref": "161",
-        }
-        try:
-            data = self._request_with_fallback(url, params=params, timeout=10)
-            if data is None or not isinstance(data, Mapping):
-                return False
-            payload = dict(data)
-            if match.get("team1") and _feed_team_name(payload, 1) is None:
-                payload["team1"] = match["team1"]
-            if match.get("team2") and _feed_team_name(payload, 2) is None:
-                payload["team2"] = match["team2"]
-            for team_number in (1, 2):
-                logo_id = _feed_team_logo_id(payload, team_number) or _feed_team_logo_id(
-                    match, team_number
-                )
-                if logo_id is not None:
-                    payload[f"team{team_number}_logo_id"] = logo_id
-            self._processor.process_game_event(payload)
-            return True
-        except Exception as exc:
-            logger.error("Erreur réseau match %s : %s", match["id"], exc)
-            return False
-
-    def _poll(self) -> int:
-        all_matches = self._fetch_matches_list()
-        processed_count = 0
-        for match in all_matches:
-            if self._fetch_and_process_match_legacy(match):
-                processed_count += 1
-            time.sleep(0.4)
-        return processed_count
-
-    async def run(self) -> None:
-        logger.info(
-            "Collecteur FC24. Penalty actif (%s), intervalle %.1f s",
-            self._base_url,
-            self._poll_interval_sec,
-        )
-        while True:
-            try:
-                processed_count = await asyncio.to_thread(self._poll)
-                logger.info("Cycle terminé : %d match(s) FC24. Penalty analysé(s)", processed_count)
-                await asyncio.sleep(self._poll_interval_sec)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.error("Erreur dans la boucle du collecteur : %s", exc)
-                await asyncio.sleep(self._poll_interval_sec)
-
-
-class LocalFileCollector:
-    """Mode de test local sur un fichier JSON."""
-
-    def __init__(self, processor: EventProcessor, file_path: str | Path | None = None) -> None:
-        self._processor = processor
-        self._path = Path(file_path) if file_path is not None else Path(__file__).with_name("sample_events.json")
-
-    async def run(self) -> None:
-        if not self._path.exists():
-            raise FileNotFoundError(f"Fichier local introuvable : {self._path}")
-        payload = json.loads(self._path.read_text(encoding="utf-8-sig"))
-        for ev in _iter_game_events(payload):
-            if _is_fc24_penalty_event(ev):
-                await asyncio.to_thread(self._processor.process_game_event, ev)
-        logger.info("Fichier local traité avec succès")
-
-
-if __name__ == "__main__":
-    import runpy
-    runpy.run_path(str(Path(__file__).with_name("run_all.py")), run_name="__main__")

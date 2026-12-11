@@ -1,33 +1,87 @@
-# RÈGLES FORMELLES ET VERROUILLÉES DE L'IA (FC24 PENALTY)
+# Règles de prédiction du football réel
 
-> Ce fichier ne doit être modifié sous aucun prétexte par aucune IA ou sous-agent.
+## Sources et périmètre
 
-## 1. DIVERSITÉ ABSOLUE DES MARCHÉS (INTERDICTION DU MONOPÔLE)
+- Analyser uniquement les matchs de football réel reçus par le collecteur 1xBet.
+- Respecter les identifiants de championnats configurés pour la collecte.
+- Ne pas utiliser de données, règles ou statistiques de football virtuel.
 
-L'IA a l'interdiction formelle de se limiter à un seul type de pari (comme "Pénalités supplémentaires : Non").
-Tous les marchés officiels du jeu FC24 Penalty doivent être analysés, résolus et évalués équitablement :
+## Marchés
 
-1. Vainqueur 1X2 (Group 1)
-2. Double Chance (Group 8)
-3. Handicap (Group 2)
-4. Total de buts (Group 17 & Group 19)
-5. Total Équipe 1 (Group 15) & Total Équipe 2 (Group 62)
-6. Deux équipes vont marquer / BTTS (Group 14 : event 183=Oui, 182=Non)
-7. Total Pair / Impair (Group 2270 : event 2511=Pair, 2512=Impair)
-8. Équipe marque ses penalties (Group 776 : event 1422-1425)
-9. Équipe gagne sans prendre de but (Group 2866 & 2867)
-10. Pénalités supplémentaires / Mort subite (Group 1094)
-11. Scores exacts qualifiés via Poisson bivarié
+- Utiliser les marchés standards réellement présents dans le flux, comme 1X2,
+  double chance, totaux de buts, totaux par équipe et BTTS.
+- Ignorer les marchés de tirs au but, de mort subite et tout marché propre aux
+  matchs virtuels.
+- Ne pas déduire le sens d'un marché à partir de son seul identifiant numérique;
+  confirmer son libellé et ses issues avant de le régler.
+- Transmettre le signal `model_ou.joblib` aux analyses football de Terminat-AI,
+  Ollama et aux analyses générées, y compris lors de l'évaluation de marchés
+  différents de Total.
+- Le modèle reste entraîné pour la cible Over/Under 2,5 : sa probabilité est
+  directe uniquement pour cette cible. Pour les autres marchés, l'utiliser
+  comme contexte de buts et de cohérence, jamais comme probabilité de victoire,
+  BTTS ou handicap.
 
-## 2. RAISONNEMENT DE MARCHÉ RÉEL
+## Règlement des paris football
 
-- Les tirs au but FC24 Penalty sont un jeu dynamique jusqu'à écart irattrapable (souvent 7 ou 9 buts au total).
-- Les totaux de buts impairs (7, 9, 11) représentent plus de 80% des issues de match.
-- Les deux équipes marquent au moins un but dans 98%+ des matchs.
-- Aucun pari en direct ne doit être recommandé si l'écart et les buts restants rendent l'issue mathématiquement improbable ou impossible.
+- Sauf marché explicitement distinct, le résultat football est celui des
+  90 minutes et arrêts de jeu. Les prolongations et tirs au but sont exclus.
+  « Se qualifier » et « vainqueur de la coupe » sont des marchés séparés qui
+  peuvent inclure ces périodes; ne pas les confondre avec le 1X2.
+- 1X2 : victoire domicile, nul ou victoire extérieur à la fin du temps
+  réglementaire. Double chance : 1X (domicile ou nul), X2/2X (extérieur ou nul),
+  12 (l'une des équipes gagne). Remboursé si nul : victoire de l'équipe choisie,
+  mise remboursée en cas de nul.
+- Handicap à trois issues : appliquer le handicap au score, puis régler l'issue
+  domicile/nul/extérieur; sur une ligne entière, le nul handicap correspond à
+  l'égalité après ajustement. Handicap à deux issues : un résultat exactement
+  égal à la ligne est remboursé lorsque le marché est une ligne entière.
+- Plus/Moins de X,5 buts : régler sur le total des buts du temps réglementaire;
+  Plus de 2,5 exige au moins 3 buts et Moins de 2,5 au plus 2. BTTS Oui exige un
+  but de chaque équipe; Non signifie qu'au moins une équipe ne marque pas. Un
+  but contre son camp compte pour l'équipe créditée du but.
+- Score exact : score final du temps réglementaire. Score de mi-temps : score à
+  la fin de la première période, et ne régler qu'une fois cette période terminée.
+- Cartons : le barème (jaune, rouge, plafond par joueur et exclusion des cartons
+  après le coup de sifflet final) dépend de l'opérateur. Buteur : temps
+  réglementaire, joueur absent annulé et but contre son camp ignoré. Ces marchés
+  restent exclus tant que le flux ne fournit pas les événements et le barème
+  nécessaires.
 
-## 3. VERROUILLAGE TECHNIQUE
+## Incidents et données de règlement
 
-- `collector.py` : la méthode `_prediction_result` doit maintenir le règlement de tous les groupes (1, 2, 8, 14, 15, 17, 19, 62, 776, 1094, 2270, 2866, 2867).
-- `my_ai_brain.py` : `_is_settleable_regulation_market` et `_settle_regulation_market` doivent inclure et calculer le statut de tous ces groupes sans exception.
-- Toute tentative de désactiver un marché sous prétexte de simplification est formellement interdite.
+- Report/annulation : la règle des 48 heures mentionnée par l'ANJ ne s'applique
+  pas automatiquement à tous les opérateurs. Il faut connaître l'opérateur,
+  l'heure initialement prévue et la nouvelle heure; sans ces données, ne pas
+  régler automatiquement le ticket.
+- Match abandonné : appliquer le règlement de l'opérateur (annulation, sauf
+  marché déjà acquis ou reprise le même jour local lorsque cette règle s'applique).
+  Sans statut d'abandon officiel et règle opérateur configurée, garder le ticket
+  non réglé plutôt que d'inventer un résultat.
+- VAR : utiliser uniquement le résultat final confirmé par la source. Une
+  correction après règlement exige une mise à jour officielle; les données
+  actuelles ne permettent pas d'identifier les tickets placés entre l'événement
+  et la décision VAR.
+- Match amical : utiliser le résultat final réel fourni par la source, même si
+  la durée jouée diffère de 90 minutes.
+- Les marchés de prolongation sont annulés si aucune prolongation n'a lieu.
+  Les formats inhabituels et les marchés de mi-temps suivent le règlement de
+  l'opérateur.
+- Handicap européen à trois issues et remboursé si nul ne doivent pas être
+  proposés tant que leurs trois issues / règles et leurs identifiants de marché
+  ne sont pas explicitement reconnus dans le flux. Ne pas les assimiler à un
+  handicap asiatique.
+
+## Qualité des prédictions
+
+- Comparer les marchés admissibles sans bonus fixe en faveur du 1X2 ou des
+  totaux. Conserver les familles de marchés réellement fournies et réglables
+  (handicap, double chance, BTTS, totaux par équipe, pair/impair, sans encaisser,
+  etc.) dans la sélection; diversifier les propositions par famille, sans
+  forcer un pari lorsqu'aucun ne satisfait les critères de validation.
+- Ne pas présenter une cote brute ni une estimation de démarrage à froid comme
+  un pari IA validé.
+- En l'absence d'historique suffisant de football réel, s'abstenir de valider
+  un pari et signaler clairement le manque de données.
+- Les colonnes historiques conservées dans la base pour compatibilité ne
+  doivent pas participer aux prédictions de football réel.

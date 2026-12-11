@@ -6,14 +6,17 @@
             "type": "debugpy",
             "request": "launch",
             "program": "${workspaceFolder}/run_all.py",
+            "python": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
             "console": "integratedTerminal",
-            "justMyCode": true
+            "justMyCode": true,
+            "subProcess": true
         },
         {
             "name": "🌐 Lancer Serveur Web Seul",
             "type": "debugpy",
             "request": "launch",
             "program": "${workspaceFolder}/web_server.py",
+            "python": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
             "console": "integratedTerminal",
             "justMyCode": true
         }

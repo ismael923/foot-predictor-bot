@@ -48,7 +48,7 @@ def shortlist_market_candidates(
     if max_candidates is None or max_candidates <= 0 or len(selected) <= max_candidates:
         return selected
 
-    def _priority(candidate: Mapping[str, Any]) -> tuple[int, int, int, float, str]:
+    def _priority(candidate: Mapping[str, Any]) -> tuple[int, int, int, float, float, str]:
         eligible_rank = 0 if candidate.get("ticket_eligible") is True else 1
         group_id = candidate.get("group_id")
         primary_group_rank = (
@@ -62,17 +62,27 @@ def shortlist_market_candidates(
             if isinstance(hist_bets, (int, float)) and not isinstance(hist_bets, bool) and hist_bets > 0
             else 1
         )
-        odds = candidate.get("odds")
-        odds_distance = (
-            abs(float(odds) - 1.85)
-            if isinstance(odds, (int, float)) and not isinstance(odds, bool) and math.isfinite(float(odds))
-            else 99.0
+        history_rank = (
+            -float(hist_bets)
+            if isinstance(hist_bets, (int, float))
+            and not isinstance(hist_bets, bool)
+            and math.isfinite(float(hist_bets))
+            else 0.0
+        )
+        confidence = candidate.get("confidence_pct")
+        confidence_rank = (
+            -float(confidence)
+            if isinstance(confidence, (int, float))
+            and not isinstance(confidence, bool)
+            and math.isfinite(float(confidence))
+            else 0.0
         )
         return (
             eligible_rank,
             primary_group_rank,
             has_history_rank,
-            odds_distance,
+            history_rank,
+            confidence_rank,
             str(candidate.get("market_key") or ""),
         )
 
@@ -111,6 +121,7 @@ def build_market_selection_prompt(
         "historical_market_bets",
         "historical_market_wins",
         "historical_win_rate_pct",
+        "confidence_pct",
         "ticket_eligible",
         "rejection_reasons",
         "group_id",
@@ -134,14 +145,6 @@ def build_market_selection_prompt(
             safe_candidate["football_ou_model_context"] = model_context
         else:
             safe_candidate.pop("football_ou_model_context", None)
-        odds = candidate.get("odds")
-        if (
-            isinstance(odds, (int, float))
-            and not isinstance(odds, bool)
-            and math.isfinite(float(odds))
-            and odds > 1
-        ):
-            safe_candidate["net_profit_per_unit"] = round(float(odds) - 1, 3)
         safe_candidates.append(safe_candidate)
     raw_matchup = match_context.get("matchup")
     safe_matchup: dict[str, dict[str, Any]] = {}
@@ -283,20 +286,20 @@ def build_market_selection_prompt(
         "Les filtres Terminat-AI sont des informations de contexte, pas une "
         "interdiction automatique: choisis le meilleur marché que tes preuves "
         "permettent de soutenir. "
-        "Cherche un potentiel de gain net intéressant : compare les cotes et le gain net potentiel par unité "
-        "avec la probabilité de réussite que les données permettent réellement d'étayer. "
-        "Évite de privilégier automatiquement les petites cotes, mais ne choisis jamais une grosse cote "
-        "uniquement parce que son gain potentiel est élevé. Il n'y a pas de seuil de cote fixe. "
+        "Utilise les cotes 1xBet uniquement pour identifier et comparer le prix des marchés; "
+        "ne calcule ni ne privilégie le bénéfice, le ROI, le Kelly ou le gain potentiel. "
+        "Classe les marchés selon la probabilité estimée, les statistiques récentes vérifiées "
+        "et la taille/qualité des historiques disponibles. "
         "N'accorde pas de préférence implicite au 1X2 ou aux Totaux. Compare toutes les familles "
-        "admissibles présentes — double chance, handicap, total équipe, BTTS, sans encaisser et autres "
-        "marchés réglables — selon leurs preuves et leur value; diversifie les sélections entre familles.\n"
+        "présentes — double chance, handicap, total équipe, BTTS, sans encaisser et autres "
+        "marchés réglables — selon leurs preuves statistiques et diversifie entre familles.\n"
         "Parcours chaque candidat fourni avant de choisir; utilise les fréquences historiques seulement "
-        "si les échantillons sont indiqués, et ne confonds pas fréquence observée, probabilité future et "
-        "rentabilité. Les marchés et cotes sont ceux des candidats, issus de la source indiquée; ne les "
+        "si les échantillons sont indiqués, et ne confonds pas fréquence observée et probabilité future. "
+        "Les marchés et cotes sont ceux des candidats issus de l'API 1xBet; ne les "
         "modifie pas et n'en invente aucun.\n"
-        "Choisis le marché au meilleur compromis entre gain potentiel et éléments probants. "
-        "Si les cotes à gain élevé ne sont pas suffisamment soutenues, abstiens-toi plutôt que de présenter "
-        "un pari risqué comme probable. Aucune cote ne garantit un gain. Si aucun candidat n'est suffisamment soutenu, "
+        "Choisis le marché dont la probabilité est la mieux étayée par des éléments statistiques cohérents. "
+        "N'interprète pas une cote élevée comme une raison de choisir un marché. Si aucun candidat n'est "
+        "suffisamment soutenu par les données, "
         "retourne market_key=\"__ABSTAIN__\". Tu dois impérativement répondre au format JSON : "
         '{"market_key": "winner:1", "reason": "explication concise"} ou '
         '{"market_key": "__ABSTAIN__", "reason": "Données insuffisantes"}.\n\n'
@@ -768,6 +771,8 @@ def validate_market_selection(
     output: Any, candidate_keys: frozenset[str]
 ) -> MarketSelection:
     selection = MarketSelection.model_validate(output)
+    if selection.market_key == "__ABSTAIN__":
+        return selection.model_copy(update={"market_key": None})
     if selection.market_key is not None and selection.market_key not in candidate_keys:
         raise ValueError(
             "Le fournisseur IA a retourné un marché absent des candidats autorisés"

@@ -5,15 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
-# Les matchs virtuels à score élevé utilisent généralement ces lignes.
-SUPPORTED_MATCH_TOTAL_LINES = frozenset((4.5, 5.5, 6.5, 7.5))
+# Les lignes .5 sont réglables sans cas de remboursement.
+SUPPORTED_MATCH_TOTAL_LINES = frozenset(
+    (0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5)
+)
 
 
 def is_settleable_total_line(threshold: float | None, sport_id: int | None = None) -> bool:
     """Renvoie True si `threshold` est une ligne de total parable.
 
-    - Football (sport_id 1 ou None) : uniquement les lignes dans SUPPORTED_MATCH_TOTAL_LINES.
-    - Basketball (4) / Tennis (5) : toute valeur se terminant par .5 est valide.
+    - Football (sport_id 1 ou None) : toute ligne se terminant par .5.
+    - Basketball (4) / Tennis (5) : toute ligne se terminant par .5.
     """
     if threshold is None:
         return False
@@ -21,12 +23,8 @@ def is_settleable_total_line(threshold: float | None, sport_id: int | None = Non
         t = float(threshold)
     except (TypeError, ValueError):
         return False
-    # Lignes football classiques
-    if t in SUPPORTED_MATCH_TOTAL_LINES:
+    if abs(t - round(t)) >= 0.4:
         return True
-    # Toute ligne half-point valide pour basket/tennis
-    if sport_id in (4, 5):
-        return abs(t - round(t)) >= 0.4  # accepte X.5 (0.5 ± tolérance float)
     return False
 
 

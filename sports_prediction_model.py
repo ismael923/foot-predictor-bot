@@ -18,7 +18,7 @@ from typing import Any
 import joblib
 import numpy as np
 from sklearn.ensemble import ExtraTreesClassifier
-from sklearn.metrics import brier_score_loss, log_loss
+from sklearn.metrics import log_loss
 
 from livescore_results import normalize_team_name
 
@@ -300,9 +300,11 @@ def train_sports_prediction_model(
     metrics = {
         "logloss": float(log_loss(targets[split:], probabilities, labels=[0, 1, 2])),
         "brier": float(
-            brier_score_loss(
-                np.eye(3)[targets[split:]],
-                probabilities,
+            np.mean(
+                np.sum(
+                    (probabilities - np.eye(3)[targets[split:]]) ** 2,
+                    axis=1,
+                )
             )
         ),
         "accuracy": float(np.mean(predictions == targets[split:])),

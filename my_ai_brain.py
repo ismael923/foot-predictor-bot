@@ -1,8 +1,9 @@
-"""Small local learner for FC24 match-history data."""
+"""Small local learner for sports match history."""
 
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import unicodedata
@@ -13,7 +14,7 @@ from typing import Any
 
 from domain_models import SUPPORTED_MATCH_TOTAL_LINES, is_settleable_total_line
 from probability_backend import calibrate_probability, fit_calibrators
-from src.config import SQLITE_DATA_DIR
+from src.config import HISTORY_DB_PATH
 try:
     from context_enricher import compute_contextual_adjustment as _compute_contextual_adjustment
 except ImportError:
@@ -103,7 +104,7 @@ def _default_memory():
         "exact_score_total": 0,
         "exact_score_calibration": {},
         "trained_exact_score_predictions": 0,
-        "trained_groq_predictions": 0,
+        "trained_ollama_predictions": 0,
         "probability_calibration_version": 0,
         "probability_calibration": {"markets": {}, "exact_live": None},
         "profitability": {
@@ -166,12 +167,7 @@ def _market_rotation_family(group_id, market_key=None, market_label=None):
 
 
 def regulation_score(score1, score2, went_to_sudden_death=None):
-    """Score final de la séance FC24 Penalty.
-
-    Dans FC24 Penalty (eSports), le match est une séance complète de tirs au but.
-    Tous les marchés du bookmaker (Vainqueur du match 1/2, Total de buts, etc.)
-    sont réglés sur le score final complet de la séance, y compris en cas de mort subite.
-    """
+    """Retourne les scores des équipes et le total réglementaire."""
     if not isinstance(score1, int) or not isinstance(score2, int):
         return None
     return score1, score2, score1 + score2
@@ -315,7 +311,7 @@ class TerminatAI:
     MAX_EDGE_OVER_MARKET = min(_env_float("MAX_EDGE_OVER_MARKET", 0.15), 0.15)
 
     def __init__(self, db_path=None, memory_path=None, *, odds_free_mode=False):
-        self.db_path = str(SQLITE_DATA_DIR / "penalty_history.db") if db_path is None else str(db_path)
+        self.db_path = str(HISTORY_DB_PATH) if db_path is None else str(db_path)
         self.memory_path = _project_path("ai_memory.json") if memory_path is None else str(memory_path)
         self.odds_free_mode = bool(odds_free_mode)
         self.memory = self._load_memory()
@@ -367,6 +363,7 @@ class TerminatAI:
                        team1, team2, center_total_line, over_odds, under_odds
                 FROM matches_history
                 WHERE total_goals IS NOT NULL
+                  AND (sport_id IS NULL OR sport_id = 1)
                 ORDER BY updated_at ASC, rowid ASC
                 """
             ).fetchall()
@@ -533,13 +530,13 @@ class TerminatAI:
         finally:
             connection.close()
 
-    def _read_groq_prediction_feedback(self):
+    def _read_ollama_prediction_feedback(self):
         connection = sqlite3.connect(self.db_path, timeout=5)
         try:
             rows = connection.execute(
                 """
                 SELECT market_key, odds, outcome
-                FROM groq_prediction_feedback
+                FROM ollama_prediction_feedback
                 WHERE outcome IN ('WON', 'LOST') AND odds > 1
                 ORDER BY settled_at ASC, game_id ASC, phase ASC
                 """
@@ -558,13 +555,13 @@ class TerminatAI:
             and outcome in ("WON", "LOST")
         ]
 
-    def _groq_prediction_count(self):
+    def _ollama_prediction_count(self):
         connection = sqlite3.connect(self.db_path, timeout=5)
         try:
             row = connection.execute(
                 """
                 SELECT COUNT(*)
-                FROM groq_prediction_feedback
+                FROM ollama_prediction_feedback
                 WHERE outcome IN ('WON', 'LOST') AND odds > 1
                 """
             ).fetchone()
@@ -1083,7 +1080,7 @@ class TerminatAI:
         return {
             "version": 1,
             "trained_matches": total_matches,
-            "trained_groq_predictions": self._groq_prediction_count(),
+            "trained_ollama_predictions": self._ollama_prediction_count(),
             "overall": {
                 "sudden_death_rate": prior_rate,
                 "recent_sudden_death_rate": (
@@ -1230,11 +1227,11 @@ class TerminatAI:
                     "source": "live_signal",
                 }
 
-        groq_stats = {}
-        for market_key, odds, outcome in self._read_groq_prediction_feedback():
-            stat = groq_stats.setdefault(market_key, self._empty_market_stat())
+        ollama_stats = {}
+        for market_key, odds, outcome in self._read_ollama_prediction_feedback():
+            stat = ollama_stats.setdefault(market_key, self._empty_market_stat())
             self._add_market_stat(stat, odds, outcome == "WON")
-        for market_key, stat in groq_stats.items():
+        for market_key, stat in ollama_stats.items():
             self._finish_market_stat(stat)
             bets = stat["bets"]
             wins = stat["wins"]
@@ -1250,7 +1247,7 @@ class TerminatAI:
                 verdict = "PROVEN"
             elif bets >= self.MIN_PROVEN_BETS and roi <= -15.0:
                 verdict = "AVOID"
-            groq_evidence = {
+            ollama_evidence = {
                 "verdict": verdict,
                 "bets": bets,
                 "wins": wins,
@@ -1262,11 +1259,11 @@ class TerminatAI:
             existing = profitability.get(market_key)
             if existing is None or bets > existing.get("bets", 0):
                 profitability[market_key] = {
-                    **groq_evidence,
-                    "source": "groq_feedback",
+                    **ollama_evidence,
+                    "source": "ollama_feedback",
                 }
             else:
-                existing["groq_feedback"] = groq_evidence
+                existing["ollama_feedback"] = ollama_evidence
 
         return profitability
 
@@ -1490,12 +1487,12 @@ class TerminatAI:
             count = len(matches)
             last_trained = int(self.memory.get("trained_matches", 0))
             exact_prediction_count = self._exact_score_prediction_count()
-            groq_prediction_count = self._groq_prediction_count()
+            ollama_prediction_count = self._ollama_prediction_count()
             last_exact_prediction_count = int(
                 self.memory.get("trained_exact_score_predictions", 0)
             )
-            last_groq_prediction_count = int(
-                self.memory.get("trained_groq_predictions", 0)
+            last_ollama_prediction_count = int(
+                self.memory.get("trained_ollama_predictions", 0)
             )
             match_training_due = (
                 count >= self.TRAINING_INTERVAL
@@ -1508,8 +1505,8 @@ class TerminatAI:
             exact_score_training_due = (
                 exact_prediction_count > last_exact_prediction_count
             )
-            groq_prediction_training_due = (
-                groq_prediction_count > last_groq_prediction_count
+            ollama_prediction_training_due = (
+                ollama_prediction_count > last_ollama_prediction_count
             )
             probability_calibration_due = (
                 (
@@ -1521,7 +1518,7 @@ class TerminatAI:
             if not force and not (
                 match_training_due
                 or exact_score_training_due
-                or groq_prediction_training_due
+                or ollama_prediction_training_due
                 or probability_calibration_due
             ):
                 return False
@@ -2965,20 +2962,15 @@ class TerminatAI:
         analysis: Any,
         matchup: Mapping[str, Any],
     ) -> tuple[bool, str]:
-        """Deuxième filtre quantitatif et historique (Sûreté et Rentabilité Avérée).
+        """Deuxième filtre statistique et de cohérence du marché.
 
-        Ce filtre applique 6 règles strictes issues des analyses des matchs passés :
-        1. Modèle du Critère de Kelly (Ed Thorp / Fractional Kelly >= 1.5% edge).
-        2. Élimination des Totaux de buts excessifs (>= 5.5 buts) sauf si l'historique
+        Ce filtre applique des règles de cohérence issues des matchs passés :
+        1. Élimination des Totaux de buts excessifs (>= 5.5 buts) sauf si l'historique
            des confrontations ou des équipes prouve un volume de buts structurel.
-        3. Élimination des Handicaps négatifs (-1.5, etc.) constatés à 0-20% de réussite.
-        4. Élimination des paris 'Pénalités supplémentaires : Oui' à faible probabilité.
-        5. Cohérence historique H2H (moyenne de buts H2H vs ligne demandée).
-        6. Sécurité en PRE-MATCH : seuil de confiance rehaussé pour éviter les paris hasardeux.
+        2. Cohérence des marchés avec les statistiques des équipes et du H2H.
+        3. Cohérence du score et de la phase pour les marchés LIVE.
         """
         odds = float(candidate.get("odds", 1.0) or 1.0)
-        conf_pct = float(candidate.get("confidence_pct", 0.0) or 0.0)
-        prob = conf_pct / 100.0
         status = str(parsed_game.get("status", "")).upper()
         is_live = status == "LIVE"
         group_id = candidate.get("group_id")
@@ -2986,12 +2978,7 @@ class TerminatAI:
         threshold = candidate.get("threshold")
         label = str(candidate.get("label", ""))
 
-        # Règle 1 : Critère de Kelly calibré (fraction >= 1.5% du bankroll)
-        kelly_fraction = kelly_criterion(odds, prob, fraction=0.5)
-        if kelly_fraction < 0.015:
-            return False, f"Edge Kelly insuffisant ({kelly_fraction:.1%})"
-
-        # Règle 2 : Handicaps négatifs (échec historique massif en penalties)
+        # Handicaps négatifs (échec historique massif en penalties)
         if group_id == 2 and threshold is not None:
             try:
                 th_val = float(threshold)
@@ -3046,23 +3033,6 @@ class TerminatAI:
                     regime = str(pref.get("regime", "") or "")
                 if "prolongation" in regime.casefold() or "mort subite" in regime.casefold():
                     return False, "Pénalités supplémentaires 'Non' rejeté (régime prolongations actif)"
-
-        # Règle 5 : Rentabilité historique en base négative (marchés AVOID uniquement)
-        hist_roi = candidate.get("historical_roi_pct")
-        verdict = candidate.get("profitability_verdict")
-        if (
-            verdict == "AVOID"
-            and hist_roi is not None
-            and isinstance(hist_roi, (int, float))
-            and hist_roi < -10.0
-        ):
-            return False, f"Marché historiquement déficitaire (ROI {hist_roi:+.1f}%)"
-
-        # Règle 6 : En PRE-MATCH, respecter le seuil MIN_CONFIDENCE du .env
-        if not is_live:
-            min_prematch_conf_pct = max(self.MIN_CONFIDENCE * 100.0, 60.0)
-            if conf_pct < min_prematch_conf_pct and kelly_fraction < 0.015:
-                return False, f"Confiance pre-match insuffisante ({conf_pct:.1f}% < {min_prematch_conf_pct:.1f}%)"
 
         # Règle 7 : En LIVE à 0-0, interdire les cotes écrasées sur Total 4.5/5.5 (< 1.65)
         # Les totaux élevés (>= 7.5) ont naturellement des cotes basses → non affectés.
@@ -3330,6 +3300,52 @@ class TerminatAI:
                     9: over_probability,
                     10: under_probability,
                 }
+        quantitative_prediction = parsed_game.get("match_prediction_engine")
+        quantitative_probabilities = {}
+        quantitative_samples = 0
+        if (
+            status == "PRE-MATCH"
+            and isinstance(quantitative_prediction, Mapping)
+            and quantitative_prediction.get("status") == "ok"
+        ):
+            over_under = quantitative_prediction.get("over_under")
+            if isinstance(over_under, Mapping):
+                for key, value in over_under.items():
+                    if not isinstance(key, str):
+                        continue
+                    match_key = re.fullmatch(
+                        r"(over|under)_([0-9]+(?:_[0-9]+)?)",
+                        key,
+                    )
+                    if match_key is None:
+                        continue
+                    threshold = float(match_key.group(2).replace("_", "."))
+                    probability = (
+                        value.get("prob")
+                        if isinstance(value, Mapping)
+                        else None
+                    )
+                    if (
+                        isinstance(probability, (int, float))
+                        and not isinstance(probability, bool)
+                        and math.isfinite(float(probability))
+                        and 0 <= float(probability) <= 1
+                    ):
+                        quantitative_probabilities[
+                            (match_key.group(1), threshold)
+                        ] = float(probability)
+            samples = quantitative_prediction.get("samples")
+            if isinstance(samples, Mapping):
+                quantitative_samples = max(
+                    (
+                        int(value)
+                        for value in samples.values()
+                        if isinstance(value, int)
+                        and not isinstance(value, bool)
+                        and value > 0
+                    ),
+                    default=0,
+                )
         football_ou_model_context = None
         if isinstance(model_ou_prediction, Mapping):
             model_status = model_ou_prediction.get("status")
@@ -3525,13 +3541,30 @@ class TerminatAI:
             )
             if is_stat_market and stat_probability is None:
                 continue
+            threshold = _number(quote.threshold)
             model_probability = (
                 model_ou_probabilities.get(quote.event_type)
                 if getattr(quote, "is_model_ou", False)
                 and quote.group_id == 17
-                and _number(quote.threshold) == 2.5
+                and threshold == 2.5
                 else None
             )
+            if (
+                model_probability is None
+                and quote.group_id == 17
+                and threshold is not None
+            ):
+                direction = (
+                    "over"
+                    if quote.event_type == 9
+                    else "under"
+                    if quote.event_type == 10
+                    else None
+                )
+                if direction is not None:
+                    model_probability = quantitative_probabilities.get(
+                        (direction, threshold)
+                    )
             if getattr(quote, "is_model_ou", False) and model_probability is None:
                 continue
             is_extra_penalties = self._is_extra_penalties_market(quote)
@@ -3542,7 +3575,6 @@ class TerminatAI:
                 and not self._is_settleable_regulation_market(quote)
             ):
                 continue
-            threshold = _number(quote.threshold)
             if (
                 not unfiltered
                 and quote.group_id in (15, 62)
@@ -3563,10 +3595,10 @@ class TerminatAI:
                 historical_probability, historical_count = self._matchup_probability(
                     quote, matchup, team1, team2
                 )
-            if stat_probability is not None:
-                probability = stat_probability
-            elif model_probability is not None:
+            if model_probability is not None:
                 probability = model_probability
+            elif stat_probability is not None:
+                probability = stat_probability
             else:
                 probability = self._blend_matchup_probability(
                     probability, historical_probability, historical_count
@@ -3658,7 +3690,11 @@ class TerminatAI:
             confidence_qualified = unfiltered or probability >= minimum_confidence
             profitability = self.market_profitability(quote.key)
             profitability_room = int(profitability.get("bets", 0) or 0)
-            sample_size = max(historical_count, profitability_room)
+            sample_size = max(
+                historical_count,
+                profitability_room,
+                quantitative_samples if quote.group_id == 17 else 0,
+            )
             team_history_matches = int(
                 matchup.get("team1", {}).get("matches", 0) or 0
             ) + int(matchup.get("team2", {}).get("matches", 0) or 0)
@@ -3668,6 +3704,10 @@ class TerminatAI:
                 unfiltered
                 or has_matchup_evidence
                 or sample_size > 0
+                or (
+                    quote.group_id == 17
+                    and quantitative_samples >= 3
+                )
                 or (espn_liquid_market and global_trained_matches >= self.MIN_MARKET_HISTORY)
             )
             history_qualified = unfiltered or (
@@ -3681,6 +3721,10 @@ class TerminatAI:
                             sample_size >= min(self.MIN_PROVEN_BETS, 3)
                             or team_history_matches >= 2
                         )
+                    )
+                    or (
+                        quote.group_id == 17
+                        and quantitative_samples >= 3
                     )
                     or (
                         espn_liquid_market
@@ -3706,11 +3750,6 @@ class TerminatAI:
                 None if raw_hist_rate is None else _clamp_probability(raw_hist_rate)
             )
             probability = _clamp_probability(probability)
-            value = probability * quote.odds
-
-            # Distinction marché fréquent vs marché plus rare :
-            # - fréquent : exigence renforcée sur la fréquence historique
-            # - plus rare : exigence renforcée sur la value (prob_estimee * cote)
             freq_reference = (
                 historical_win_rate
                 if historical_win_rate is not None
@@ -3718,42 +3757,7 @@ class TerminatAI:
             )
             is_frequent_market = freq_reference >= self.MIN_FREQUENT_RATE
             frequent_rate_qualified = True
-            required_value = self.MIN_VALUE
-            if not unfiltered:
-                if is_frequent_market:
-                    if (
-                        historical_win_rate is not None
-                        and historical_market_bets >= self.MIN_PROVEN_BETS
-                        and historical_win_rate < self.MIN_FREQUENT_RATE
-                    ):
-                        frequent_rate_qualified = False
-                else:
-                    required_value = max(
-                        self.MIN_VALUE,
-                        self.MIN_VALUE + self.RARE_MARKET_VALUE_PREMIUM,
-                    )
-            value_qualified = unfiltered or value >= required_value
-
-            verdict = profitability.get("verdict", "UNKNOWN")
-            roi_value = profitability.get("roi_pct")
-            # Source de la profitabilité : live_signal = déclencheur de chute de cote.
-            # Ces marchés sont rentables UNIQUEMENT en live quand le score actuel
-            # les rend cohérents (ex: 4-3 → "Plus de 7.5" est quasi certain).
-            # En pré-match, il est impossible de savoir si le score justifiera le pari
-            # → on n'autorise jamais un marché "live_signal" en pré-match.
-            profitability_source = profitability.get("source", "prematch")
-            profitability_qualified = (
-                unfiltered
-                or (
-                    profitability_source == "live_signal"
-                    and is_live  # signal live → valide SEULEMENT en live
-                    and verdict == "PROVEN"
-                )
-                or (
-                    profitability_source != "live_signal"
-                    and verdict != "AVOID"
-                )
-            )
+            market_safety_qualified = True
 
             # Sécurisation des paris "Pénalités supplémentaires" (mort subite)
             if is_extra_penalties:
@@ -3763,16 +3767,16 @@ class TerminatAI:
                 if is_no:
                     # En pré-match ou en live : si la cote de "Non" dépasse 2.05, le bookmaker sait que la prolongation est très probable
                     if quote.odds > 2.05:
-                        profitability_qualified = False
+                        market_safety_qualified = False
                     # Si la ligne médiane totale est >= 8.5, forte projection de buts menant fréquemment à 5-5 (mort subite)
                     elif center_line is not None and center_line >= 8.5:
-                        profitability_qualified = False
+                        market_safety_qualified = False
                     # En live : score serré ou déjà avancé
                     elif is_live and (score1 is not None and score2 is not None and (score1 == score2 >= 1 or score1 + score2 >= 5)):
-                        profitability_qualified = False
+                        market_safety_qualified = False
                     # En pré-match : tendance récente montrant cycle prolongations
                     elif not is_live and (regime == "CYCLE PROLONGATIONS" or (recent_sd_rate is not None and recent_sd_rate >= 0.25)):
-                        profitability_qualified = False
+                        market_safety_qualified = False
 
             # Sécurisation des paris "Les deux équipes marquent : Oui" (BTTS)
             if is_btts_market or quote.group_id == 14:
@@ -3781,19 +3785,19 @@ class TerminatAI:
                 if is_yes:
                     # Si la ligne médiane totale est <= 4.0, risque majeur de clean sheet rapide (ex: 3-0)
                     if center_line is not None and center_line <= 4.0:
-                        profitability_qualified = False
+                        market_safety_qualified = False
                     # Si un favori écrasant (< 1.15) est présent avec une ligne totale courte (<= 5.5)
                     elif fav_odds is not None and fav_odds < 1.15 and center_line is not None and center_line <= 5.5:
-                        profitability_qualified = False
+                        market_safety_qualified = False
 
             # Sécurisation des paris "Total impair" (Groupe 2270)
             if quote.group_id == 2270 and quote.event_type == 2512:
                 # Piège du favori écrasant (< 1.20) avec petite ligne (<= 5.5) : victoire 3-1 très fréquente (= 4 buts pair)
                 if fav_odds is not None and fav_odds < 1.20 and center_line is not None and center_line <= 5.5:
-                    profitability_qualified = False
+                    market_safety_qualified = False
                 # Ligne extrême (>= 9.5) : scores pairs fréquents (4-2, 5-3, 5-5)
                 elif center_line is not None and center_line >= 9.5:
-                    profitability_qualified = False
+                    market_safety_qualified = False
             rejection_reasons = []
             if status not in ("LIVE", "PRE-MATCH"):
                 rejection_reasons.append("phase")
@@ -3813,20 +3817,15 @@ class TerminatAI:
                 rejection_reasons.append("score")
             if not frequent_rate_qualified:
                 rejection_reasons.append("frequent_rate")
-            if not value_qualified:
-                rejection_reasons.append(
-                    "value" if is_frequent_market else "rare_market_value"
-                )
-            if not profitability_qualified:
-                rejection_reasons.append("profitability")
+            if not market_safety_qualified:
+                rejection_reasons.append("market_safety")
 
             freq_norm = _clamp_probability(
                 historical_win_rate if historical_win_rate is not None else probability
             )
             conf_norm = _clamp_probability(probability)
-            value_norm = _clamp_probability(max(0.0, value - 1.0) / 0.50)
             combined_score = round(
-                0.35 * freq_norm + 0.35 * value_norm + 0.30 * conf_norm,
+                0.55 * freq_norm + 0.45 * conf_norm,
                 4,
             )
             reason_labels = {
@@ -3839,9 +3838,7 @@ class TerminatAI:
                 "history": f"historique insuffisant ({sample_size} < {self.MIN_MARKET_HISTORY})",
                 "score": "incohérent avec le score live",
                 "frequent_rate": f"fréquence historique < {self.MIN_FREQUENT_RATE:.0%}",
-                "value": f"value < {self.MIN_VALUE:.2f}",
-                "rare_market_value": f"marché rare : value < {required_value:.2f}",
-                "profitability": "rentabilité historique insuffisante",
+                "market_safety": "incohérence statistique propre au marché",
             }
             rejection_detail = ", ".join(
                 reason_labels.get(r, r) for r in rejection_reasons
@@ -3859,12 +3856,8 @@ class TerminatAI:
                         if model_probability is None
                         else model_probability * 100
                     ),
-                    "value": value,
-                    "value_per_unit": value - 1,
                     "selection_score": combined_score,
                     "market_regime": "frequent" if is_frequent_market else "rare",
-                    "profitability_verdict": verdict,
-                    "historical_roi_pct": profitability.get("roi_pct"),
                     "historical_market_bets": historical_market_bets,
                     "historical_market_wins": historical_market_wins,
                     "historical_win_rate_pct": (
@@ -3887,16 +3880,14 @@ class TerminatAI:
                                 and history_qualified
                                 and score_coherent
                                 and frequent_rate_qualified
-                                and value_qualified
-                                and profitability_qualified
+                                and market_safety_qualified
                             )
                         )
                     ),
                     "historical_matches": sample_size,
                     "history_qualified": history_qualified,
-                    "profitability_qualified": profitability_qualified,
+                    "market_safety_qualified": market_safety_qualified,
                     "score_coherent": score_coherent,
-                    "value_qualified": value_qualified,
                     "signal_drop_pct": signal_drop_pct,
                     "live_signal_samples": (
                         0
@@ -4006,23 +3997,10 @@ class TerminatAI:
         except Exception:
             pass
 
-        # Classement par ESPÉRANCE MATHÉMATIQUE (Value réelle) et RENTABILITÉ HISTORIQUE (ROI) :
-        # On ne multiplie plus par le pourcentage brut "conf", ce qui évitait au bot de privilégier
-        # aveuglément les petites cotes à 85% au détriment des cotes rentables à forte Value.
+        # Le classement repose sur les preuves historiques et la probabilité calibrée.
         def _selection_score(item):
-            val = item.get("value", 1.0)
             conf = _clamp_probability(item.get("confidence_pct", 50.0) / 100.0)
             base_score = float(item.get("selection_score", 0.0) or 0.0)
-            odds = item.get("odds", 2.0)
-            roi = item.get("historical_roi_pct")
-            
-            # Bonus de rentabilité historique réelle constatée en base
-            roi_factor = 1.0
-            if isinstance(roi, (int, float)):
-                if roi > 0:
-                    roi_factor = 1.0 + min(0.30, roi / 100.0)
-                elif roi < -5.0:
-                    roi_factor = 0.85
 
             has_signal = signal_drops is not None and item.get("market_key") in signal_drops
             
@@ -4039,10 +4017,8 @@ class TerminatAI:
             if type_count >= 1:
                 market_weight *= (0.60 ** type_count)
 
-            # Score combiné : fréquence historique, value et confiance, pondéré
-            # par le ROI prouvé et la diversification.
-            pure_value_score = (base_score + max(0.0, val - 1.0)) * market_weight * roi_factor
-            return (pure_value_score, base_score, val, conf, odds)
+            statistical_score = base_score * market_weight
+            return (statistical_score, base_score, conf)
 
         decision_candidates.sort(key=_selection_score, reverse=True)
 
@@ -4101,8 +4077,7 @@ class TerminatAI:
         indicative_candidates.sort(
             key=lambda item: (
                 item["confidence_pct"],
-                item["value"],
-                -item["odds"],
+                item["historical_matches"],
             ),
             reverse=True,
         )

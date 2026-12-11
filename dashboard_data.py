@@ -440,6 +440,155 @@ def get_live_feed(
         }
 
 
+def get_finished_matches(
+    *,
+    page: int = 1,
+    page_size: int = 25,
+    sport_id: int | None = None,
+    search: str = "",
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Retourne les résultats archivés, filtrés et paginés depuis SQLite."""
+    page = max(int(page), 1)
+    page_size = min(max(int(page_size), 1), 100)
+    if sport_id not in (None, 1, 4, 5):
+        raise ValueError("sport_id doit valoir 1, 4, 5 ou None")
+
+    with closing(get_db_connection(db_path)) as conn:
+        columns = _table_columns(conn, "matches_history")
+        if not {"game_id", "status", "final_score1", "final_score2"}.issubset(columns):
+            raise sqlite3.OperationalError(
+                "La table matches_history ne contient pas les colonnes de résultats"
+            )
+
+        sport_id_column = "sport_id" if "sport_id" in columns else "NULL"
+        sport_name_column = "sport_name" if "sport_name" in columns else "''"
+        sport_expression = f"""
+            CASE
+                WHEN {sport_id_column} = 5
+                  OR LOWER(COALESCE({sport_name_column}, '')) LIKE '%tennis%'
+                  OR game_id LIKE 'espn_5_%' THEN 5
+                WHEN {sport_id_column} IN (3, 4)
+                  OR LOWER(COALESCE({sport_name_column}, '')) LIKE '%basket%'
+                  OR game_id LIKE 'espn_4_%' THEN 4
+                ELSE 1
+            END
+        """
+        base_conditions = [
+            "UPPER(status) = 'FINISHED'",
+            "final_score1 IS NOT NULL",
+            "final_score2 IS NOT NULL",
+        ]
+        base_parameters: list[Any] = []
+        if sport_id is not None:
+            base_conditions.append(f"({sport_expression}) = ?")
+            base_parameters.append(sport_id)
+
+        search = str(search or "").strip()[:100]
+        conditions = list(base_conditions)
+        parameters = list(base_parameters)
+        if search:
+            searchable_columns = [
+                column
+                for column in ("team1", "team2", "game_id", "match_number")
+                if column in columns
+            ]
+            if searchable_columns:
+                conditions.append(
+                    "("
+                    + " OR ".join(
+                        f"COALESCE({column}, '') LIKE ?" for column in searchable_columns
+                    )
+                    + ")"
+                )
+                parameters.extend([f"%{search}%"] * len(searchable_columns))
+
+        where_sql = " AND ".join(conditions)
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM matches_history WHERE {where_sql}",
+                parameters,
+            ).fetchone()[0]
+        )
+        summary_rows = conn.execute(
+            f"""
+            SELECT ({sport_expression}) AS sport_id, COUNT(*) AS matches
+            FROM matches_history
+            WHERE UPPER(status) = 'FINISHED'
+              AND final_score1 IS NOT NULL
+              AND final_score2 IS NOT NULL
+            GROUP BY ({sport_expression})
+            """,
+        ).fetchall()
+        summary = {1: 0, 4: 0, 5: 0}
+        for row in summary_rows:
+            summary[int(row["sport_id"])] = int(row["matches"])
+
+        result_columns = (
+            "game_id",
+            "match_number",
+            "team1",
+            "team2",
+            "team1_logo_id",
+            "team2_logo_id",
+            "team1_logo_url",
+            "team2_logo_url",
+            "start_ts",
+            "final_score1",
+            "final_score2",
+            "sport_id",
+            "sport_name",
+            "source",
+            "updated_at",
+        )
+        select_columns = ", ".join(
+            column if column in columns else f"NULL AS {column}"
+            for column in result_columns
+        )
+        order_start = "COALESCE(start_ts, 0)" if "start_ts" in columns else "0"
+        order_updated = "updated_at" if "updated_at" in columns else "''"
+        rows = conn.execute(
+            f"""
+            SELECT {select_columns}
+            FROM matches_history
+            WHERE {where_sql}
+            ORDER BY {order_start} DESC, {order_updated} DESC, game_id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*parameters, page_size, (page - 1) * page_size),
+        ).fetchall()
+
+        matches = [dict(row) for row in rows]
+        for match in matches:
+            sid, name, icon = _sport_meta(
+                match["game_id"],
+                match.get("sport_id"),
+                match.get("sport_name"),
+            )
+            match["sport_id"] = sid
+            match["sport_name"] = name
+            match["sport_icon"] = icon
+            match["source"] = _source_label(
+                match["game_id"],
+                match.get("source"),
+            )
+        _apply_locked_team_logos(conn, matches)
+
+        return {
+            "matches": matches,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "pages": (total + page_size - 1) // page_size,
+            "summary": {
+                "total": sum(summary.values()),
+                "football": summary[1],
+                "basketball": summary[4],
+                "tennis": summary[5],
+            },
+        }
+
+
 def get_ai_analyses_history(
     limit: int = 25, db_path: Path | None = None
 ) -> list[dict[str, Any]]:

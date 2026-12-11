@@ -69,8 +69,7 @@ ALLOWED_SPORT_IDS: frozenset[str] = frozenset(
 
 SIMULATION_MARKERS = re.compile(
     r"\b(?:virtual|simulation|simulated|simulator|cyber|esoccer|e[\s-]?soccer|"
-    r"efootball|e[\s-]?football|ebasketball|e[\s-]?basketball|etennis|e[\s-]?tennis)\b|"
-    r"\b(?:fifa|ea\s*fc)\s*20(?:24|25|26)\b",
+    r"efootball|e[\s-]?football|ebasketball|e[\s-]?basketball|etennis|e[\s-]?tennis)\b",
     re.IGNORECASE,
 )
 
