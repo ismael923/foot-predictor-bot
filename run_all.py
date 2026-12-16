@@ -102,10 +102,39 @@ class BotApplication:
             )
         self.start_web_server_thread()
 
-        try:
-            await self.run_bot_loop()
-        except asyncio.CancelledError:
-            logger.info("Arrêt demandé.")
+        web_only = (
+            os.environ.get("WEB_ONLY", "false").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        if web_only:
+            logger.info(
+                "Mode WEB_ONLY activé : seul le dashboard web est démarré (collecteur désactivé)."
+            )
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                logger.info("Arrêt demandé.")
+            return
+
+        retry_delay = 10.0
+        while True:
+            try:
+                await self.run_bot_loop()
+                retry_delay = 10.0
+            except asyncio.CancelledError:
+                logger.info("Arrêt demandé.")
+                break
+            except Exception:
+                logger.exception(
+                    "Erreur inattendue dans le collecteur ; redémarrage dans %.0f s (le serveur web reste actif)",
+                    retry_delay,
+                )
+                try:
+                    await asyncio.sleep(retry_delay)
+                except asyncio.CancelledError:
+                    logger.info("Arrêt demandé.")
+                    break
+                retry_delay = min(retry_delay * 2.0, 60.0)
 
 
 async def run_bot_loop() -> None:

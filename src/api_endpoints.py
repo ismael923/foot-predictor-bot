@@ -131,6 +131,38 @@ class TelegramEndpoints:
 
 
 # =====================================================================
+# APIs et CDN pour les logos d'équipes (1xBet, ESPN, TheSportsDB)
+# =====================================================================
+class TeamLogoEndpoints:
+    XBET_CDN_PNG: str = (
+        "https://v3.traincdn.com/resized/size100/sfiles/logo_teams/{logo_id}.png"
+    )
+    XBET_CDN_WEBP: str = (
+        "https://v3.traincdn.com/resized/size100/sfiles/logo_teams/{logo_id}.webp"
+    )
+    ESPN_SEARCH_URL: str = (
+        "https://site.web.api.espn.com/apis/common/v3/search"
+    )
+    THESPORTSDB_SEARCH_URL: str = (
+        "https://www.thesportsdb.com/api/v1/json/{api_key}/searchteams.php"
+    )
+    ALLOWED_IMAGE_HOSTS: frozenset[str] = frozenset(
+        {
+            "v3.traincdn.com",
+            "a.espncdn.com",
+            "www.thesportsdb.com",
+            "r2.thesportsdb.com",
+            "media.api-sports.io",
+            "crests.football-data.org",
+        }
+    )
+    HEADERS: dict[str, str] = {
+        "Accept": "application/json",
+        "User-Agent": "ORYX-Sport-Bot/1.0",
+    }
+
+
+# =====================================================================
 # Registre agrégé (accès pratique)
 # =====================================================================
 ALL_ENDPOINTS: dict[str, dict[str, Any]] = {
@@ -139,6 +171,7 @@ ALL_ENDPOINTS: dict[str, dict[str, Any]] = {
     "espn": EspnEndpoints.__dict__,
     "open_meteo": OpenMeteoEndpoints.__dict__,
     "telegram": TelegramEndpoints.__dict__,
+    "team_logos": TeamLogoEndpoints.__dict__,
 }
 
 

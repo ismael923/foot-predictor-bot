@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 try:
@@ -17,6 +19,9 @@ except ImportError:
     curl_requests = None
 
 import requests
+
+from football_history_features import MIN_TEAM_MATCHES
+from livescore_results import normalize_team_name
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +49,8 @@ SPORT_BASKETBALL_ID = 4
 SPORT_TENNIS_ID = 5
 MAX_UNFINISHED_EVENT_AGE_SEC = 6 * 60 * 60
 HISTORICAL_BACKFILL_INTERVAL_SEC = 15 * 60
+HISTORY_RESEARCH_WINDOW_DAYS = 90
+HISTORY_RESEARCH_DATES_PER_CYCLE = 3
 
 HEADERS = {
     "Accept": "application/json",
@@ -106,8 +113,14 @@ def _iter_espn_competitions(event: dict) -> list[dict]:
     return result
 
 
-def _extract_espn_half_time_scores(home: dict, away: dict) -> tuple[int | None, int | None]:
+def _extract_espn_half_time_scores(
+    home: dict,
+    away: dict,
+    sport_id: int,
+) -> tuple[int | None, int | None]:
     """Extrait le score de premiere mi-temps (ou 2 premieres periodes) depuis linescores."""
+    if sport_id == SPORT_TENNIS_ID:
+        return None, None
     def _first_two_sum(competitor: dict) -> int | None:
         linescores = competitor.get("linescores")
         if not isinstance(linescores, list) or len(linescores) < 2:
@@ -168,6 +181,19 @@ def _odds_entry(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _espn_odds_source(odds_obj: dict[str, Any]) -> str:
+    provider = odds_obj.get("provider")
+    if isinstance(provider, list):
+        provider = provider[0] if provider else None
+    if isinstance(provider, dict):
+        provider_name = provider.get("name")
+    else:
+        provider_name = provider
+    if isinstance(provider_name, str) and provider_name.strip():
+        return f"ESPN / {provider_name.strip()}"
+    return "ESPN (fournisseur de cotes non précisé)"
+
+
 def _normalize_espn_event(
     event: dict,
     sport_id: int,
@@ -213,9 +239,21 @@ def _normalize_espn_event(
     status_obj = comp.get("status")
     if not isinstance(status_obj, dict):
         status_obj = event.get("status", {})
-    state = status_obj.get("type", {}).get("state", "pre")  # pre / in / post
-    status_name = status_obj.get("type", {}).get("name", "")
+    status_type = status_obj.get("type")
+    if not isinstance(status_type, dict):
+        status_type = {}
+    state = status_type.get("state", "pre")  # pre / in / post
+    status_name = status_type.get("name", "")
+    display_clock = status_obj.get("displayClock")
+    status_detail = status_type.get("detail")
+    status_line = ""
     if state == "in":
+        clock_text = str(display_clock or status_detail or status_name).strip()
+        period = status_obj.get("period")
+        if display_clock and isinstance(period, int) and not isinstance(period, bool):
+            status_line = f"P{period} · {clock_text}"
+        else:
+            status_line = clock_text
         status = "LIVE"
     elif state == "post":
         status = "FINISHED"
@@ -234,6 +272,7 @@ def _normalize_espn_event(
     odds_home_decimal = None
     odds_draw_decimal = None
     odds_away_decimal = None
+    odds_source = None
     total_line: float | None = None
     over_decimal: float | None = None
     under_decimal: float | None = None
@@ -303,6 +342,23 @@ def _normalize_espn_event(
         except (TypeError, ValueError):
             spread_line = None
 
+        available_odds = (
+            odds_home_decimal,
+            odds_draw_decimal,
+            odds_away_decimal,
+            over_decimal,
+            under_decimal,
+            spread_home_decimal,
+            spread_away_decimal,
+        )
+        if any(
+            isinstance(odds, (int, float))
+            and math.isfinite(float(odds))
+            and odds > 1
+            for odds in available_odds
+        ):
+            odds_source = _espn_odds_source(odds_obj)
+
     # Logo (ESPN donne une URL complète : équipe ou headshot/drapeau athlète en Tennis)
     logo1_url = _extract_espn_logo(home, team1_data, sport_id)
     logo2_url = _extract_espn_logo(away, team2_data, sport_id)
@@ -312,7 +368,11 @@ def _normalize_espn_event(
     game_id = f"espn_{sport_id}_{comp_id or raw_eid}"
     start_ts = (comp.get("date") if isinstance(comp, dict) else None) or event.get("date", "")
 
-    ht_score1, ht_score2 = _extract_espn_half_time_scores(home, away)
+    ht_score1, ht_score2 = _extract_espn_half_time_scores(
+        home,
+        away,
+        sport_id,
+    )
     normalized = {
         "id": game_id,
         "game_id": game_id,
@@ -338,6 +398,7 @@ def _normalize_espn_event(
         "startTs": start_ts,
         "isLive": state == "in",
         "timer": {"timeRun": state == "in"},
+        "statusLineStr": status_line,
         # Cotes (pour l'IA) — 1X2 + Over/Under + Spread si disponibles
         "eventGroups": _build_event_groups(
             odds_home_decimal,
@@ -360,6 +421,8 @@ def _normalize_espn_event(
         "_source": "espn",
         "_sport_id": sport_id,
     }
+    if odds_source is not None:
+        normalized["_odds_source"] = odds_source
     return normalized
 
 
@@ -488,6 +551,9 @@ class ESPNCollector:
         self._poll_interval_sec = poll_interval_sec
         self._session = _make_session()
         self._historical_backfill_last_run: dict[tuple[str, int], float] = {}
+        self._history_research_cursor = 1
+        self._history_research_last_run = 0.0
+        self._team_history_research_cursor: dict[tuple[str, str, str], int] = {}
         try:
             from context_enricher import MultiSportContextEnricher
             self._context_enricher = MultiSportContextEnricher()
@@ -548,15 +614,27 @@ class ESPNCollector:
             return []
 
     def _fetch_historical_matches(
-        self, date: str, sport_id: int
+        self,
+        date: str,
+        sport_id: int,
+        league_slug: str | None = None,
     ) -> list[dict[str, Any]]:
         """Charge les matchs terminés d'une journée pour le sport demandé."""
         normalized_matches: list[dict[str, Any]] = []
         if sport_id == SPORT_FOOTBALL_ID:
-            for league_slug, league_name in ESPN_FOOTBALL_LEAGUES:
+            leagues = ESPN_FOOTBALL_LEAGUES
+            if league_slug is not None:
+                leagues = tuple(
+                    item
+                    for item in ESPN_FOOTBALL_LEAGUES
+                    if item[0] == league_slug
+                )
+                if not leagues:
+                    raise ValueError(f"Ligue ESPN non prise en charge : {league_slug}")
+            for source_league_slug, league_name in leagues:
                 url = (
                     "https://site.web.api.espn.com/apis/site/v2/sports/soccer/"
-                    f"{league_slug}/scoreboard"
+                    f"{source_league_slug}/scoreboard"
                 )
                 events = self._fetch_url(url, date)
                 for event in events:
@@ -593,6 +671,249 @@ class ESPNCollector:
                             normalized_matches.append(normalized)
         return normalized_matches
 
+    def _research_team_history_if_needed(
+        self,
+        match: dict[str, Any],
+        league_slug: str,
+    ) -> int:
+        """Recherche les derniers résultats ESPN si une équipe manque d'historique."""
+        repository = getattr(self._processor, "_history_repository", None)
+        count_team_matches = getattr(
+            repository, "get_team_finished_match_counts", None
+        )
+        process_finished = getattr(
+            self._processor, "process_finished_game_event", None
+        )
+        if not callable(count_team_matches) or not callable(process_finished):
+            return 0
+
+        home_team = str(match.get("team1") or "").strip()
+        away_team = str(match.get("team2") or "").strip()
+        home_key = normalize_team_name(home_team)
+        away_key = normalize_team_name(away_team)
+        if not home_key or not away_key or home_key == away_key:
+            return 0
+
+        raw_start_ts = match.get("startTs", match.get("start_ts"))
+        try:
+            if isinstance(raw_start_ts, bool) or raw_start_ts is None:
+                return 0
+            try:
+                start_ts = float(raw_start_ts)
+            except (TypeError, ValueError):
+                start_date = datetime.fromisoformat(
+                    str(raw_start_ts).strip().replace("Z", "+00:00")
+                )
+                if start_date.tzinfo is None:
+                    start_date = start_date.replace(tzinfo=timezone.utc)
+                start_ts = start_date.timestamp()
+            if start_ts > 10_000_000_000:
+                start_ts /= 1000
+            if start_ts <= 0:
+                return 0
+        except (OverflowError, OSError, TypeError, ValueError):
+            return 0
+
+        team_names = (home_team, away_team)
+
+        def team_counts() -> dict[str, int]:
+            counts = count_team_matches(
+                team_names,
+                int(start_ts),
+                SPORT_FOOTBALL_ID,
+            )
+            if not isinstance(counts, dict):
+                raise TypeError("Le compteur d'historique doit retourner un dictionnaire")
+            return counts
+
+        try:
+            counts = team_counts()
+        except (OSError, sqlite3.Error, TypeError):
+            logger.exception(
+                "Impossible de compter les résultats historiques pour %s et %s",
+                home_team,
+                away_team,
+            )
+            return 0
+        if all(counts.get(team, 0) >= MIN_TEAM_MATCHES for team in (home_key, away_key)):
+            return 0
+
+        state_key = (league_slug, home_key, away_key)
+        cursor = self._team_history_research_cursor.get(state_key, 1)
+        if cursor > HISTORY_RESEARCH_WINDOW_DAYS:
+            return 0
+        now_monotonic = time.monotonic()
+        if (
+            now_monotonic - self._history_research_last_run
+            < HISTORICAL_BACKFILL_INTERVAL_SEC
+        ):
+            return 0
+        self._history_research_last_run = now_monotonic
+
+        match_date = datetime.fromtimestamp(
+            start_ts, tz=timezone.utc
+        ).date()
+        confirmed_results = 0
+        scanned_dates = 0
+        while (
+            scanned_dates < HISTORY_RESEARCH_DATES_PER_CYCLE
+            and cursor <= HISTORY_RESEARCH_WINDOW_DAYS
+        ):
+            historical_date = match_date - timedelta(days=cursor)
+            cursor += 1
+            scanned_dates += 1
+            matches = self._fetch_historical_matches(
+                historical_date.isoformat(),
+                SPORT_FOOTBALL_ID,
+                league_slug=league_slug,
+            )
+            for historical_match in matches:
+                if (
+                    historical_match.get("status") != "FINISHED"
+                    or historical_match.get("_score_confirmed") is not True
+                ):
+                    continue
+                historical_teams = {
+                    normalize_team_name(str(historical_match.get("team1") or "")),
+                    normalize_team_name(str(historical_match.get("team2") or "")),
+                }
+                if not historical_teams.intersection((home_key, away_key)):
+                    continue
+                try:
+                    process_finished(historical_match)
+                    confirmed_results += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Résultat ESPN ignoré pour %s (%s)",
+                        historical_match.get("game_id"),
+                        type(exc).__name__,
+                    )
+
+            try:
+                counts = team_counts()
+            except (OSError, sqlite3.Error, TypeError):
+                logger.exception(
+                    "Impossible de recompter l'historique pour %s et %s",
+                    home_team,
+                    away_team,
+                )
+                return confirmed_results
+            if all(
+                counts.get(team, 0) >= MIN_TEAM_MATCHES
+                for team in (home_key, away_key)
+            ):
+                self._team_history_research_cursor.pop(state_key, None)
+                break
+
+        self._team_history_research_cursor[state_key] = cursor
+        if scanned_dates:
+            logger.info(
+                "Recherche ESPN pour %s et %s: %d date(s), "
+                "%d résultat(s) confirmé(s), historique %d/%d",
+                home_team,
+                away_team,
+                scanned_dates,
+                confirmed_results,
+                min(counts.get(home_key, 0), counts.get(away_key, 0)),
+                MIN_TEAM_MATCHES,
+            )
+        if cursor > HISTORY_RESEARCH_WINDOW_DAYS:
+            logger.warning(
+                "Historique ESPN de 90 jours insuffisant pour %s et %s; "
+                "les prédictions nécessitant cet historique restent abstinentes",
+                home_team,
+                away_team,
+            )
+        return confirmed_results
+
+    def _research_football_history_if_needed(self) -> int:
+        """Complète l'historique du modèle avec des résultats ESPN confirmés."""
+        repository = getattr(self._processor, "_history_repository", None)
+        count_finished = getattr(repository, "get_finished_match_count", None)
+        process_finished = getattr(
+            self._processor, "process_finished_game_event", None
+        )
+        if not callable(count_finished) or not callable(process_finished):
+            return 0
+
+        from sports_prediction_model import MIN_TRAINING_SAMPLES
+
+        def finished_match_count() -> int:
+            count = count_finished(SPORT_FOOTBALL_ID)
+            if isinstance(count, bool) or not isinstance(count, int):
+                raise TypeError("Le compteur d'historique doit retourner un entier")
+            return count
+
+        try:
+            available_samples = finished_match_count()
+        except (OSError, sqlite3.Error, TypeError):
+            logger.exception("Impossible de compter l'historique football local")
+            return 0
+        if available_samples >= MIN_TRAINING_SAMPLES:
+            return 0
+
+        now_monotonic = time.monotonic()
+        if (
+            now_monotonic - self._history_research_last_run
+            < HISTORICAL_BACKFILL_INTERVAL_SEC
+        ):
+            return 0
+        self._history_research_last_run = now_monotonic
+
+        today = datetime.now(timezone.utc).date()
+        confirmed_results = 0
+        scanned_dates = 0
+        while (
+            scanned_dates < HISTORY_RESEARCH_DATES_PER_CYCLE
+            and self._history_research_cursor <= HISTORY_RESEARCH_WINDOW_DAYS
+        ):
+            match_date = today - timedelta(days=self._history_research_cursor)
+            self._history_research_cursor += 1
+            scanned_dates += 1
+            matches = self._fetch_historical_matches(
+                match_date.isoformat(), SPORT_FOOTBALL_ID
+            )
+            for match in matches:
+                if (
+                    match.get("status") != "FINISHED"
+                    or match.get("_score_confirmed") is not True
+                ):
+                    continue
+                try:
+                    process_finished(match)
+                    confirmed_results += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Résultat ESPN ignoré pour %s (%s)",
+                        match.get("game_id"),
+                        type(exc).__name__,
+                    )
+
+            try:
+                available_samples = finished_match_count()
+            except (OSError, sqlite3.Error, TypeError):
+                logger.exception("Impossible de recompter l'historique football")
+                return confirmed_results
+            if available_samples >= MIN_TRAINING_SAMPLES:
+                break
+
+        if scanned_dates:
+            logger.info(
+                "Recherche historique ESPN réelle: %d date(s), "
+                "%d résultat(s) confirmé(s), %d/%d matchs terminés disponibles",
+                scanned_dates,
+                confirmed_results,
+                available_samples,
+                MIN_TRAINING_SAMPLES,
+            )
+        if self._history_research_cursor > HISTORY_RESEARCH_WINDOW_DAYS:
+            logger.warning(
+                "Historique ESPN des 90 derniers jours épuisé; "
+                "les prédictions restent abstinentes tant que les données "
+                "réelles sont insuffisantes"
+            )
+        return confirmed_results
+
     def poll_once(self) -> int:
         """Un cycle de collecte ESPN. Retourne le nombre de matchs traités."""
         processed = 0
@@ -623,6 +944,11 @@ class ESPNCollector:
                         normalized.get("game_id"),
                     )
                     continue
+                if normalized.get("status") != "FINISHED":
+                    processed += self._research_team_history_if_needed(
+                        normalized,
+                        league_slug,
+                    )
                 total += 1
                 try:
                     if hasattr(self._processor, "process_game_event"):
@@ -797,6 +1123,8 @@ class ESPNCollector:
                                     normalized.get("game_id"),
                                     exc,
                                 )
+
+        processed += self._research_football_history_if_needed()
 
         logger.info(
             "ESPN: %d matchs collectés, %d traités, %d événements périmés ignorés",

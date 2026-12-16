@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
+import unicodedata
 from collections.abc import Iterable
 from typing import Any, Protocol
 
 
 class _SQLiteConnection(Protocol):
     def execute(
-        self, sql: str, parameters: Any = ...
+        self, sql: str, parameters: Any = ..., /
     ) -> sqlite3.Cursor: ...
 
 
@@ -146,3 +148,149 @@ def get_locked_team_logos(
         tuple(normalized_names),
     ).fetchall()
     return {row[0]: row[1] for row in rows}
+
+
+def _normalize_sport_slug(sport: Any) -> str:
+    raw = str(sport or "").strip().casefold()
+    if "basket" in raw or raw in {"3", "4"}:
+        return "basketball"
+    if "tennis" in raw or raw == "5":
+        return "tennis"
+    return "football"
+
+
+def normalize_logo_cache_key(team_name: Any, sport: Any = "football") -> str:
+    """Construit une clé canonique de cache pour une équipe et un sport."""
+    raw = str(team_name or "").strip()
+    if not raw:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", raw).casefold()
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    tokens = re.findall(r"[a-z0-9]+", stripped)
+    if not tokens:
+        return ""
+    return f"{_normalize_sport_slug(sport)}:{' '.join(tokens)}"
+
+
+def ensure_team_logo_url_cache(connection: _SQLiteConnection) -> None:
+    """Crée si nécessaire la table de cache persistant des URLs de logos."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS team_logo_url_cache (
+            cache_key TEXT PRIMARY KEY,
+            team_name TEXT NOT NULL,
+            sport TEXT NOT NULL DEFAULT 'football',
+            logo_url TEXT,
+            source TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+def get_cached_team_logo_entry(
+    connection: _SQLiteConnection, team_name: str, sport: str = "football"
+) -> dict[str, Any] | None:
+    """Retourne l'entrée en cache SQLite pour une équipe donnée, ou None."""
+    cache_key = normalize_logo_cache_key(team_name, sport)
+    if not cache_key:
+        return None
+    table_exists = connection.execute(
+        """
+        SELECT 1 FROM sqlite_master
+        WHERE type = 'table' AND name = 'team_logo_url_cache'
+        """
+    ).fetchone()
+    if table_exists is None:
+        return None
+    row = connection.execute(
+        """
+        SELECT logo_url, source, updated_at
+        FROM team_logo_url_cache
+        WHERE cache_key = ?
+        """,
+        (cache_key,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "logo_url": row[0],
+        "source": row[1],
+        "updated_at": row[2],
+    }
+
+
+def get_cached_team_logo_urls(
+    connection: _SQLiteConnection,
+    team_names: Iterable[str],
+    sport: str = "football",
+) -> dict[str, str]:
+    """Retourne les URLs de logos en cache pour une liste de noms d'équipes."""
+    table_exists = connection.execute(
+        """
+        SELECT 1 FROM sqlite_master
+        WHERE type = 'table' AND name = 'team_logo_url_cache'
+        """
+    ).fetchone()
+    if table_exists is None:
+        return {}
+
+    key_to_names: dict[str, list[str]] = {}
+    for value in team_names:
+        name = _normalize_team_name(value)
+        if not name:
+            continue
+        cache_key = normalize_logo_cache_key(name, sport)
+        if cache_key:
+            key_to_names.setdefault(cache_key, []).append(name)
+    if not key_to_names:
+        return {}
+
+    keys = sorted(key_to_names)
+    placeholders = ", ".join("?" for _ in keys)
+    rows = connection.execute(
+        f"""
+        SELECT cache_key, logo_url
+        FROM team_logo_url_cache
+        WHERE cache_key IN ({placeholders})
+          AND logo_url IS NOT NULL
+          AND TRIM(logo_url) != ''
+        """,
+        tuple(keys),
+    ).fetchall()
+    result: dict[str, str] = {}
+    for cache_key, logo_url in rows:
+        for original_name in key_to_names.get(cache_key, ()):
+            result[original_name] = str(logo_url)
+    return result
+
+
+def save_team_logo_url(
+    connection: _SQLiteConnection,
+    team_name: str,
+    logo_url: str | None,
+    *,
+    sport: str = "football",
+    source: str = "api",
+) -> None:
+    """Enregistre ou met à jour l'URL de logo résolue dans SQLite."""
+    normalized_name = _normalize_team_name(team_name)
+    sport_slug = _normalize_sport_slug(sport)
+    cache_key = normalize_logo_cache_key(normalized_name, sport_slug)
+    if not normalized_name or not cache_key:
+        return
+    ensure_team_logo_url_cache(connection)
+    cleaned_url = str(logo_url).strip() if isinstance(logo_url, str) and logo_url.strip() else None
+    connection.execute(
+        """
+        INSERT INTO team_logo_url_cache (cache_key, team_name, sport, logo_url, source, updated_at)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(cache_key) DO UPDATE SET
+            team_name = excluded.team_name,
+            sport = excluded.sport,
+            logo_url = excluded.logo_url,
+            source = excluded.source,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (cache_key, normalized_name, sport_slug, cleaned_url, str(source or "api")),
+    )

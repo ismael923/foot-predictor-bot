@@ -7,6 +7,7 @@ import math
 import sqlite3
 import threading
 import time
+import warnings
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from contextlib import closing
@@ -17,6 +18,7 @@ from typing import Any
 
 import joblib
 import numpy as np
+from sklearn import __version__ as sklearn_version
 from sklearn.ensemble import ExtraTreesClassifier
 from sklearn.metrics import log_loss
 
@@ -46,6 +48,119 @@ _ELO_HOME_ADVANTAGE = 60.0
 _ELO_K_FACTOR = 20.0
 _ELO_SCALE = 400.0
 _MIN_HISTORY = 1
+MIN_TRAINING_SAMPLES = 100
+_FEATURE_CACHE_LOCK = threading.Lock()
+_FEATURE_SNAPSHOT_CACHE: dict[
+    str, tuple[tuple[int, int, int, int], dict[str, Any]]
+] = {}
+_MAX_CACHED_DATABASES = 4
+
+
+def _db_file_signature(db_path: Path) -> tuple[int, int, int, int]:
+    """Retourne (mtime_ns, size, wal_mtime_ns, wal_size) pour invalider le cache."""
+    db_stat = db_path.stat()
+    wal_path = Path(f"{db_path}-wal")
+    try:
+        wal_stat = wal_path.stat()
+        wal_sig = (wal_stat.st_mtime_ns, wal_stat.st_size)
+    except OSError:
+        wal_sig = (0, 0)
+    return (db_stat.st_mtime_ns, db_stat.st_size, wal_sig[0], wal_sig[1])
+
+
+def _load_history_snapshot(db_path: Path) -> dict[str, Any]:
+    """Charge et met en cache l'historique football + l'état Elo complet."""
+    resolved = db_path.resolve()
+    cache_key = str(resolved)
+    signature = _db_file_signature(resolved)
+    with _FEATURE_CACHE_LOCK:
+        cached = _FEATURE_SNAPSHOT_CACHE.get(cache_key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+
+    database_uri = f"{resolved.as_uri()}?mode=ro"
+    with closing(sqlite3.connect(database_uri, uri=True, timeout=10)) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            """
+            SELECT game_id, team1, team2, start_ts, final_score1, final_score2
+            FROM matches_history
+            WHERE sport_id = 1
+              AND status = 'FINISHED'
+              AND final_score1 IS NOT NULL
+              AND final_score2 IS NOT NULL
+              AND start_ts IS NOT NULL
+            ORDER BY start_ts ASC, updated_at ASC, game_id ASC
+            """
+        ).fetchall()
+
+    parsed_rows: list[tuple[str, str, str, float, int, int]] = []
+    team_history: defaultdict[str, deque[tuple[int, int, int, int]]] = defaultdict(
+        lambda: deque(maxlen=10)
+    )
+    elo: defaultdict[str, float] = defaultdict(lambda: _ELO_INITIAL)
+    h2h: defaultdict[tuple[str, str], list[int]] = defaultdict(list)
+    game_ids: set[str] = set()
+    max_start_ts = -1.0
+
+    for row in rows:
+        row_home = normalize_team_name(str(row["team1"] or ""))
+        row_away = normalize_team_name(str(row["team2"] or ""))
+        row_start = _finite_number(row["start_ts"])
+        if not row_home or not row_away or row_home == row_away or row_start is None:
+            continue
+        row_game_id = str(row["game_id"])
+        home_goals = int(row["final_score1"])
+        away_goals = int(row["final_score2"])
+        parsed_rows.append(
+            (row_game_id, row_home, row_away, row_start, home_goals, away_goals)
+        )
+        game_ids.add(row_game_id)
+        if row_start > max_start_ts:
+            max_start_ts = row_start
+
+        home_result = (
+            1 if home_goals > away_goals else 0 if home_goals == away_goals else 2
+        )
+        away_result = (
+            1 if away_goals > home_goals else 0 if away_goals == home_goals else 2
+        )
+        team_history[row_home].append(
+            (home_result, home_goals, away_goals, int(row_start))
+        )
+        team_history[row_away].append(
+            (away_result, away_goals, home_goals, int(row_start))
+        )
+        h2h[(row_home, row_away)].append(home_result)
+        h2h[(row_away, row_home)].append(away_result)
+        expected_home = 1 / (
+            1
+            + 10
+            ** (
+                -(elo[row_home] + _ELO_HOME_ADVANTAGE - elo[row_away])
+                / _ELO_SCALE
+            )
+        )
+        actual_home = (
+            1.0 if home_goals > away_goals else 0.5 if home_goals == away_goals else 0.0
+        )
+        change = _ELO_K_FACTOR * (actual_home - expected_home)
+        elo[row_home] += change
+        elo[row_away] -= change
+
+    snapshot = {
+        "rows": parsed_rows,
+        "game_ids": frozenset(game_ids),
+        "max_start_ts": max_start_ts,
+        "team_history": {team: tuple(items) for team, items in team_history.items()},
+        "elo": dict(elo),
+        "h2h": {pair: tuple(items) for pair, items in h2h.items()},
+    }
+    with _FEATURE_CACHE_LOCK:
+        if len(_FEATURE_SNAPSHOT_CACHE) >= _MAX_CACHED_DATABASES:
+            _FEATURE_SNAPSHOT_CACHE.pop(next(iter(_FEATURE_SNAPSHOT_CACHE)))
+        _FEATURE_SNAPSHOT_CACHE[cache_key] = (signature, snapshot)
+    return snapshot
 
 
 @dataclass(frozen=True)
@@ -237,7 +352,7 @@ def _build_training_rows(db_path: Path) -> tuple[np.ndarray, np.ndarray, list[st
         elo[home] += change
         elo[away] -= change
 
-    if len(feature_rows) < 100:
+    if len(feature_rows) < MIN_TRAINING_SAMPLES:
         raise RuntimeError(
             f"Historique insuffisant pour entraîner le modèle : {len(feature_rows)} lignes"
         )
@@ -323,6 +438,7 @@ def train_sports_prediction_model(
             "classes": [0, 1, 2],
             "trained_at": datetime.now(timezone.utc).isoformat(),
             "source_db": str(db),
+            "sklearn_version": sklearn_version,
             "training_game_ids": game_ids[:split],
             "validation_game_ids": game_ids[split:],
             "metrics": metrics,
@@ -338,6 +454,7 @@ def train_sports_prediction_model(
                 "classes": {"0": "home", "1": "draw", "2": "away"},
                 "feature_names": list(FEATURE_NAMES),
                 "source_db": str(db),
+                "sklearn_version": sklearn_version,
                 "samples": len(features),
                 "train_samples": split,
                 "validation_samples": len(features) - split,
@@ -379,7 +496,25 @@ class SportsPredictionModel:
         self._auto_thread: threading.Thread | None = None
 
     def load(self) -> None:
-        payload = joblib.load(self.model_path)
+        with warnings.catch_warnings(record=True) as load_warnings:
+            warnings.simplefilter("always")
+            payload = joblib.load(self.model_path)
+        version_warnings = [
+            warning
+            for warning in load_warnings
+            if warning.category.__name__ == "InconsistentVersionWarning"
+        ]
+        for warning in load_warnings:
+            if warning.category.__name__ != "InconsistentVersionWarning":
+                warnings.warn(warning.message, warning.category, stacklevel=2)
+        if version_warnings:
+            versions = sorted(
+                {str(warning.message) for warning in version_warnings}
+            )
+            raise ValueError(
+                "Artefact sportif incompatible avec scikit-learn installé : "
+                + "; ".join(versions)
+            )
         if not isinstance(payload, Mapping):
             raise ValueError("Artefact du modèle sportif invalide")
         model = payload.get("model")
@@ -391,7 +526,12 @@ class SportsPredictionModel:
         self._model = model
         self._metadata = {
             key: payload[key]
-            for key in ("trained_at", "metrics", "source_db")
+            for key in (
+                "trained_at",
+                "metrics",
+                "source_db",
+                "sklearn_version",
+            )
             if key in payload
         }
 
@@ -490,69 +630,67 @@ def build_prediction_features(
     if not home or not away or home == away:
         raise ValueError("Les équipes doivent être distinctes")
 
-    database_uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
-    team_history: defaultdict[str, deque[tuple[int, int, int, int]]] = defaultdict(
-        lambda: deque(maxlen=10)
-    )
-    elo: defaultdict[str, float] = defaultdict(lambda: _ELO_INITIAL)
-    h2h: defaultdict[tuple[str, str], list[int]] = defaultdict(list)
-    with closing(sqlite3.connect(database_uri, uri=True, timeout=10)) as connection:
-        connection.row_factory = sqlite3.Row
-        rows = connection.execute(
-            """
-            SELECT game_id, team1, team2, start_ts, final_score1, final_score2
-            FROM matches_history
-            WHERE sport_id = 1
-              AND status = 'FINISHED'
-              AND final_score1 IS NOT NULL
-              AND final_score2 IS NOT NULL
-              AND start_ts IS NOT NULL
-              AND start_ts < ?
-              AND game_id <> ?
-            ORDER BY start_ts ASC, updated_at ASC, game_id ASC
-            """,
-            (cutoff, str(game_id)),
-        ).fetchall()
-
-    for row in rows:
-        row_home = normalize_team_name(str(row["team1"] or ""))
-        row_away = normalize_team_name(str(row["team2"] or ""))
-        row_start = _finite_number(row["start_ts"])
-        if not row_home or not row_away or row_home == row_away or row_start is None:
-            continue
-        home_goals = int(row["final_score1"])
-        away_goals = int(row["final_score2"])
-        home_result = (
-            1 if home_goals > away_goals else 0 if home_goals == away_goals else 2
+    snapshot = _load_history_snapshot(Path(db_path).expanduser())
+    target_game_id = str(game_id)
+    if cutoff > snapshot["max_start_ts"] and target_game_id not in snapshot["game_ids"]:
+        home_history = list(snapshot["team_history"].get(home, ()))
+        away_history = list(snapshot["team_history"].get(away, ()))
+        home_elo = snapshot["elo"].get(home, _ELO_INITIAL)
+        away_elo = snapshot["elo"].get(away, _ELO_INITIAL)
+        h2h_results = list(snapshot["h2h"].get((home, away), ()))
+    else:
+        team_history: defaultdict[str, deque[tuple[int, int, int, int]]] = defaultdict(
+            lambda: deque(maxlen=10)
         )
-        away_result = (
-            1 if away_goals > home_goals else 0 if away_goals == home_goals else 2
-        )
-        team_history[row_home].append(
-            (home_result, home_goals, away_goals, int(row_start))
-        )
-        team_history[row_away].append(
-            (away_result, away_goals, home_goals, int(row_start))
-        )
-        h2h[(row_home, row_away)].append(home_result)
-        h2h[(row_away, row_home)].append(away_result)
-        expected_home = 1 / (
-            1
-            + 10
-            ** (
-                -(elo[row_home] + _ELO_HOME_ADVANTAGE - elo[row_away])
-                / _ELO_SCALE
+        elo: defaultdict[str, float] = defaultdict(lambda: _ELO_INITIAL)
+        h2h: defaultdict[tuple[str, str], list[int]] = defaultdict(list)
+        for (
+            row_game_id,
+            row_home,
+            row_away,
+            row_start,
+            home_goals,
+            away_goals,
+        ) in snapshot["rows"]:
+            if row_start >= cutoff:
+                break
+            if row_game_id == target_game_id:
+                continue
+            home_result = (
+                1 if home_goals > away_goals else 0 if home_goals == away_goals else 2
             )
-        )
-        actual_home = (
-            1.0 if home_goals > away_goals else 0.5 if home_goals == away_goals else 0.0
-        )
-        change = _ELO_K_FACTOR * (actual_home - expected_home)
-        elo[row_home] += change
-        elo[row_away] -= change
+            away_result = (
+                1 if away_goals > home_goals else 0 if away_goals == home_goals else 2
+            )
+            team_history[row_home].append(
+                (home_result, home_goals, away_goals, int(row_start))
+            )
+            team_history[row_away].append(
+                (away_result, away_goals, home_goals, int(row_start))
+            )
+            h2h[(row_home, row_away)].append(home_result)
+            h2h[(row_away, row_home)].append(away_result)
+            expected_home = 1 / (
+                1
+                + 10
+                ** (
+                    -(elo[row_home] + _ELO_HOME_ADVANTAGE - elo[row_away])
+                    / _ELO_SCALE
+                )
+            )
+            actual_home = (
+                1.0 if home_goals > away_goals else 0.5 if home_goals == away_goals else 0.0
+            )
+            change = _ELO_K_FACTOR * (actual_home - expected_home)
+            elo[row_home] += change
+            elo[row_away] -= change
 
-    home_history = list(team_history[home])
-    away_history = list(team_history[away])
+        home_history = list(team_history[home])
+        away_history = list(team_history[away])
+        home_elo = elo[home]
+        away_elo = elo[away]
+        h2h_results = h2h[(home, away)]
+
     if len(home_history) < _MIN_HISTORY or len(away_history) < _MIN_HISTORY:
         return {
             "status": "insufficient_history",
@@ -566,9 +704,8 @@ def build_prediction_features(
 
     home_5 = home_history[-5:]
     away_5 = away_history[-5:]
-    h2h_results = h2h[(home, away)]
     features = [
-        elo[home] + _ELO_HOME_ADVANTAGE - elo[away],
+        home_elo + _ELO_HOME_ADVANTAGE - away_elo,
         _mean([float(item[1]) for item in home_5], 1.4),
         _mean([float(item[2]) for item in home_5], 1.4),
         _mean([float(item[1]) for item in away_5], 1.4),

@@ -53,10 +53,15 @@ def _detect_sport_id(match: Mapping[str, Any]) -> int:
         raw = match["sport"].get("id")
     try:
         if raw is not None:
-            return int(raw)
+            sport_id = int(raw)
+            if sport_id == 3:
+                return 4
+            return sport_id
     except (TypeError, ValueError):
         pass
     gid = str(match.get("game_id") or match.get("gameId") or match.get("id") or "")
+    if gid.startswith("espn_3_"):
+        return 4
     if gid.startswith("espn_4_"):
         return 4
     if gid.startswith("espn_5_"):
@@ -346,8 +351,10 @@ class MultiSportContextEnricher:
                                 else None
                             )
                             try:
+                                if elapsed is None or isinstance(elapsed, bool):
+                                    raise ValueError("Temps écoulé absent ou invalide")
                                 elapsed_minute = int(elapsed)
-                            except (TypeError, ValueError):
+                            except (OverflowError, TypeError, ValueError):
                                 elapsed_minute = None
                             event_type = str(item.get("type") or "").casefold()
                             detail = str(item.get("detail") or "").casefold()
@@ -399,7 +406,7 @@ class MultiSportContextEnricher:
                             }
                         )
                 statistics_verified = {"corners": False, "fouls": False}
-                fixture_statistics = {
+                fixture_statistics: dict[str, dict[str, int | None]] = {
                     "corners": {"team1": None, "team2": None},
                     "fouls": {"team1": None, "team2": None},
                 }
@@ -694,7 +701,14 @@ class MultiSportContextEnricher:
                     or group.get("abbreviation")
                     or ""
                 ).casefold()
-                if "goal" not in category and "buteur" not in category:
+                if not any(
+                    term in category
+                    for term in (
+                        "goal", "buteur", "point", "rebound",
+                        "assist", "ace", "break", "serve",
+                        "winner", "vainqueur",
+                    )
+                ):
                     continue
                 team = group.get("team")
                 team_name = str(
@@ -725,6 +739,7 @@ class MultiSportContextEnricher:
                             {
                                 "name": name,
                                 "goals": value,
+                                "metric": category,
                                 "source": "ESPN",
                             }
                         )
@@ -1310,7 +1325,10 @@ def format_telegram_context_lines(
             if isinstance(rt1, Mapping) and isinstance(rt2, Mapping):
                 g1, g2 = rt1.get("goals"), rt2.get("goals")
                 if g1 is not None and g2 is not None:
-                    items.append(f"• Moy. buts récents : {escape(team1)} {g1} | {escape(team2)} {g2}")
+                    unit = "points" if sport_id == 4 else "jeux" if sport_id == 5 else "buts"
+                    items.append(
+                        f"• Moy. {unit} récents : {escape(team1)} {g1} | {escape(team2)} {g2}"
+                    )
                 y1, y2 = rt1.get("yellow_cards"), rt2.get("yellow_cards")
                 if y1 is not None and y2 is not None:
                     items.append(f"• Cartons jaunes/match : {y1} vs {y2}")

@@ -165,9 +165,14 @@ def _extract_over_under_25_odds(
         for group in event_groups:
             if not isinstance(group, Mapping):
                 continue
+            raw_group_id = group.get("groupId")
+            if isinstance(raw_group_id, bool) or not isinstance(
+                raw_group_id, (int, float, str)
+            ):
+                continue
             try:
-                group_id = int(group.get("groupId"))
-            except (TypeError, ValueError):
+                group_id = int(raw_group_id)
+            except (OverflowError, TypeError, ValueError):
                 continue
             if group_id != 17:
                 continue
@@ -215,9 +220,31 @@ def _entity_name(value: Any, fallback: str) -> str:
     return str(value).strip() if value else fallback
 
 
-def load_match_from_json(path: str) -> dict[str, Any]:
+def load_match_from_json(path: str) -> Any:
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def _normalize_match_records(value: Any, source: str) -> list[dict[str, Any]]:
+    if isinstance(value, Mapping):
+        candidates = [value]
+    elif isinstance(value, list):
+        candidates = value
+    else:
+        logger.error("%s doit contenir un objet match ou une liste de matchs", source)
+        return []
+
+    matches: list[dict[str, Any]] = []
+    for index, candidate in enumerate(candidates, 1):
+        if not isinstance(candidate, Mapping):
+            logger.warning(
+                "Entrée %d ignorée dans %s : un objet JSON était attendu",
+                index,
+                source,
+            )
+            continue
+        matches.append({str(key): item for key, item in candidate.items()})
+    return matches
 
 
 def analyze_single_match(
@@ -363,16 +390,19 @@ def lancer(
     matches: list[dict[str, Any]] = []
 
     if args.match:
-        matches = [load_match_from_json(args.match)]
+        matches = _normalize_match_records(
+            load_match_from_json(args.match), args.match
+        )
     elif args.list:
-        loaded = load_match_from_json(args.list)
-        matches = loaded if isinstance(loaded, list) else [loaded]
+        matches = _normalize_match_records(
+            load_match_from_json(args.list), args.list
+        )
     else:
         try:
-            saved = json.loads(
+            saved: Any = json.loads(
                 Path(FICHIER_PRONOS).read_text(encoding="utf-8")
             )
-            matches = saved if isinstance(saved, list) else []
+            matches = _normalize_match_records(saved, FICHIER_PRONOS)
         except (OSError, ValueError):
             matches = []
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import warnings
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any
 import joblib
 import numpy as np
 import pandas
+from sklearn import __version__ as sklearn_version
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -59,20 +61,44 @@ class FootballOUModel:
         import joblib
         import pandas
 
-        loaded = joblib.load(self.model_path)
+        with warnings.catch_warnings(record=True) as load_warnings:
+            warnings.simplefilter("always")
+            loaded = joblib.load(self.model_path)
+        version_warnings = [
+            warning
+            for warning in load_warnings
+            if warning.category.__name__ == "InconsistentVersionWarning"
+        ]
+        for warning in load_warnings:
+            if warning.category.__name__ != "InconsistentVersionWarning":
+                warnings.warn(warning.message, warning.category, stacklevel=2)
+        if version_warnings:
+            versions = sorted(
+                {
+                    str(warning.message)
+                    for warning in version_warnings
+                }
+            )
+            raise ValueError(
+                "Artefact O/U incompatible avec scikit-learn installé : "
+                + "; ".join(versions)
+            )
         if isinstance(loaded, dict) and isinstance(loaded.get("model"), object):
             model = loaded["model"]
             feature_names = loaded.get("feature_names")
         else:
             model = loaded
             feature_names = getattr(model, "feature_names_in_", None)
-        if hasattr(model, "get_params"):
-            for estimator in model.get_params(deep=True).values():
-                if (
-                    isinstance(estimator, LogisticRegression)
-                    and "multi_class" not in estimator.__dict__
-                ):
-                    estimator.multi_class = "auto"
+        estimators = (
+            [step for _, step in model.steps]
+            if isinstance(model, Pipeline)
+            else [model]
+        )
+        for estimator in estimators:
+            if isinstance(estimator, LogisticRegression) and not hasattr(
+                estimator, "multi_class"
+            ):
+                setattr(estimator, "multi_class", "auto")
         if feature_names is None or tuple(map(str, feature_names)) != MODEL_FEATURES:
             raise ValueError(
                 "model_ou.joblib n'attend pas les huit variables O/U prévues"
@@ -298,6 +324,7 @@ def train_football_ou_model(
         "train_samples": split,
         "validation_samples": len(feature_rows) - split,
         "validation_accuracy": accuracy,
+        "sklearn_version": sklearn_version,
         "trained_at": datetime.now(timezone.utc).isoformat(),
         "source_db": str(history_path),
     }

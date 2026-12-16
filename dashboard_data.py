@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import time
+from datetime import datetime, timezone
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -18,20 +20,30 @@ except ImportError:
     curl_requests = None
 
 from domain_models import SUPPORTED_MATCH_TOTAL_LINES
-from team_logo_registry import get_locked_team_logos
+from team_logo_registry import get_cached_team_logo_urls, get_locked_team_logos
+from team_logo_service import build_team_logo_api_path, build_xbet_logo_url
 
 try:
     from src.config import (
         HISTORY_DB_PATH as _CFG_HISTORY_DB_PATH,
         OLLAMA_BASE_URL as _CFG_OLLAMA_BASE_URL,
         OLLAMA_MODEL as _CFG_OLLAMA_MODEL,
+        OLLAMA_SECOND_MODEL as _CFG_OLLAMA_SECOND_MODEL,
+        TELEGRAM_BOT_TOKEN as _CFG_TELEGRAM_BOT_TOKEN,
+        TELEGRAM_CHAT_ID as _CFG_TELEGRAM_CHAT_ID,
     )
 except ImportError:
     _CFG_HISTORY_DB_PATH = str(Path(__file__).with_name("football_history.db"))
     _CFG_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
     _CFG_OLLAMA_MODEL = "qwen3:0.6b"
+    _CFG_OLLAMA_SECOND_MODEL = "qwen3:1.7b"
+    _CFG_TELEGRAM_BOT_TOKEN = ""
+    _CFG_TELEGRAM_CHAT_ID = ""
 
 DB_PATH = Path(_CFG_HISTORY_DB_PATH)
+_API_HEALTH_CACHE: dict[str, Any] | None = None
+_API_HEALTH_CACHE_AT: float = 0.0
+API_HEALTH_CACHE_SECONDS = 60.0
 
 
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
@@ -84,28 +96,61 @@ def get_db_connection(db_path: Path | None = None) -> sqlite3.Connection:
 def _apply_locked_team_logos(
     conn: sqlite3.Connection, predictions: list[dict[str, Any]]
 ) -> None:
-    if "team_logo_registry" not in {
+    if not predictions:
+        return
+    tables = {
         r[0]
         for r in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
         ).fetchall()
-    }:
-        return
+    }
     team_names = {
         str(prediction[team_field]).strip()
         for prediction in predictions
         for team_field in ("team1", "team2")
         if prediction.get(team_field)
     }
-    locked_logos = get_locked_team_logos(conn, team_names)
+    locked_logos = (
+        get_locked_team_logos(conn, team_names)
+        if "team_logo_registry" in tables
+        else {}
+    )
+    cached_urls_by_sport: dict[str, dict[str, str]] = {}
+    if "team_logo_url_cache" in tables and team_names:
+        for sport_slug in ("football", "basketball", "tennis"):
+            cached_urls_by_sport[sport_slug] = get_cached_team_logo_urls(
+                conn, team_names, sport=sport_slug
+            )
+
     for prediction in predictions:
-        for team_field, logo_field in (
-            ("team1", "team1_logo_id"),
-            ("team2", "team2_logo_id"),
+        _, sport_name, _ = _sport_meta(
+            prediction.get("game_id"),
+            prediction.get("sport_id"),
+            prediction.get("sport_name"),
+        )
+        sport_slug = sport_name.casefold()
+        cached_urls = cached_urls_by_sport.get(sport_slug, {})
+        for team_field, logo_field, url_field, api_field in (
+            ("team1", "team1_logo_id", "team1_logo_url", "team1_logo_api"),
+            ("team2", "team2_logo_id", "team2_logo_url", "team2_logo_api"),
         ):
             team_name = str(prediction.get(team_field) or "").strip()
             if team_name in locked_logos:
                 prediction[logo_field] = locked_logos[team_name]
+            if not prediction.get(url_field):
+                if team_name in cached_urls:
+                    prediction[url_field] = cached_urls[team_name]
+                elif prediction.get(logo_field):
+                    prediction[url_field] = build_xbet_logo_url(
+                        prediction.get(logo_field)
+                    )
+            if team_name:
+                prediction[api_field] = build_team_logo_api_path(
+                    team_name,
+                    sport=sport_slug,
+                    logo_id=prediction.get(logo_field),
+                    logo_url=prediction.get(url_field),
+                )
 
 
 def _enrich_prediction_meta(
@@ -177,6 +222,7 @@ def get_latest_prediction(db_path: Path | None = None) -> dict[str, Any] | None:
         has_sport_id = "sport_id" in mh_cols
         has_sport_name = "sport_name" in mh_cols
         has_source = "source" in mh_cols
+        has_league_name = "league_name" in mh_cols
         has_start_ts = "start_ts" in mh_cols
         has_logo_urls = "team1_logo_url" in mh_cols and "team2_logo_url" in mh_cols
         extra_cols = []
@@ -188,6 +234,8 @@ def get_latest_prediction(db_path: Path | None = None) -> dict[str, Any] | None:
             extra_cols.append("mh.sport_name")
         if has_source:
             extra_cols.append("mh.source")
+        if has_league_name:
+            extra_cols.append("mh.league_name")
         if has_logo_urls:
             extra_cols.extend(["mh.team1_logo_url", "mh.team2_logo_url"])
         extra_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
@@ -232,17 +280,29 @@ def get_predictions_history(
         has_sport_id = "sport_id" in mh_cols
         has_sport_name = "sport_name" in mh_cols
         has_source = "source" in mh_cols
+        has_league_name = "league_name" in mh_cols
         has_start_ts = "start_ts" in mh_cols
+        has_live_scores = {"current_score1", "current_score2"}.issubset(mh_cols)
+        has_live_clock = "current_time_sec" in mh_cols
+        has_live_status_line = "current_status_line" in mh_cols
         has_logo_urls = "team1_logo_url" in mh_cols and "team2_logo_url" in mh_cols
         extra_cols = []
         if has_start_ts:
             extra_cols.append("mh.start_ts")
+        if has_live_scores:
+            extra_cols.extend(["mh.current_score1", "mh.current_score2"])
+        if has_live_clock:
+            extra_cols.append("mh.current_time_sec")
+        if has_live_status_line:
+            extra_cols.append("mh.current_status_line")
         if has_sport_id:
             extra_cols.append("mh.sport_id")
         if has_sport_name:
             extra_cols.append("mh.sport_name")
         if has_source:
             extra_cols.append("mh.source")
+        if has_league_name:
+            extra_cols.append("mh.league_name")
         if has_logo_urls:
             extra_cols.extend(["mh.team1_logo_url", "mh.team2_logo_url"])
         extra_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
@@ -276,9 +336,14 @@ def get_predictions_history(
                 and prediction.get("prediction_status") == "PENDING"
             ):
                 start_ts = prediction.get("start_ts")
-                has_current_score = (
-                    prediction.get("m_score1") is not None
-                    or prediction.get("m_score2") is not None
+                has_current_score = any(
+                    prediction.get(score_field) is not None
+                    for score_field in (
+                        "current_score1",
+                        "current_score2",
+                        "m_score1",
+                        "m_score2",
+                    )
                 )
                 if (
                     isinstance(start_ts, (int, float))
@@ -308,12 +373,19 @@ def get_live_feed(
         has_sport_id = "sport_id" in mh_cols
         has_sport_name = "sport_name" in mh_cols
         has_source = "source" in mh_cols
+        has_league_name = "league_name" in mh_cols
         has_start_ts = "start_ts" in mh_cols
         has_final_scores = {"final_score1", "final_score2"}.issubset(mh_cols)
+        has_live_clock = "current_time_sec" in mh_cols
+        has_live_status_line = "current_status_line" in mh_cols
         has_logo_urls = "team1_logo_url" in mh_cols and "team2_logo_url" in mh_cols
         extra_cols = []
         if has_start_ts:
             extra_cols.append("start_ts")
+        if has_live_clock:
+            extra_cols.append("current_time_sec")
+        if has_live_status_line:
+            extra_cols.append("current_status_line")
         if has_final_scores:
             extra_cols.extend(["final_score1", "final_score2"])
         if has_sport_id:
@@ -322,6 +394,8 @@ def get_live_feed(
             extra_cols.append("sport_name")
         if has_source:
             extra_cols.append("source")
+        if has_league_name:
+            extra_cols.append("league_name")
         if has_logo_urls:
             extra_cols.extend(["team1_logo_url", "team2_logo_url"])
         extra_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
@@ -395,6 +469,19 @@ def get_live_feed(
                     match.get("game_id"),
                     match.get("source") if has_source else None,
                 )
+                raw_start_ts = match.get("start_ts")
+                if not isinstance(raw_start_ts, bool):
+                    try:
+                        start_ts = float(raw_start_ts)
+                        if math.isfinite(start_ts) and start_ts > 0:
+                            if start_ts > 100_000_000_000:
+                                start_ts /= 1000
+                            match["start_time"] = datetime.fromtimestamp(
+                                start_ts,
+                                tz=timezone.utc,
+                            ).isoformat().replace("+00:00", "Z")
+                    except (TypeError, ValueError, OverflowError, OSError):
+                        pass
 
             supported_foot_lines = set(SUPPORTED_MATCH_TOTAL_LINES)
             for row in market_rows:
@@ -539,6 +626,7 @@ def get_finished_matches(
             "sport_id",
             "sport_name",
             "source",
+            "league_name",
             "updated_at",
         )
         select_columns = ", ".join(
@@ -607,6 +695,8 @@ def get_ai_analyses_history(
         has_sport_id = "sport_id" in mh_cols
         has_sport_name = "sport_name" in mh_cols
         has_source = "source" in mh_cols
+        has_logo_ids = {"team1_logo_id", "team2_logo_id"}.issubset(mh_cols)
+        has_logo_urls = {"team1_logo_url", "team2_logo_url"}.issubset(mh_cols)
         extra_cols = []
         if has_sport_id:
             extra_cols.append("mh.sport_id")
@@ -614,6 +704,10 @@ def get_ai_analyses_history(
             extra_cols.append("mh.sport_name")
         if has_source:
             extra_cols.append("mh.source")
+        if has_logo_ids:
+            extra_cols.extend(["mh.team1_logo_id", "mh.team2_logo_id"])
+        if has_logo_urls:
+            extra_cols.extend(["mh.team1_logo_url", "mh.team2_logo_url"])
         extra_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
 
         rows = conn.execute(
@@ -645,11 +739,15 @@ def get_ai_analyses_history(
             ai_diagnostics: list[dict[str, Any]] = []
             context_lines: list[str] = []
             abstention_motif = None
+            odds_source = None
             raw_json = item.pop("review_json", None)
             if isinstance(raw_json, str) and raw_json.strip():
                 try:
                     parsed = json.loads(raw_json)
                     if isinstance(parsed, dict):
+                        source_value = parsed.get("odds_source")
+                        if isinstance(source_value, str) and source_value.strip():
+                            odds_source = source_value.strip()
                         saved_context_lines = parsed.get("dashboard_context_lines")
                         if isinstance(saved_context_lines, list):
                             context_lines = [
@@ -694,6 +792,10 @@ def get_ai_analyses_history(
                     "game_id": item.get("game_id"),
                     "team1": item.get("team1") or "Équipe 1",
                     "team2": item.get("team2") or "Équipe 2",
+                    "team1_logo_id": item.get("team1_logo_id"),
+                    "team2_logo_id": item.get("team2_logo_id"),
+                    "team1_logo_url": item.get("team1_logo_url"),
+                    "team2_logo_url": item.get("team2_logo_url"),
                     "match_number": item.get("match_number"),
                     "phase": item.get("phase") or "PRE-MATCH",
                     "approved": bool(item.get("approved")),
@@ -705,6 +807,7 @@ def get_ai_analyses_history(
                     "motif_abstention": abstention_motif,
                     "context_lines": context_lines,
                     "selection_source": selection_source,
+                    "odds_source": odds_source,
                     "ai_diagnostics": ai_diagnostics,
                     "sport_id": sid,
                     "sport_name": sname,
@@ -716,51 +819,69 @@ def get_ai_analyses_history(
                     "updated_at": item.get("updated_at"),
                 }
             )
+        _apply_locked_team_logos(conn, results)
         return results
 
 
 def get_api_health_status(db_path: Path | None = None) -> dict[str, Any]:
     """Retourne l'état réel de connexion des APIs du bot (sans exposer les clés)."""
-    ollama_status = "standby"
+    global _API_HEALTH_CACHE, _API_HEALTH_CACHE_AT
+    now = time.monotonic()
+    if (
+        _API_HEALTH_CACHE is not None
+        and now - _API_HEALTH_CACHE_AT < API_HEALTH_CACHE_SECONDS
+    ):
+        return dict(_API_HEALTH_CACHE)
+
+    ollama_models: set[str] = set()
+    ollama_reachable = False
     try:
         request = Request(
-            f"{_CFG_OLLAMA_BASE_URL.rstrip('/')}/api/chat",
-            data=json.dumps(
-                {
-                    "model": _CFG_OLLAMA_MODEL,
-                    "stream": False,
-                    "think": False,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": "Réponds uniquement par OK.",
-                        }
-                    ],
-                    "options": {"num_predict": 2},
-                },
-                ensure_ascii=False,
-            ).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+            f"{_CFG_OLLAMA_BASE_URL.rstrip('/')}/api/tags",
         )
         opener = build_opener(ProxyHandler({}))
-        with opener.open(request, timeout=60) as response:
-            chat = json.loads(response.read().decode("utf-8"))
-        message = chat.get("message") if isinstance(chat, dict) else None
-        ollama_status = (
-            "connected"
-            if isinstance(message, dict)
-            and isinstance(message.get("content"), str)
-            and message["content"].strip()
-            else "error"
+        with opener.open(request, timeout=5) as response:
+            tags = json.loads(response.read().decode("utf-8"))
+        ollama_reachable = isinstance(tags, dict) and isinstance(
+            tags.get("models"), list
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, URLError):
-        ollama_status = "standby"
+        ollama_reachable = False
+
+    if ollama_reachable:
+        try:
+            opener = build_opener(ProxyHandler({}))
+            ps_request = Request(
+                f"{_CFG_OLLAMA_BASE_URL.rstrip('/')}/api/ps",
+            )
+            with opener.open(ps_request, timeout=5) as ps_response:
+                ps_payload = json.loads(ps_response.read().decode("utf-8"))
+            raw_models = ps_payload.get("models") if isinstance(ps_payload, dict) else None
+            if isinstance(raw_models, list):
+                ollama_models = {
+                    str(model_name)
+                    for item in raw_models
+                    if isinstance(item, dict)
+                    and isinstance(
+                        model_name := item.get("name", item.get("model")),
+                        str,
+                    )
+                }
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, URLError):
+            ollama_models = set()
+
+    def ollama_status(model: str) -> str:
+        if not ollama_reachable:
+            return "standby"
+        if not ollama_models:
+            return "missing"
+        return "configured" if model in ollama_models else "missing"
+
     ai_providers = {
         "ollama": {
             "id": "ollama",
-            "name": "Ollama local",
-            "status": ollama_status,
+            "name": "Ollama principal",
+            "status": ollama_status(_CFG_OLLAMA_MODEL),
             "detail": _CFG_OLLAMA_MODEL,
         }
     }
@@ -786,17 +907,18 @@ def get_api_health_status(db_path: Path | None = None) -> dict[str, Any]:
         else:
             import requests
 
-            espn_response = requests.get(
-                espn_url,
-                params={
-                    "dates": time.strftime("%Y%m%d", time.gmtime()),
-                    "region": "us",
-                    "lang": "en",
-                    "limit": 1000,
-                },
-                timeout=15,
-                proxies={"http": None, "https": None},
-            )
+            with requests.Session() as session:
+                session.trust_env = False
+                espn_response = session.get(
+                    espn_url,
+                    params={
+                        "dates": time.strftime("%Y%m%d", time.gmtime()),
+                        "region": "us",
+                        "lang": "en",
+                        "limit": 1000,
+                    },
+                    timeout=15,
+                )
         espn_status = "connected" if espn_response.status_code == 200 else "error"
     except Exception:
         espn_status = "standby"
@@ -844,7 +966,7 @@ def get_api_health_status(db_path: Path | None = None) -> dict[str, Any]:
         configured_providers = {
             provider_id
             for provider_id, provider in ai_providers.items()
-            if provider["status"] != "missing"
+            if provider["status"] in {"configured", "connected"}
         }
         if "ai_analysis_history" in tables and configured_providers:
             recent_analyses = conn.execute(
@@ -887,17 +1009,38 @@ def get_api_health_status(db_path: Path | None = None) -> dict[str, Any]:
                         ai_providers[provider_id]["status"] = "rate_limited"
                     elif status in ("erreur", "error"):
                         ai_providers[provider_id]["status"] = "error"
-                    elif status in ("indisponible", "non consultée", "différée"):
-                        ai_providers[provider_id]["status"] = "standby"
+                    elif status in ("non consultée", "non_consulté", "différée"):
+                        continue
                     else:
                         continue
                     resolved_providers.add(provider_id)
 
-    telegram_ok = bool(
-        os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-        and os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    )
-    return {
+    telegram_token = (
+        _CFG_TELEGRAM_BOT_TOKEN
+        or os.getenv("TELEGRAM_BOT_TOKEN", "")
+    ).strip()
+    telegram_chat_id = (
+        _CFG_TELEGRAM_CHAT_ID
+        or os.getenv("TELEGRAM_CHAT_ID", "")
+    ).strip()
+    telegram_ok = bool(telegram_token and telegram_chat_id)
+    if telegram_ok:
+        try:
+            telegram_request = Request(
+                f"https://api.telegram.org/bot{telegram_token}/getMe",
+            )
+            telegram_opener = build_opener(ProxyHandler({}))
+            with telegram_opener.open(telegram_request, timeout=8) as telegram_response:
+                telegram_payload = json.loads(
+                    telegram_response.read().decode("utf-8")
+                )
+            telegram_ok = (
+                isinstance(telegram_payload, dict)
+                and telegram_payload.get("ok") is True
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, URLError):
+            telegram_ok = False
+    result = {
         "apis": [
             {
                 "id": "xbet",
@@ -919,16 +1062,19 @@ def get_api_health_status(db_path: Path | None = None) -> dict[str, Any]:
             },
             *ai_providers.values(),
             {
+                "id": "team_logos",
+                "name": "API Logos Équipes",
+                "status": "connected",
+                "detail": "1xBet CDN · ESPN · TheSportsDB + Cache SQLite",
+            },
+            {
                 "id": "telegram",
                 "name": "Telegram Bot",
                 "status": "connected" if telegram_ok else "missing",
                 "detail": "Signaux & commandes actifs" if telegram_ok else "Token manquant",
-            },
-            {
-                "id": "open_meteo",
-                "name": "Open-Meteo + EventsStat",
-                "status": "connected",
-                "detail": "Météo & stats pré-match",
-            },
+            }
         ]
     }
+    _API_HEALTH_CACHE = result
+    _API_HEALTH_CACHE_AT = now
+    return dict(result)

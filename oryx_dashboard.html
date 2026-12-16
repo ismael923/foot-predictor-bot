@@ -1,0 +1,2228 @@
+<!doctype html>
+<html lang="fr">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#070e14">
+  <title>ORYX SPORT · Centre de Contrôle &amp; Pronostics</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/assets/terminattrader.svg" type="image/svg+xml">
+  <link rel="preload" href="/assets/fonts/RobotoVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <style>
+    @font-face {
+      font-family: 'Roboto';
+      src: url('/assets/fonts/RobotoVariable.woff2') format('woff2');
+      font-style: normal;
+      font-weight: 100 900;
+      font-display: swap;
+    }
+
+    @font-face {
+      font-family: 'Noto Flags';
+      src: url('/assets/fonts/NotoFlags.woff2') format('woff2');
+      font-display: swap;
+    }
+
+    :root {
+      color-scheme: dark;
+      --bg: #070e14;
+      --bg-elevated: #0c1620;
+      --panel: rgba(14, 24, 34, 0.88);
+      --panel-solid: #0f1b27;
+      --panel-soft: #152536;
+      --line: rgba(148, 184, 210, 0.14);
+      --line-strong: rgba(78, 242, 184, 0.34);
+      --text: #eef5fb;
+      --muted: #8da2b7;
+      --emerald: #4ef2b8;
+      --lime: #b8f56a;
+      --cyan: #5eb8ff;
+      --amber: #f5c05b;
+      --red: #ff6b7a;
+      --radius-xl: 20px;
+      --radius-lg: 14px;
+      --radius-md: 10px;
+      --shadow-lg: 0 22px 50px rgba(0, 0, 0, 0.38);
+      font-family: Roboto, "Noto Flags", "Segoe UI", Arial, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      min-width: 320px;
+      min-height: 100vh;
+      color: var(--text);
+      background:
+        radial-gradient(ellipse 65% 40% at 12% -5%, rgba(78, 242, 184, 0.14), transparent),
+        radial-gradient(ellipse 55% 40% at 92% 0%, rgba(94, 184, 255, 0.12), transparent),
+        linear-gradient(180deg, #070e14 0%, #09121a 100%);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button,
+    input,
+    select {
+      font: inherit;
+      color: inherit;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    .num {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Navigation supérieure fixe */
+    .navbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      border-bottom: 1px solid var(--line);
+      background: rgba(7, 14, 20, 0.86);
+      backdrop-filter: blur(18px);
+    }
+
+    .navbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      max-width: 1460px;
+      margin: 0 auto;
+      padding: 12px clamp(14px, 3vw, 32px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      flex: 0 0 auto;
+    }
+
+    .brand-mark {
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
+      overflow: hidden;
+      border: 1px solid rgba(78, 242, 184, 0.32);
+      background: #0b1620;
+      box-shadow: 0 6px 18px rgba(78, 242, 184, 0.16);
+    }
+
+    .brand-mark img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+    }
+
+    .brand-name {
+      display: block;
+      font-size: 15px;
+      font-weight: 850;
+      letter-spacing: 0.13em;
+    }
+
+    .brand-caption {
+      display: block;
+      margin-top: 2px;
+      color: var(--muted);
+      font-size: 10px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .nav-links::-webkit-scrollbar {
+      display: none;
+    }
+
+    .nav-links a {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 8px 12px;
+      border: 1px solid transparent;
+      border-radius: 999px;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      transition: 0.18s ease;
+    }
+
+    .nav-links a:hover,
+    .nav-links a.active {
+      border-color: var(--line);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text);
+    }
+
+    .nav-links a.active {
+      border-color: var(--line-strong);
+      color: var(--emerald);
+    }
+
+    .nav-count {
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--text);
+      font-size: 10.5px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 0 0 auto;
+    }
+
+    .sync-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-height: 34px;
+      padding: 0 11px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: rgba(15, 27, 39, 0.85);
+      color: var(--muted);
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+
+    .sync-pill.error {
+      border-color: rgba(255, 107, 122, 0.45);
+      color: #ffb3bc;
+    }
+
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 10px rgba(78, 242, 184, 0.75);
+      flex: 0 0 auto;
+    }
+
+    .sync-pill.error .live-dot {
+      background: var(--red);
+      box-shadow: 0 0 10px rgba(255, 107, 122, 0.75);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 34px;
+      padding: 0 13px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--panel-solid);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 650;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: 0.18s ease;
+    }
+
+    .btn:hover {
+      border-color: var(--line-strong);
+      background: var(--panel-soft);
+    }
+
+    .btn-primary {
+      border-color: transparent;
+      background: linear-gradient(110deg, var(--emerald), #2fd4a0);
+      color: #051612;
+      font-weight: 750;
+      box-shadow: 0 8px 22px rgba(47, 212, 160, 0.22);
+    }
+
+    .btn-primary:hover {
+      filter: brightness(1.06);
+      background: linear-gradient(110deg, #62f7c4, #3ae0ab);
+    }
+
+    .btn-ghost {
+      background: transparent;
+      color: var(--muted);
+    }
+
+    .btn-ghost:hover {
+      color: var(--text);
+    }
+
+    .btn:focus-visible,
+    input:focus-visible,
+    a:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid var(--emerald);
+      outline-offset: 2px;
+    }
+
+    /* Conteneur principal */
+    .container {
+      max-width: 1460px;
+      margin: 0 auto;
+      padding: 24px clamp(14px, 3vw, 32px) 56px;
+    }
+
+    /* Bento Hero + Signal Vedette */
+    .hero-bento {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr);
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+
+    .panel {
+      border: 1px solid var(--line);
+      border-radius: var(--radius-xl);
+      background: var(--panel);
+      box-shadow: var(--shadow-lg);
+      backdrop-filter: blur(12px);
+    }
+
+    .hero-intro {
+      position: relative;
+      overflow: hidden;
+      padding: clamp(22px, 3vw, 32px);
+      background:
+        radial-gradient(circle at 88% 18%, rgba(78, 242, 184, 0.16), transparent 16rem),
+        radial-gradient(circle at 15% 100%, rgba(94, 184, 255, 0.1), transparent 18rem),
+        linear-gradient(135deg, rgba(19, 34, 48, 0.96), rgba(10, 18, 27, 0.98));
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--emerald);
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+
+    .hero-intro h1 {
+      margin: 10px 0 8px;
+      font-size: clamp(24px, 3vw, 35px);
+      font-weight: 800;
+      letter-spacing: -0.035em;
+      line-height: 1.15;
+    }
+
+    .hero-intro p {
+      margin: 0;
+      max-width: 56ch;
+      color: #a6b9cb;
+      font-size: 13.5px;
+      line-height: 1.6;
+    }
+
+    .hero-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 18px;
+    }
+
+    .tag-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border: 1px solid rgba(148, 184, 210, 0.18);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.04);
+      color: #c8d8e7;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+
+    .featured-signal {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 20px 22px;
+      background: linear-gradient(155deg, rgba(16, 33, 41, 0.95), rgba(10, 19, 28, 0.98));
+    }
+
+    .featured-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .featured-badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(78, 242, 184, 0.35);
+      background: rgba(78, 242, 184, 0.12);
+      color: var(--emerald);
+      font-size: 11px;
+      font-weight: 750;
+    }
+
+    .featured-match {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      gap: 10px;
+      margin: 6px 0 14px;
+    }
+
+    .featured-team {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      font-size: 14px;
+      font-weight: 750;
+    }
+
+    .featured-team.away {
+      justify-content: flex-end;
+      text-align: right;
+    }
+
+    .featured-pick {
+      padding: 12px 14px;
+      border: 1px solid rgba(184, 245, 106, 0.28);
+      border-radius: 12px;
+      background: rgba(184, 245, 106, 0.06);
+    }
+
+    .featured-pick-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .featured-pick strong {
+      font-size: 15.5px;
+      color: var(--text);
+    }
+
+    .featured-odds {
+      color: var(--lime);
+      font-size: 18px;
+      font-weight: 850;
+    }
+
+    .featured-sub {
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    /* Grille KPI */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 26px;
+    }
+
+    .kpi-card {
+      padding: 16px 18px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      background: var(--panel);
+      transition: transform 0.18s ease, border-color 0.18s ease;
+    }
+
+    .kpi-card:hover {
+      transform: translateY(-2px);
+      border-color: rgba(148, 184, 210, 0.3);
+    }
+
+    .kpi-label {
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+
+    .kpi-value {
+      margin-top: 8px;
+      font-size: clamp(22px, 2.3vw, 28px);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+    }
+
+    .kpi-value.pos {
+      color: var(--emerald);
+    }
+
+    .kpi-value.neg {
+      color: var(--red);
+    }
+
+    .kpi-foot {
+      margin-top: 6px;
+      color: #6e8398;
+      font-size: 11px;
+    }
+
+    /* En-têtes de sections */
+    .section {
+      margin-top: 32px;
+      scroll-margin-top: 76px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+
+    .section-head h2 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+
+    .section-head p {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+
+    /* Barre d'outils / filtres */
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      margin-bottom: 14px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      background: var(--panel-solid);
+    }
+
+    .filter-groups {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .filters {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .filter {
+      min-height: 32px;
+      padding: 0 12px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.02);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: 0.16s ease;
+    }
+
+    .filter:hover {
+      border-color: rgba(148, 184, 210, 0.35);
+      color: var(--text);
+    }
+
+    .filter[aria-pressed="true"] {
+      border-color: var(--line-strong);
+      background: rgba(78, 242, 184, 0.12);
+      color: var(--emerald);
+    }
+
+    .divider-v {
+      width: 1px;
+      height: 22px;
+      background: var(--line);
+    }
+
+    .search {
+      width: min(290px, 100%);
+      min-height: 34px;
+      padding: 0 12px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      background: #09121a;
+      color: var(--text);
+      font-size: 12.5px;
+    }
+
+    .search::placeholder {
+      color: #60758a;
+    }
+
+    /* Grille de matchs */
+    .match-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .match-card {
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+      padding: 18px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-xl);
+      background: linear-gradient(165deg, rgba(17, 29, 41, 0.92), rgba(10, 18, 26, 0.96));
+      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.25);
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }
+
+    .match-card:hover {
+      border-color: rgba(148, 184, 210, 0.3);
+      transform: translateY(-2px);
+    }
+
+    .match-card.is-approved {
+      border-color: rgba(78, 242, 184, 0.36);
+    }
+
+    .match-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+    }
+
+    .sport-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--cyan);
+      font-weight: 700;
+    }
+
+    .phase-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .phase-badge.live {
+      border-color: rgba(255, 107, 122, 0.45);
+      background: rgba(255, 107, 122, 0.14);
+      color: #ff9ba5;
+    }
+
+    .phase-badge.live::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--red);
+      box-shadow: 0 0 8px var(--red);
+    }
+
+    /* Arène Équipes + Logos */
+    .arena {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+      align-items: center;
+      gap: 12px;
+      padding: 14px 10px;
+      border-radius: var(--radius-lg);
+      background: rgba(7, 14, 20, 0.56);
+      border: 1px solid rgba(148, 184, 210, 0.09);
+    }
+
+    .team-side {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 9px;
+      text-align: center;
+      min-width: 0;
+    }
+
+    .logo-frame {
+      position: relative;
+      display: grid;
+      place-items: center;
+      width: 58px;
+      height: 58px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 30% 25%, #ffffff, #dde7f0);
+      border: 2px solid rgba(255, 255, 255, 0.25);
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+      overflow: hidden;
+      flex: 0 0 auto;
+    }
+
+    .logo-frame.sm {
+      width: 30px;
+      height: 30px;
+      border-width: 1px;
+      box-shadow: none;
+    }
+
+    .logo-frame.xs {
+      width: 24px;
+      height: 24px;
+      border-width: 1px;
+      box-shadow: none;
+    }
+
+    .logo-frame img {
+      width: 82%;
+      height: 82%;
+      object-fit: contain;
+      display: block;
+    }
+
+    .team-name {
+      font-size: 14.5px;
+      font-weight: 750;
+      line-height: 1.3;
+      overflow-wrap: anywhere;
+    }
+
+    .arena-center {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      min-width: 68px;
+    }
+
+    .score-box {
+      padding: 5px 11px;
+      border-radius: 9px;
+      border: 1px solid var(--line);
+      background: #0d1824;
+      color: var(--text);
+      font-size: 18px;
+      font-weight: 850;
+      letter-spacing: 0.04em;
+    }
+
+    .versus-pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.1em;
+    }
+
+    .clock-text {
+      color: var(--emerald);
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .match-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      color: var(--muted);
+      font-size: 11.5px;
+    }
+
+    /* Bloc Verdict IA */
+    .verdict-box {
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--line);
+      background: rgba(12, 22, 32, 0.9);
+    }
+
+    .verdict-box.approved {
+      border-color: rgba(78, 242, 184, 0.36);
+      background: linear-gradient(125deg, rgba(78, 242, 184, 0.12), rgba(13, 25, 28, 0.92));
+    }
+
+    .verdict-box.abstained {
+      border-color: rgba(245, 192, 91, 0.28);
+      background: rgba(245, 192, 91, 0.06);
+    }
+
+    .verdict-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 5px;
+    }
+
+    .verdict-kicker {
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--emerald);
+    }
+
+    .verdict-box.abstained .verdict-kicker {
+      color: var(--amber);
+    }
+
+    .verdict-pick {
+      font-size: 16.5px;
+      font-weight: 800;
+      line-height: 1.35;
+    }
+
+    .verdict-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 6px;
+      color: #c2d4e4;
+      font-size: 12px;
+    }
+
+    .verdict-meta .odds-chip {
+      color: var(--lime);
+      font-weight: 800;
+    }
+
+    .conf-track {
+      height: 5px;
+      margin-top: 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+
+    .conf-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--emerald), var(--lime));
+    }
+
+    .analysis-summary {
+      margin: 0;
+      color: #bdd0e0;
+      font-size: 12.5px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
+
+    /* Cotes disponibles */
+    .markets-box {
+      padding: 12px;
+      border-radius: var(--radius-md);
+      border: 1px solid rgba(148, 184, 210, 0.1);
+      background: rgba(7, 14, 20, 0.65);
+    }
+
+    .markets-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+    }
+
+    .markets-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 7px;
+    }
+
+    .market-chip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border: 1px solid rgba(148, 184, 210, 0.12);
+      border-radius: 8px;
+      background: rgba(17, 29, 41, 0.72);
+      font-size: 12px;
+    }
+
+    .market-chip-label {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: #cfe0ee;
+    }
+
+    .market-chip-odds {
+      flex: 0 0 auto;
+      color: var(--lime);
+      font-weight: 800;
+    }
+
+    .more-details {
+      margin-top: 8px;
+      font-size: 12px;
+    }
+
+    .more-details summary {
+      color: var(--cyan);
+      cursor: pointer;
+      font-weight: 650;
+      user-select: none;
+    }
+
+    .more-details[open] summary {
+      margin-bottom: 8px;
+    }
+
+    /* Split Tickets & Analyses */
+    .split-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: 16px;
+    }
+
+    .scroll-panel {
+      max-height: 560px;
+      overflow-y: auto;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-xl);
+      background: var(--panel);
+      scrollbar-width: thin;
+      scrollbar-color: rgba(148, 184, 210, 0.25) transparent;
+    }
+
+    .ticket-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 12px;
+      align-items: center;
+      padding: 14px 16px;
+      border-top: 1px solid var(--line);
+    }
+
+    .ticket-row:first-child {
+      border-top: 0;
+    }
+
+    .ticket-teams {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .crest-pair {
+      display: inline-flex;
+      align-items: center;
+      flex: 0 0 auto;
+    }
+
+    .crest-pair .logo-frame + .logo-frame {
+      margin-left: -7px;
+    }
+
+    .row-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .row-sub {
+      margin-top: 3px;
+      color: var(--muted);
+      font-size: 11.5px;
+      line-height: 1.45;
+    }
+
+    .status-pill {
+      justify-self: end;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.04);
+      color: #c5d6e6;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .status-pill.won {
+      border-color: rgba(78, 242, 184, 0.42);
+      background: rgba(78, 242, 184, 0.13);
+      color: var(--emerald);
+    }
+
+    .status-pill.lost {
+      border-color: rgba(255, 107, 122, 0.42);
+      background: rgba(255, 107, 122, 0.13);
+      color: #ff9ba5;
+    }
+
+    .status-pill.live {
+      border-color: rgba(94, 184, 255, 0.45);
+      background: rgba(94, 184, 255, 0.14);
+      color: #93d0ff;
+    }
+
+    .status-pill.abstained {
+      border-color: rgba(245, 192, 91, 0.4);
+      background: rgba(245, 192, 91, 0.12);
+      color: var(--amber);
+    }
+
+    .analysis-entry {
+      display: grid;
+      gap: 9px;
+      padding: 15px 16px;
+      border-top: 1px solid var(--line);
+    }
+
+    .analysis-entry:first-child {
+      border-top: 0;
+    }
+
+    .analysis-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .analysis-market {
+      font-size: 13.5px;
+      font-weight: 750;
+      color: var(--text);
+    }
+
+    .analysis-reason {
+      margin: 0;
+      color: #c6d6e4;
+      font-size: 12.5px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
+
+    .evidence-list {
+      display: grid;
+      gap: 6px;
+      margin: 4px 0 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .evidence-list li {
+      padding: 8px 10px;
+      border: 1px solid rgba(148, 184, 210, 0.12);
+      border-radius: 8px;
+      background: rgba(7, 14, 20, 0.55);
+      color: #b7cadb;
+      font-size: 11.5px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+
+    /* Coupons du jour */
+    .coupons-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .coupon-card {
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-xl);
+      background: linear-gradient(165deg, rgba(17, 29, 41, 0.94), rgba(10, 18, 26, 0.98));
+      overflow: hidden;
+    }
+
+    .coupon-head {
+      padding: 15px 18px;
+      border-bottom: 1px dashed var(--line);
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    .coupon-head h3 {
+      margin: 0;
+      font-size: 16px;
+    }
+
+    .coupon-head p {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .coupon-leg {
+      padding: 12px 18px;
+      border-bottom: 1px solid rgba(148, 184, 210, 0.09);
+    }
+
+    .coupon-leg:last-of-type {
+      border-bottom: 0;
+    }
+
+    .coupon-leg-bottom {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 8px;
+      font-size: 12px;
+    }
+
+    .coupon-pick {
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(78, 242, 184, 0.12);
+      border: 1px solid rgba(78, 242, 184, 0.3);
+      color: var(--emerald);
+      font-weight: 700;
+    }
+
+    .coupon-foot {
+      margin-top: auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-top: 1px dashed var(--line);
+      background: rgba(245, 192, 91, 0.06);
+    }
+
+    .coupon-total-odds {
+      font-size: 22px;
+      font-weight: 850;
+      color: var(--amber);
+    }
+
+    /* Résultats terminés */
+    .finished-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .finished-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      background: var(--panel);
+    }
+
+    .finished-score {
+      flex: 0 0 auto;
+      padding: 5px 11px;
+      border-radius: 8px;
+      border: 1px solid rgba(78, 242, 184, 0.25);
+      background: rgba(78, 242, 184, 0.09);
+      color: var(--emerald);
+      font-size: 14px;
+      font-weight: 850;
+    }
+
+    .pagination {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 12px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .pagination-actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    /* Sources & Santé APIs */
+    .health-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .health-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      background: var(--panel);
+    }
+
+    .health-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .health-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex: 0 0 auto;
+      background: #6c8094;
+    }
+
+    .health-dot.ok {
+      background: var(--emerald);
+      box-shadow: 0 0 10px rgba(78, 242, 184, 0.65);
+    }
+
+    .health-dot.warn {
+      background: var(--amber);
+    }
+
+    .health-dot.bad {
+      background: var(--red);
+    }
+
+    .health-name {
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .health-detail {
+      margin-top: 2px;
+      color: var(--muted);
+      font-size: 11.5px;
+    }
+
+    .empty-state {
+      padding: 28px 18px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+      border: 1px dashed var(--line);
+      border-radius: var(--radius-lg);
+      background: rgba(14, 24, 34, 0.45);
+    }
+
+    footer {
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 40px;
+      padding-top: 18px;
+      border-top: 1px solid var(--line);
+      color: #6f8498;
+      font-size: 12px;
+    }
+
+    @media (max-width: 1160px) {
+      .kpi-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+
+      .coupons-grid,
+      .health-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 920px) {
+      .hero-bento,
+      .split-grid,
+      .match-grid,
+      .finished-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .navbar-inner {
+        flex-wrap: wrap;
+      }
+
+      .nav-links {
+        order: 3;
+        width: 100%;
+        padding-top: 6px;
+        border-top: 1px solid rgba(148, 184, 210, 0.08);
+      }
+    }
+
+    @media (max-width: 640px) {
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .coupons-grid,
+      .health-grid,
+      .markets-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .sync-pill {
+        display: none;
+      }
+
+      .logo-frame {
+        width: 48px;
+        height: 48px;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      * {
+        scroll-behavior: auto !important;
+        transition: none !important;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <header class="navbar">
+    <div class="navbar-inner">
+      <a class="brand" href="#overview" aria-label="ORYX Sport Accueil">
+        <span class="brand-mark"><img src="/assets/terminattrader.svg" alt=""></span>
+        <span>
+          <span class="brand-name">ORYX SPORT</span>
+          <span class="brand-caption">Multi-Sports AI Desk</span>
+        </span>
+      </a>
+
+      <nav class="nav-links" aria-label="Navigation sections">
+        <a class="active" href="#matches">Matchs <span class="nav-count" id="nav-count-matches">0</span></a>
+        <a href="#predictions">Tickets <span class="nav-count" id="nav-count-tickets">0</span></a>
+        <a href="#coupons-section">Coupons <span class="nav-count" id="nav-count-coupons">0</span></a>
+        <a href="#activity">Analyses IA <span class="nav-count" id="nav-count-analyses">0</span></a>
+        <a href="#finished-section">Résultats</a>
+        <a href="#systems-section">Sources</a>
+      </nav>
+
+      <div class="nav-actions">
+        <span class="sync-pill" id="updated"><span class="live-dot"></span><span>Synchronisation…</span></span>
+        <button class="btn btn-primary" id="refresh" type="button">Actualiser</button>
+        <a class="btn" href="/coupons.html">Coupons</a>
+        <form method="post" action="/logout" style="margin:0">
+          <button class="btn btn-ghost" type="submit" title="Se déconnecter">Quitter</button>
+        </form>
+      </div>
+    </div>
+  </header>
+
+  <main class="container" id="overview">
+    <section class="hero-bento" aria-label="Synthèse et signal vedette">
+      <div class="panel hero-intro">
+        <span class="eyebrow">Football · Basketball · Tennis · Temps réel</span>
+        <h1>Centre des pronostics &amp; marchés vérifiés</h1>
+        <p>
+          Suivez en direct les rencontres collectées sur 1xBet, les blasons officiels des équipes,
+          les arbitrages probabilistes Terminat-AI + Ollama et le règlement automatique des tickets.
+        </p>
+        <div class="hero-tags">
+          <span class="tag-chip">📡 Flux 1xBet Live &amp; Pré-match</span>
+          <span class="tag-chip">🛡️ Logos 1xBet · ESPN · TheSportsDB</span>
+          <span class="tag-chip">🤖 Validation Terminat-AI</span>
+        </div>
+      </div>
+
+      <aside class="panel featured-signal" id="featured-signal" aria-label="Dernier signal actif">
+        <div class="featured-head">
+          <span class="eyebrow">Dernier signal actif</span>
+          <span class="featured-badge">En attente de flux</span>
+        </div>
+        <div class="empty-state" style="padding:18px">Chargement du dernier signal…</div>
+      </aside>
+    </section>
+
+    <section class="kpi-grid" id="metrics-section" aria-label="Indicateurs de performance">
+      <article class="kpi-card">
+        <div class="kpi-label">Matchs suivis</div>
+        <div class="kpi-value num" id="metric-matches">—</div>
+        <div class="kpi-foot">Rencontres actives</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Tickets aujourd’hui</div>
+        <div class="kpi-value num" id="metric-predictions">—</div>
+        <div class="kpi-foot">Pronostics envoyés</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Taux de réussite</div>
+        <div class="kpi-value num" id="metric-winrate">—</div>
+        <div class="kpi-foot" id="metric-record">Tickets réglés</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">ROI cumulé</div>
+        <div class="kpi-value num" id="metric-roi">—</div>
+        <div class="kpi-foot">Rendement historique</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Profit net</div>
+        <div class="kpi-value num" id="metric-profit">—</div>
+        <div class="kpi-foot">Unités de mise</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">Cote moyenne</div>
+        <div class="kpi-value num" id="metric-avg-odds">—</div>
+        <div class="kpi-foot">Sur tickets transmis</div>
+      </article>
+    </section>
+
+    <section class="section" id="matches" aria-labelledby="matches-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="matches-heading">Matchs &amp; marchés disponibles</h2>
+          <p>Rencontres en cours ou à venir avec logos d’équipes, verdicts IA et cotes fraîches.</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="filter-groups">
+          <div class="filters" role="group" aria-label="Filtrer par sport">
+            <button class="filter" type="button" data-sport="all" aria-pressed="true">Tous</button>
+            <button class="filter" type="button" data-sport="football" aria-pressed="false">⚽ Football</button>
+            <button class="filter" type="button" data-sport="basketball" aria-pressed="false">🏀 Basketball</button>
+            <button class="filter" type="button" data-sport="tennis" aria-pressed="false">🎾 Tennis</button>
+          </div>
+          <span class="divider-v" aria-hidden="true"></span>
+          <div class="filters" role="group" aria-label="Filtrer par statut">
+            <button class="filter" type="button" data-phase="all" aria-pressed="true">Tout statut</button>
+            <button class="filter" type="button" data-phase="live" aria-pressed="false">🔴 En direct</button>
+            <button class="filter" type="button" data-phase="prematch" aria-pressed="false">🕒 Pré-match</button>
+            <button class="filter" type="button" data-phase="approved" aria-pressed="false">✅ Validés IA</button>
+          </div>
+        </div>
+        <input class="search" id="search" type="search" placeholder="Rechercher une équipe, un joueur…" aria-label="Rechercher un match">
+      </div>
+
+      <div class="match-grid" id="match-list" aria-live="polite">
+        <div class="empty-state">Chargement des rencontres…</div>
+      </div>
+    </section>
+
+    <section class="section split-grid" aria-label="Tickets et analyses IA">
+      <div id="predictions">
+        <div class="section-head">
+          <div>
+            <h2>Tickets du jour</h2>
+            <p>Sélections transmises sur Telegram et suivi de règlement.</p>
+          </div>
+        </div>
+        <div class="scroll-panel" id="prediction-list">
+          <div class="empty-state">Chargement des tickets…</div>
+        </div>
+      </div>
+
+      <div id="activity">
+        <div class="section-head">
+          <div>
+            <h2>Analyses IA récentes</h2>
+            <p>Décisions, preuves et abstentions du moteur Terminat-AI.</p>
+          </div>
+        </div>
+        <div class="scroll-panel" id="analysis-list">
+          <div class="empty-state">Chargement des analyses…</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="coupons-section" aria-labelledby="coupons-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="coupons-heading">Coupons combinés du jour</h2>
+          <p>Générés automatiquement à partir des sélections validées en attente.</p>
+        </div>
+        <a class="btn" href="/coupons.html">Ouvrir la vue imprimable →</a>
+      </div>
+      <div class="coupons-grid" id="coupons-list">
+        <div class="empty-state">Chargement des coupons…</div>
+      </div>
+    </section>
+
+    <section class="section" id="finished-section" aria-labelledby="finished-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="finished-heading">Résultats terminés archivés</h2>
+          <p id="finished-summary">Historique vérifié multi-sports</p>
+        </div>
+      </div>
+      <div class="toolbar">
+        <div class="filters" role="group" aria-label="Filtrer les résultats terminés">
+          <button class="filter" type="button" data-finished-sport="all" aria-pressed="true">Tous</button>
+          <button class="filter" type="button" data-finished-sport="1" aria-pressed="false">⚽ Football</button>
+          <button class="filter" type="button" data-finished-sport="4" aria-pressed="false">🏀 Basketball</button>
+          <button class="filter" type="button" data-finished-sport="5" aria-pressed="false">🎾 Tennis</button>
+        </div>
+        <input class="search" id="finished-search" type="search" placeholder="Filtrer les résultats terminés…" aria-label="Rechercher dans les résultats terminés">
+      </div>
+      <div class="finished-grid" id="finished-list">
+        <div class="empty-state">Chargement des résultats archivés…</div>
+      </div>
+      <div class="pagination" id="finished-pagination" hidden>
+        <span id="finished-page-info">Page 1</span>
+        <div class="pagination-actions">
+          <button class="btn" id="finished-prev" type="button">← Précédent</button>
+          <button class="btn" id="finished-next" type="button">Suivant →</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="systems-section" aria-labelledby="systems-heading">
+      <div class="section-head">
+        <div>
+          <h2 id="systems-heading">État des sources &amp; APIs</h2>
+          <p>Disponibilité en direct des flux, moteurs IA, logos d’équipes et notifications.</p>
+        </div>
+      </div>
+      <div class="health-grid" id="system-status" aria-live="polite">
+        <div class="empty-state">Vérification des APIs…</div>
+      </div>
+    </section>
+
+    <footer>
+      <span>ORYX SPORT · Terminat-AI Multi-Sports</span>
+      <span>Les probabilités affichées sont statistiques et ne garantissent pas un gain.</span>
+    </footer>
+  </main>
+
+  <script>
+    "use strict";
+
+    const state = {
+      matches: [],
+      sport: "all",
+      phase: "all",
+      history: [],
+      analyses: [],
+      coupons: [],
+      latest: null,
+      finished: { page: 1, pages: 1, sport: "all", search: "", items: [], summary: null },
+      refreshTimer: null,
+      matchesRefreshTimer: null,
+      matchesRefreshInProgress: false,
+      matchFeedAvailable: null,
+    };
+
+    const $ = (selector) => document.querySelector(selector);
+
+    const text = (value, fallback = "—") => {
+      if (value === null || value === undefined || value === "") return fallback;
+      if (typeof value === "object") return fallback;
+      return String(value);
+    };
+
+    const escapeHtml = (value) => text(value).replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[char]);
+
+    const pick = (item, keys, fallback = null) => {
+      if (!item || typeof item !== "object") return fallback;
+      for (const key of keys) {
+        const value = item[key];
+        if (value !== null && value !== undefined && value !== "") return value;
+      }
+      return fallback;
+    };
+
+    const findArray = (value, names, depth = 0) => {
+      if (Array.isArray(value)) return value;
+      if (!value || typeof value !== "object" || depth > 4) return [];
+      for (const name of names) if (Array.isArray(value[name])) return value[name];
+      for (const child of Object.values(value)) {
+        const found = findArray(child, names, depth + 1);
+        if (found.length) return found;
+      }
+      return [];
+    };
+
+    async function requestJson(path) {
+      const response = await fetch(path, { credentials: "same-origin", cache: "no-store" });
+      if (response.status === 401 || response.status === 303) {
+        window.location.assign("/login");
+        throw new Error("Session expirée");
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    }
+
+    function sportName(item) {
+      return text(pick(item, ["sport_name", "sport", "discipline"]), "Football").replace(/_/g, " ");
+    }
+
+    function sportKey(item) {
+      const name = sportName(item).toLowerCase();
+      if (name.includes("basket")) return "basketball";
+      if (name.includes("tennis")) return "tennis";
+      return "football";
+    }
+
+    function sportIcon(item) {
+      const key = sportKey(item);
+      if (key === "basketball") return "🏀";
+      if (key === "tennis") return "🎾";
+      return "⚽";
+    }
+
+    function teamNames(item) {
+      const matchup = pick(item, ["matchup", "teams"], {});
+      const home = pick(item, ["team1", "home_team", "home", "player1", "competitor1"], pick(matchup, ["team1", "home", "home_team", "player1"], "Équipe 1"));
+      const away = pick(item, ["team2", "away_team", "away", "player2", "competitor2"], pick(matchup, ["team2", "away", "away_team", "player2"], "Équipe 2"));
+      return [text(home, "Équipe 1"), text(away, "Équipe 2")];
+    }
+
+    function teamLogoSrc(item, side, teamName) {
+      const apiPath = pick(item, [`${side}_logo_api`], null);
+      if (typeof apiPath === "string" && apiPath.startsWith("/api/team-logo/")) {
+        return apiPath;
+      }
+      const params = new URLSearchParams({
+        name: teamName || "Équipe",
+        sport: sportKey(item),
+      });
+      const logoId = pick(item, [`${side}_logo_id`, `${side === "team1" ? "home" : "away"}_logo_id`], null);
+      const logoUrl = pick(item, [`${side}_logo_url`, `${side === "team1" ? "home" : "away"}_logo_url`], null);
+      if (logoId !== null && logoId !== undefined && String(logoId).trim()) {
+        params.set("logo_id", String(logoId).trim());
+      }
+      if (typeof logoUrl === "string" && logoUrl.trim()) {
+        params.set("url", logoUrl.trim());
+      }
+      return `/api/team-logo/image?${params.toString()}`;
+    }
+
+    function renderLogoImg(item, side, name, sizeClass = "") {
+      const src = teamLogoSrc(item, side, name);
+      return `<span class="logo-frame ${sizeClass}"><img src="${escapeHtml(src)}" alt="Logo ${escapeHtml(name)}" loading="lazy"></span>`;
+    }
+
+    function formatMatchStart(value) {
+      if (value === null || value === undefined || value === "") return "";
+      let date;
+      if (typeof value === "number" || /^\d+(?:\.\d+)?$/.test(String(value).trim())) {
+        let timestamp = Number(value);
+        if (!Number.isFinite(timestamp)) return "";
+        if (timestamp > 100000000000) timestamp /= 1000;
+        date = new Date(timestamp * (timestamp < 100000000000 ? 1000 : 1));
+      } else {
+        date = new Date(String(value).includes(" ") ? String(value).replace(" ", "T") : String(value));
+      }
+      if (Number.isNaN(date.getTime())) return "";
+      return date.toLocaleString("fr-FR", {
+        weekday: "short",
+        day: "2-digit",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    }
+
+    function isToday(item) {
+      const raw = pick(item, ["sent_at", "created_at", "updated_at", "date"], null);
+      if (typeof raw !== "string" || !raw) return false;
+      const date = new Date(raw.includes(" ") ? raw.replace(" ", "T") + "Z" : raw);
+      if (Number.isNaN(date.getTime())) return false;
+      const now = new Date();
+      return date.getUTCFullYear() === now.getUTCFullYear()
+        && date.getUTCMonth() === now.getUTCMonth()
+        && date.getUTCDate() === now.getUTCDate();
+    }
+
+    function linkedMatchRecord(item) {
+      const gameId = text(pick(item, ["game_id", "id"], ""), "");
+      const [home, away] = teamNames(item);
+      const matchPair = (row) => {
+        const [r1, r2] = teamNames(row);
+        return r1.toLowerCase() === home.toLowerCase() && r2.toLowerCase() === away.toLowerCase();
+      };
+      const history = state.history.find((row) =>
+        (gameId && text(pick(row, ["game_id", "id"], ""), "") === gameId) || matchPair(row)
+      );
+      const analysis = state.analyses.find((row) =>
+        (gameId && text(pick(row, ["game_id", "id"], ""), "") === gameId) || matchPair(row)
+      );
+      return { history, analysis };
+    }
+
+    function renderFeaturedSignal() {
+      const container = $("#featured-signal");
+      const latest = state.latest || state.history.find((h) => String(h.prediction_status || "").toUpperCase() === "PENDING");
+      if (!latest) {
+        container.innerHTML = `
+          <div class="featured-head">
+            <span class="eyebrow">Dernier signal actif</span>
+            <span class="featured-badge">Veille IA active</span>
+          </div>
+          <div class="empty-state" style="padding:18px">
+            Aucun signal actif en attente de résultat pour le moment. Les opportunités qualifiées apparaîtront ici en direct.
+          </div>
+        `;
+        return;
+      }
+      const [home, away] = teamNames(latest);
+      const market = text(pick(latest, ["market_label", "market", "label"], "Sélection IA"));
+      const odds = Number(pick(latest, ["odds"], NaN));
+      const confRaw = Number(pick(latest, ["confidence_pct", "confidence"], NaN));
+      const confPct = Number.isFinite(confRaw) ? (confRaw <= 1 ? confRaw * 100 : confRaw) : null;
+      const phase = text(pick(latest, ["effective_status", "match_status", "phase"], "PRÉ-MATCH"));
+      container.innerHTML = `
+        <div class="featured-head">
+          <span class="eyebrow">${escapeHtml(sportIcon(latest))} ${escapeHtml(sportName(latest))} · Signal vedette</span>
+          <span class="featured-badge">${escapeHtml(phase)}</span>
+        </div>
+        <div class="featured-match">
+          <div class="featured-team">${renderLogoImg(latest, "team1", home, "sm")}<span>${escapeHtml(home)}</span></div>
+          <span class="versus-pill">VS</span>
+          <div class="featured-team away"><span>${escapeHtml(away)}</span>${renderLogoImg(latest, "team2", away, "sm")}</div>
+        </div>
+        <div class="featured-pick">
+          <div class="featured-pick-row">
+            <strong>${escapeHtml(market)}</strong>
+            ${Number.isFinite(odds) && odds > 1 ? `<span class="featured-odds num">@${odds.toFixed(2)}</span>` : ""}
+          </div>
+          <div class="featured-sub">
+            ${confPct !== null ? `Confiance modèle : ${confPct.toFixed(1)}% · ` : ""}${escapeHtml(formatMatchStart(pick(latest, ["sent_at", "start_ts"], "")) || "Suivi en cours")}
+          </div>
+          ${confPct !== null ? `<div class="conf-track"><div class="conf-fill" style="width:${Math.max(5, Math.min(100, confPct))}%"></div></div>` : ""}
+        </div>
+      `;
+    }
+
+    function renderMatches() {
+      const query = $("#search").value.trim().toLowerCase();
+      const filtered = state.matches.filter((item) => {
+        const [home, away] = teamNames(item);
+        const sportOk = state.sport === "all" || sportKey(item) === state.sport;
+        if (!sportOk) return false;
+        const phaseRaw = String(pick(item, ["phase", "status", "match_status"], "PRE-MATCH")).toUpperCase();
+        const linked = linkedMatchRecord(item);
+        const approved = Boolean(linked.history) || linked.analysis?.approved === true;
+        if (state.phase === "live" && phaseRaw !== "LIVE") return false;
+        if (state.phase === "prematch" && phaseRaw === "LIVE") return false;
+        if (state.phase === "approved" && !approved) return false;
+        return !query || `${home} ${away} ${sportName(item)}`.toLowerCase().includes(query);
+      }).slice(0, 24);
+
+      $("#metric-matches").textContent = String(state.matches.length);
+      $("#nav-count-matches").textContent = String(state.matches.length);
+
+      if (!filtered.length) {
+        $("#match-list").innerHTML = `<div class="empty-state">${state.matches.length ? "Aucune rencontre ne correspond aux filtres sélectionnés." : "Aucune rencontre disponible pour le moment."}</div>`;
+        return;
+      }
+
+      $("#match-list").innerHTML = filtered.map((item) => {
+        const [home, away] = teamNames(item);
+        const source = pick(item, ["_source", "source", "odds_source"], "1xBet");
+        const leagueName = pick(item, ["league_name", "competition", "champ"], "");
+        const phase = String(pick(item, ["phase", "status", "match_status"], "PRE-MATCH")).toUpperCase();
+        const isLive = phase === "LIVE";
+        const startRaw = pick(item, ["start_time", "start_ts", "date", "scheduled_at"], null);
+        const start = formatMatchStart(startRaw);
+        const score1 = pick(item, ["current_score1", "score1"], null);
+        const score2 = pick(item, ["current_score2", "score2"], null);
+        const hasScore = Number.isFinite(Number(score1)) && Number.isFinite(Number(score2)) && score1 !== null && score2 !== null;
+        const liveTimeSec = Number(pick(item, ["current_time_sec", "timeSec"], NaN));
+        const liveStatusLine = String(pick(item, ["current_status_line", "statusLineStr"], "") || "").trim();
+        const liveClock = liveStatusLine || (Number.isFinite(liveTimeSec) && liveTimeSec > 0 ? `${Math.floor(liveTimeSec / 60)}'` : "");
+
+        const linked = linkedMatchRecord(item);
+        const linkedHistory = linked.history;
+        const linkedAnalysis = linked.analysis;
+        const oddsSource = linkedAnalysis?.odds_source || source;
+        const approved = Boolean(linkedHistory) || linkedAnalysis?.approved === true;
+        const decision = linkedHistory
+          ? pick(linkedHistory, ["market_label", "market", "label", "selection"], null)
+          : (approved ? pick(linkedAnalysis, ["market_label", "market", "label", "selection"], null) : null);
+        const odds = linkedHistory
+          ? pick(linkedHistory, ["odds", "selected_odds"], null)
+          : pick(linkedAnalysis, ["odds", "selected_odds"], null);
+        const rawConfidence = Number(linkedHistory
+          ? pick(linkedHistory, ["confidence_pct", "confidence"], NaN)
+          : pick(linkedAnalysis, ["confidence_pct", "confidence"], NaN));
+        const confPct = Number.isFinite(rawConfidence) && rawConfidence > 0
+          ? (rawConfidence <= 1 ? rawConfidence * 100 : rawConfidence)
+          : null;
+        const reason = linkedAnalysis ? pick(linkedAnalysis, ["reason", "motif_abstention"], "") : "";
+        const contextLines = Array.isArray(linkedAnalysis?.context_lines)
+          ? linkedAnalysis.context_lines.filter(Boolean).slice(0, 3)
+          : [];
+
+        const availableMarkets = Array.isArray(item.markets)
+          ? item.markets.filter((m) => m && typeof m.label === "string" && Number.isFinite(Number(m.odds)) && Number(m.odds) > 1)
+          : [];
+        const primaryMarkets = availableMarkets.slice(0, 4);
+        const extraMarkets = availableMarkets.slice(4, 12);
+
+        const marketsMarkup = availableMarkets.length
+          ? `<div class="markets-box">
+               <div class="markets-head"><span>Cotes · ${escapeHtml(oddsSource)}</span><span>${availableMarkets.length} marché(s)</span></div>
+               <div class="markets-grid">
+                 ${primaryMarkets.map((m) => `<div class="market-chip"><span class="market-chip-label" title="${escapeHtml(m.label)}">${escapeHtml(m.label)}</span><span class="market-chip-odds num">@${Number(m.odds).toFixed(2)}</span></div>`).join("")}
+               </div>
+               ${extraMarkets.length ? `<details class="more-details"><summary>Voir ${extraMarkets.length} autre(s) cote(s)</summary><div class="markets-grid">${extraMarkets.map((m) => `<div class="market-chip"><span class="market-chip-label" title="${escapeHtml(m.label)}">${escapeHtml(m.label)}</span><span class="market-chip-odds num">@${Number(m.odds).toFixed(2)}</span></div>`).join("")}</div></details>` : ""}
+             </div>`
+          : `<div class="markets-box"><div class="markets-head"><span>Cotes · ${escapeHtml(oddsSource)}</span></div><div class="row-sub">En attente de cotes détaillées…</div></div>`;
+
+        const verdictMarkup = approved && decision
+          ? `<div class="verdict-box approved">
+               <div class="verdict-top"><span class="verdict-kicker">Pronostic validé</span>${confPct !== null ? `<span class="num" style="font-size:12px;font-weight:750;color:var(--emerald)">${confPct.toFixed(1)}%</span>` : ""}</div>
+               <div class="verdict-pick">${escapeHtml(decision)}</div>
+               <div class="verdict-meta">
+                 ${odds ? `<span class="odds-chip num">Cote @${Number(odds).toFixed(2)}</span>` : ""}
+                 <span>${escapeHtml(pick(linkedAnalysis, ["selection_source"], "Terminat-AI"))}</span>
+               </div>
+               ${confPct !== null ? `<div class="conf-track"><div class="conf-fill" style="width:${Math.max(5, Math.min(100, confPct))}%"></div></div>` : ""}
+               ${reason ? `<p class="analysis-summary" style="margin-top:8px">${escapeHtml(String(reason).slice(0, 220))}</p>` : ""}
+             </div>`
+          : `<div class="verdict-box abstained">
+               <div class="verdict-top"><span class="verdict-kicker">${linkedAnalysis ? "Abstention IA" : "Analyse en cours"}</span></div>
+               <p class="analysis-summary">${escapeHtml(String(reason || "En attente d'une validation statistique suffisante.").slice(0, 220))}</p>
+               ${contextLines.length ? `<details class="more-details"><summary>Voir les repères analysés (${contextLines.length})</summary><ul class="evidence-list">${contextLines.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul></details>` : ""}
+             </div>`;
+
+        return `<article class="match-card ${approved ? "is-approved" : ""}">
+          <div class="match-head">
+            <span class="sport-tag">${escapeHtml(sportIcon(item))} ${escapeHtml(sportName(item))}${leagueName ? ` · 🏆 ${escapeHtml(leagueName)}` : ""}</span>
+            <span class="phase-badge ${isLive ? "live" : ""}">${isLive ? "EN DIRECT" : "PRÉ-MATCH"}</span>
+          </div>
+          <div class="arena">
+            <div class="team-side">${renderLogoImg(item, "team1", home)}<span class="team-name">${escapeHtml(home)}</span></div>
+            <div class="arena-center">
+              ${isLive && hasScore ? `<span class="score-box num">${escapeHtml(score1)} - ${escapeHtml(score2)}</span>` : `<span class="versus-pill">VS</span>`}
+              ${isLive && liveClock ? `<span class="clock-text num">${escapeHtml(liveClock)}</span>` : ""}
+            </div>
+            <div class="team-side">${renderLogoImg(item, "team2", away)}<span class="team-name">${escapeHtml(away)}</span></div>
+          </div>
+          <div class="match-foot">
+            <span>${escapeHtml(start ? `Coup d'envoi · ${start}` : "Horaire à confirmer")}</span>
+            <span>${escapeHtml(String(source).toUpperCase())}</span>
+          </div>
+          ${verdictMarkup}
+          ${marketsMarkup}
+        </article>`;
+      }).join("");
+    }
+
+    function renderTickets(todayItems) {
+      const container = $("#prediction-list");
+      const items = todayItems.length ? todayItems : state.history.slice(0, 15);
+      $("#nav-count-tickets").textContent = String(todayItems.length);
+      if (!items.length) {
+        container.innerHTML = `<div class="empty-state" style="border:0">Aucun ticket transmis pour le moment.</div>`;
+        return;
+      }
+      container.innerHTML = items.slice(0, 20).map((item) => {
+        const [home, away] = teamNames(item);
+        const title = pick(item, ["market_label", "prediction", "selection", "market", "label"], `${home} – ${away}`);
+        const odds = Number(pick(item, ["odds", "selected_odds"], NaN));
+        const confidence = Number(pick(item, ["confidence_pct", "confidence"], NaN));
+        const rawStatus = String(pick(item, ["prediction_status", "result"], "PENDING")).toUpperCase();
+        const matchStatus = String(pick(item, ["effective_status", "match_status"], "")).toUpperCase();
+        const isLive = matchStatus === "LIVE";
+        const statusMap = { WON: "Gagné", LOST: "Perdu", PENDING: "En attente", VOID: "Annulé" };
+        const statusLabel = isLive && rawStatus === "PENDING"
+          ? "En direct"
+          : (statusMap[rawStatus] || rawStatus);
+        const pillClass = rawStatus === "WON" ? "won" : rawStatus === "LOST" ? "lost" : isLive ? "live" : "";
+        const final1 = pick(item, ["final_score1", "m_score1"], null);
+        const final2 = pick(item, ["final_score2", "m_score2"], null);
+        const cur1 = pick(item, ["current_score1"], null);
+        const cur2 = pick(item, ["current_score2"], null);
+        const scorePart = isLive && cur1 !== null && cur2 !== null
+          ? ` · Live ${cur1}-${cur2}`
+          : (final1 !== null && final2 !== null ? ` · Final ${final1}-${final2}` : "");
+        const details = [
+          sportName(item),
+          Number.isFinite(odds) && odds > 1 ? `@${odds.toFixed(2)}` : "",
+          Number.isFinite(confidence) && confidence > 0 ? `${confidence.toFixed(1)}%` : "",
+        ].filter(Boolean).join(" · ");
+
+        return `<div class="ticket-row">
+          <div class="ticket-teams">
+            <span class="crest-pair">${renderLogoImg(item, "team1", home, "xs")}${renderLogoImg(item, "team2", away, "xs")}</span>
+            <div style="min-width:0">
+              <div class="row-title">${escapeHtml(home)} – ${escapeHtml(away)}</div>
+              <div class="row-sub">${escapeHtml(title)}${escapeHtml(scorePart)}</div>
+              <div class="row-sub num">${escapeHtml(details)}</div>
+            </div>
+          </div>
+          <span class="status-pill ${pillClass}">${escapeHtml(statusLabel)}</span>
+        </div>`;
+      }).join("");
+    }
+
+    function renderAnalyses() {
+      const container = $("#analysis-list");
+      $("#nav-count-analyses").textContent = String(state.analyses.length);
+      if (!state.analyses.length) {
+        container.innerHTML = `<div class="empty-state" style="border:0">Aucune analyse récente enregistrée.</div>`;
+        return;
+      }
+      const abstentionLabels = {
+        seuils_non_atteints: "Seuils non atteints",
+        ia_indisponible: "IA indisponible",
+        marche_non_rentable: "Marché non rentable",
+        donnees_insuffisantes: "Données insuffisantes",
+      };
+      container.innerHTML = state.analyses.slice(0, 15).map((item) => {
+        const [home, away] = teamNames(item);
+        const approved = item.approved === true;
+        const status = approved ? "Validé" : (abstentionLabels[item.motif_abstention] || "Abstention");
+        const market = approved ? pick(item, ["market_label", "market_key"], "Sélection") : "Aucun pari retenu";
+        const reason = text(pick(item, ["reason"], ""), "Analyse enregistrée.");
+        const odds = Number(pick(item, ["odds"], NaN));
+        const conf = Number(pick(item, ["confidence_pct"], NaN));
+        const contextLines = Array.isArray(item.context_lines) ? item.context_lines.filter(Boolean).slice(0, 3) : [];
+        const meta = [
+          sportName(item),
+          pick(item, ["phase"], "PRE-MATCH"),
+          Number.isFinite(odds) && odds > 1 ? `@${odds.toFixed(2)}` : "",
+          Number.isFinite(conf) && conf > 0 ? `${conf.toFixed(1)}%` : "",
+        ].filter(Boolean).join(" · ");
+        return `<article class="analysis-entry">
+          <div class="analysis-top">
+            <div class="ticket-teams">
+              <span class="crest-pair">${renderLogoImg(item, "team1", home, "xs")}${renderLogoImg(item, "team2", away, "xs")}</span>
+              <div style="min-width:0">
+                <div class="row-title">${escapeHtml(home)} – ${escapeHtml(away)}</div>
+                <div class="row-sub num">${escapeHtml(meta)}</div>
+              </div>
+            </div>
+            <span class="status-pill ${approved ? "won" : "abstained"}">${escapeHtml(status)}</span>
+          </div>
+          <div class="analysis-market">${escapeHtml(market)}</div>
+          <p class="analysis-reason">${escapeHtml(reason.slice(0, 340))}</p>
+          ${contextLines.length ? `<ul class="evidence-list">${contextLines.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>` : ""}
+        </article>`;
+      }).join("");
+    }
+
+    function renderCoupons() {
+      const container = $("#coupons-list");
+      const coupons = Array.isArray(state.coupons) ? state.coupons : [];
+      $("#nav-count-coupons").textContent = String(coupons.length);
+      if (!coupons.length) {
+        container.innerHTML = `<div class="empty-state" style="grid-column:1/-1">Aucun coupon combiné disponible pour le moment (en attente de sélections actives).</div>`;
+        return;
+      }
+      container.innerHTML = coupons.map((coupon) => {
+        const selections = Array.isArray(coupon.selections) ? coupon.selections : [];
+        const legsMarkup = selections.map((sel) => {
+          const legItem = {
+            team1: sel.team1,
+            team2: sel.team2,
+            team1_logo_api: sel.team1_logo_api,
+            team2_logo_api: sel.team2_logo_api,
+            team1_logo_id: sel.team1_logo_id,
+            team2_logo_id: sel.team2_logo_id,
+            team1_logo_url: sel.team1_logo_url,
+            team2_logo_url: sel.team2_logo_url,
+            sport_name: sel.sport,
+          };
+          const [t1, t2] = sel.team1 && sel.team2 ? [sel.team1, sel.team2] : String(sel.titre || "").split(" vs ");
+          return `<div class="coupon-leg">
+            <div class="ticket-teams">
+              <span class="crest-pair">${renderLogoImg(legItem, "team1", t1 || "Équipe 1", "xs")}${renderLogoImg(legItem, "team2", t2 || "Équipe 2", "xs")}</span>
+              <div style="min-width:0">
+                <div class="row-title">${escapeHtml(sel.titre)}</div>
+                <div class="row-sub">${escapeHtml(sel.competition || sel.sport || "")}</div>
+              </div>
+            </div>
+            <div class="coupon-leg-bottom">
+              <span class="coupon-pick">${escapeHtml(sel.choix)}</span>
+              <span class="num" style="color:var(--lime);font-weight:800">${sel.estimee ? "~" : ""}@${Number(sel.cote || 0).toFixed(2)} · ${(Number(sel.proba || 0) * 100).toFixed(0)}%</span>
+            </div>
+          </div>`;
+        }).join("");
+        return `<article class="coupon-card">
+          <div class="coupon-head">
+            <h3>${escapeHtml(coupon.icone || "🎟️")} ${escapeHtml(coupon.nom)}</h3>
+            <p>${escapeHtml(coupon.desc || "")}</p>
+          </div>
+          ${legsMarkup}
+          <div class="coupon-foot">
+            <div><div class="row-sub">Cote totale</div><div class="coupon-total-odds num">${coupon.estimee ? "~" : ""}${Number(coupon.cote || 0).toFixed(2)}</div></div>
+            <div style="text-align:right"><div class="row-sub">Chance estimée</div><div class="num" style="font-size:17px;font-weight:800">${(Number(coupon.proba || 0) * 100).toFixed(0)}%</div></div>
+          </div>
+        </article>`;
+      }).join("");
+    }
+
+    function renderFinishedMatches() {
+      const container = $("#finished-list");
+      const items = state.finished.items || [];
+      const summary = state.finished.summary;
+      if (summary) {
+        $("#finished-summary").textContent = `${summary.total || 0} matchs archivés · ⚽ ${summary.football || 0} · 🏀 ${summary.basketball || 0} · 🎾 ${summary.tennis || 0}`;
+      }
+      if (!items.length) {
+        container.innerHTML = `<div class="empty-state" style="grid-column:1/-1">Aucun résultat terminé trouvé pour ce filtre.</div>`;
+        $("#finished-pagination").hidden = true;
+        return;
+      }
+      container.innerHTML = items.map((item) => {
+        const [home, away] = teamNames(item);
+        const s1 = pick(item, ["final_score1"], "?");
+        const s2 = pick(item, ["final_score2"], "?");
+        const leagueName = pick(item, ["league_name", "competition", "champ"], "");
+        const when = formatMatchStart(pick(item, ["start_ts", "updated_at"], ""));
+        return `<div class="finished-row">
+          <div class="ticket-teams">
+            <span class="crest-pair">${renderLogoImg(item, "team1", home, "sm")}${renderLogoImg(item, "team2", away, "sm")}</span>
+            <div style="min-width:0">
+              <div class="row-title">${escapeHtml(home)} vs ${escapeHtml(away)}</div>
+              <div class="row-sub">${escapeHtml(sportIcon(item))} ${escapeHtml(sportName(item))}${leagueName ? ` · 🏆 ${escapeHtml(leagueName)}` : ""}${when ? ` · ${escapeHtml(when)}` : ""}</div>
+            </div>
+          </div>
+          <span class="finished-score num">${escapeHtml(s1)} - ${escapeHtml(s2)}</span>
+        </div>`;
+      }).join("");
+
+      const pag = $("#finished-pagination");
+      pag.hidden = state.finished.pages <= 1;
+      $("#finished-page-info").textContent = `Page ${state.finished.page} sur ${state.finished.pages}`;
+      $("#finished-prev").disabled = state.finished.page <= 1;
+      $("#finished-next").disabled = state.finished.page >= state.finished.pages;
+    }
+
+    function renderHealth(health) {
+      const container = $("#system-status");
+      const apis = Array.isArray(health?.apis) ? health.apis : [];
+      if (!apis.length) {
+        container.innerHTML = `<div class="empty-state" style="grid-column:1/-1">Impossible de lire le statut des APIs.</div>`;
+        return;
+      }
+      const statusLabels = {
+        connected: ["Connecté", "ok"],
+        configured: ["Configuré", "ok"],
+        standby: ["En veille", "warn"],
+        rate_limited: ["Limité", "warn"],
+        missing: ["Non configuré", "bad"],
+        error: ["Erreur", "bad"],
+      };
+      container.innerHTML = apis.map((api) => {
+        const [label, dotClass] = statusLabels[String(api.status || "").toLowerCase()] || [text(api.status, "Inconnu"), "warn"];
+        return `<div class="health-card">
+          <div class="health-left">
+            <span class="health-dot ${dotClass}"></span>
+            <div style="min-width:0">
+              <div class="health-name">${escapeHtml(api.name || api.id)}</div>
+              <div class="health-detail">${escapeHtml(api.detail || "")}</div>
+            </div>
+          </div>
+          <span class="status-pill ${dotClass === "ok" ? "won" : dotClass === "bad" ? "lost" : "abstained"}">${escapeHtml(label)}</span>
+        </div>`;
+      }).join("");
+    }
+
+    async function refreshFinished() {
+      const params = new URLSearchParams({
+        page: String(state.finished.page),
+        page_size: "12",
+        sport: state.finished.sport,
+      });
+      if (state.finished.search.trim()) {
+        params.set("q", state.finished.search.trim());
+      }
+      try {
+        const payload = await requestJson(`/api/finished-matches?${params.toString()}`);
+        state.finished.items = Array.isArray(payload.matches) ? payload.matches : [];
+        state.finished.pages = Math.max(1, Number(payload.pages || 1));
+        state.finished.summary = payload.summary || null;
+        renderFinishedMatches();
+      } catch (err) {
+        console.error("Erreur résultats terminés", err);
+      }
+    }
+
+    async function refreshMatches() {
+      if (state.matchesRefreshInProgress) return null;
+      state.matchesRefreshInProgress = true;
+      try {
+        const payload = await requestJson("/api/matches");
+        state.matches = findArray(payload, ["matches", "events", "games", "fixtures", "items", "data"]);
+        state.matchFeedAvailable = true;
+        renderMatches();
+        return true;
+      } catch (error) {
+        state.matchFeedAvailable = false;
+        console.error("Échec de synchronisation des matchs", error);
+        return false;
+      } finally {
+        state.matchesRefreshInProgress = false;
+      }
+    }
+
+    async function refresh() {
+      const syncEl = $("#updated");
+      syncEl.innerHTML = `<span class="live-dot"></span><span>Actualisation…</span>`;
+      const matchPromise = refreshMatches();
+      const finishedPromise = refreshFinished();
+
+      const paths = [
+        ["history", "/api/history?limit=100", ["history", "predictions", "signals", "items", "data"]],
+        ["analyses", "/api/analyses?limit=25", ["analyses", "reviews", "items", "data"]],
+        ["coupons", "/api/coupons", []],
+        ["health", "/api/health", []],
+        ["stats", "/api/stats", []],
+      ];
+      const results = await Promise.allSettled(paths.map(([, path]) => requestJson(path)));
+      const payloads = {};
+      results.forEach((res, idx) => {
+        const [key] = paths[idx];
+        payloads[key] = res.status === "fulfilled" ? res.value : null;
+      });
+
+      if (payloads.history) state.history = findArray(payloads.history, paths[0][2]);
+      if (payloads.analyses) state.analyses = findArray(payloads.analyses, paths[1][2]);
+      if (Array.isArray(payloads.coupons)) state.coupons = payloads.coupons;
+      state.latest = payloads.stats?.latest || null;
+
+      const todayPredictions = state.history.filter((item) => isToday(item));
+      const metrics = payloads.stats?.metrics || {};
+      const winrate = Number(metrics.winrate);
+      const roi = Number(metrics.roi);
+      const profit = Number(metrics.net_profit);
+      const avgOdds = Number(metrics.avg_odds);
+
+      $("#metric-predictions").textContent = String(todayPredictions.length);
+      $("#metric-winrate").textContent = Number.isFinite(winrate) ? `${winrate.toFixed(1)}%` : "—";
+      $("#metric-record").textContent = Number.isFinite(Number(metrics.won))
+        ? `${metrics.won}G / ${metrics.lost || 0}P`
+        : "Tickets réglés";
+
+      const roiEl = $("#metric-roi");
+      roiEl.textContent = Number.isFinite(roi) ? `${roi > 0 ? "+" : ""}${roi.toFixed(1)}%` : "—";
+      roiEl.className = `kpi-value num ${Number.isFinite(roi) ? (roi > 0 ? "pos" : roi < 0 ? "neg" : "") : ""}`;
+
+      const profitEl = $("#metric-profit");
+      profitEl.textContent = Number.isFinite(profit) ? `${profit > 0 ? "+" : ""}${profit.toFixed(2)} u` : "—";
+      profitEl.className = `kpi-value num ${Number.isFinite(profit) ? (profit > 0 ? "pos" : profit < 0 ? "neg" : "") : ""}`;
+
+      $("#metric-avg-odds").textContent = Number.isFinite(avgOdds) && avgOdds > 0 ? `@${avgOdds.toFixed(2)}` : "—";
+
+      await Promise.all([matchPromise, finishedPromise]);
+      renderFeaturedSignal();
+      renderMatches();
+      renderTickets(todayPredictions);
+      renderAnalyses();
+      renderCoupons();
+      renderHealth(payloads.health);
+
+      const failed = results.filter((r) => r.status === "rejected").length + (state.matchFeedAvailable === false ? 1 : 0);
+      syncEl.classList.toggle("error", failed > 0);
+      syncEl.innerHTML = `<span class="live-dot"></span><span>${new Date().toLocaleTimeString("fr-FR")} · ${failed ? `${failed} erreur(s)` : "En direct"}</span>`;
+    }
+
+    document.querySelectorAll("[data-sport]").forEach((button) => {
+      button.addEventListener("click", () => {
+        state.sport = button.dataset.sport;
+        document.querySelectorAll("[data-sport]").forEach((el) => el.setAttribute("aria-pressed", String(el === button)));
+        renderMatches();
+      });
+    });
+
+    document.querySelectorAll("[data-phase]").forEach((button) => {
+      button.addEventListener("click", () => {
+        state.phase = button.dataset.phase;
+        document.querySelectorAll("[data-phase]").forEach((el) => el.setAttribute("aria-pressed", String(el === button)));
+        renderMatches();
+      });
+    });
+
+    document.querySelectorAll("[data-finished-sport]").forEach((button) => {
+      button.addEventListener("click", () => {
+        state.finished.sport = button.dataset.finishedSport;
+        state.finished.page = 1;
+        document.querySelectorAll("[data-finished-sport]").forEach((el) => el.setAttribute("aria-pressed", String(el === button)));
+        refreshFinished();
+      });
+    });
+
+    $("#search").addEventListener("input", renderMatches);
+    let finishedSearchTimer = null;
+    $("#finished-search").addEventListener("input", (event) => {
+      state.finished.search = event.target.value;
+      state.finished.page = 1;
+      window.clearTimeout(finishedSearchTimer);
+      finishedSearchTimer = window.setTimeout(refreshFinished, 240);
+    });
+    $("#finished-prev").addEventListener("click", () => {
+      if (state.finished.page > 1) {
+        state.finished.page -= 1;
+        refreshFinished();
+      }
+    });
+    $("#finished-next").addEventListener("click", () => {
+      if (state.finished.page < state.finished.pages) {
+        state.finished.page += 1;
+        refreshFinished();
+      }
+    });
+    $("#refresh").addEventListener("click", refresh);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) refresh();
+    });
+    document.querySelectorAll(".nav-links a").forEach((link) => {
+      link.addEventListener("click", () => {
+        document.querySelectorAll(".nav-links a").forEach((item) => item.classList.remove("active"));
+        link.classList.add("active");
+      });
+    });
+
+    state.refreshTimer = window.setInterval(refresh, 60000);
+    state.matchesRefreshTimer = window.setInterval(refreshMatches, 15000);
+    refresh();
+  </script>
+</body>
+
+</html>

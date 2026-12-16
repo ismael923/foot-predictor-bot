@@ -14,7 +14,8 @@ from typing import Any
 _SPORTS = {
     1: "football",
     3: "basketball",
-    4: "tennis",
+    4: "basketball",
+    5: "tennis",
 }
 
 
@@ -45,8 +46,7 @@ class MatchPredictionEngine:
         match: Mapping[str, Any],
         regulation_markets: Sequence[Any],
     ) -> dict[str, Any]:
-        sport_id = self._sport_id(match)
-        sport = _SPORTS.get(sport_id)
+        sport = self._resolve_sport(match)
         if sport not in {"football", "basketball"}:
             return {
                 "status": "unsupported_sport",
@@ -130,6 +130,38 @@ class MatchPredictionEngine:
             "btts": result.get("btts", {}),
             "top_scorelines": result.get("top_scorelines", []),
         }
+
+    @classmethod
+    def _resolve_sport(cls, match: Mapping[str, Any]) -> str | None:
+        # Prioriser le libellé explicite et les identifiants canoniques pour éviter
+        # toute collision avec l'ID brut 1xBet 4 (Tennis) vs canonique 4 (Basketball).
+        sport_obj = match.get("sport")
+        sport_name = ""
+        if isinstance(sport_obj, Mapping):
+            sport_name = " ".join(
+                str(sport_obj.get(key) or "")
+                for key in ("name", "nameEng", "fullName", "fullNameEng")
+            )
+        else:
+            sport_name = str(match.get("sport_name") or sport_obj or "")
+        normalized_name = sport_name.strip().casefold()
+        if "tennis" in normalized_name:
+            return "tennis"
+        if "basket" in normalized_name:
+            return "basketball"
+        if "football" in normalized_name or "soccer" in normalized_name:
+            return "football"
+
+        game_id = str(match.get("game_id") or match.get("gameId") or match.get("id") or "")
+        if game_id.startswith("espn_4_"):
+            return "basketball"
+        if game_id.startswith("espn_5_"):
+            return "tennis"
+        if game_id.startswith("espn_1_"):
+            return "football"
+
+        sport_id = cls._sport_id(match)
+        return _SPORTS.get(sport_id) if sport_id is not None else None
 
     @staticmethod
     def _sport_id(match: Mapping[str, Any]) -> int | None:

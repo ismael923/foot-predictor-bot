@@ -1,0 +1,119 @@
+﻿import sqlite3
+import tempfile
+from pathlib import Path
+from unittest import TestCase
+
+from collector import MatchHistoryRepository
+from dashboard_data import get_live_feed
+
+
+class DashboardLiveFeedTests(TestCase):
+    def test_repository_persists_live_clock_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "history.db"
+            repository = MatchHistoryRepository(db_path)
+            repository.record_match(
+                {
+                    "game_id": "espn_1_live",
+                    "team1": "Lorient",
+                    "team2": "Lille",
+                    "status": "LIVE",
+                    "_sport_id": 1,
+                    "_source": "espn",
+                    "timeSec": 1900,
+                    "statusLineStr": "P2 · 31:40",
+                },
+                fav_team=None,
+                fav_odds=None,
+                center_total_line=None,
+                over_odds=None,
+                under_odds=None,
+            )
+            with sqlite3.connect(db_path) as connection:
+                live_clock = connection.execute(
+                    "SELECT current_time_sec, current_status_line "
+                    "FROM matches_history WHERE game_id = ?",
+                    ("espn_1_live",),
+                ).fetchone()
+
+        self.assertEqual(live_clock, (1900.0, "P2 · 31:40"))
+
+    def test_live_feed_returns_fresh_market_quotes_with_each_match(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "dashboard.db"
+            connection = sqlite3.connect(db_path)
+            try:
+                connection.executescript(
+                    """
+                    CREATE TABLE matches_history (
+                        game_id TEXT,
+                        match_number TEXT,
+                        team1 TEXT,
+                        team2 TEXT,
+                        team1_logo_id TEXT,
+                        team2_logo_id TEXT,
+                        status TEXT,
+                        current_score1 INTEGER,
+                        current_score2 INTEGER,
+                        current_time_sec REAL,
+                        current_status_line TEXT,
+                        updated_at TEXT,
+                        start_ts INTEGER,
+                        sport_id INTEGER,
+                        sport_name TEXT,
+                        source TEXT,
+                        team1_logo_url TEXT,
+                        team2_logo_url TEXT,
+                        final_score1 INTEGER,
+                        final_score2 INTEGER
+                    );
+                    CREATE TABLE regulation_markets_history (
+                        game_id TEXT,
+                        market_key TEXT,
+                        group_label TEXT,
+                        label TEXT,
+                        outcome_label TEXT,
+                        group_id INTEGER,
+                        event_type INTEGER,
+                        threshold REAL,
+                        odds REAL,
+                        status TEXT,
+                        updated_at TEXT
+                    );
+                    INSERT INTO matches_history VALUES (
+                        'xbet-1', '123', 'Lorient', 'Lille', NULL, NULL,
+                        'LIVE', 1, 0, 1250, '2e mi-temps', datetime('now'),
+                        1797170400, 1, 'Football', '1xbet', NULL, NULL, NULL, NULL
+                    );
+                    INSERT INTO regulation_markets_history VALUES (
+                        'xbet-1', 'winner:home', 'Résultat du match',
+                        'Victoire Lorient', 'Lorient', 1, 1, NULL, 1.85,
+                        'LIVE', datetime('now')
+                    );
+                    """
+                )
+            finally:
+                connection.close()
+
+            feed = get_live_feed(db_path=db_path)
+
+        self.assertEqual(len(feed["matches"]), 1)
+        match = feed["matches"][0]
+        self.assertEqual(match["source"], "1XBET")
+        self.assertEqual(match["start_ts"], 1797170400)
+        self.assertTrue(match["start_time"].endswith("Z"))
+        self.assertEqual(match["current_time_sec"], 1250)
+        self.assertEqual(match["current_status_line"], "2e mi-temps")
+        self.assertEqual(
+            match["markets"],
+            [
+                {
+                    "key": "winner:home",
+                    "group": "Résultat du match",
+                    "label": "Victoire Lorient",
+                    "outcome": "Lorient",
+                    "threshold": None,
+                    "odds": 1.85,
+                }
+            ],
+        )

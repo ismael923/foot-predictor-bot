@@ -281,9 +281,19 @@ class FootballContextProvider:
                             and rank_number.is_integer()
                             else None
                         )
+                        logos = team.get("logos")
+                        logo_url = None
+                        if isinstance(logos, list):
+                            for logo_item in logos:
+                                if isinstance(logo_item, dict):
+                                    href = _as_text(logo_item.get("href"))
+                                    if href:
+                                        logo_url = href
+                                        break
                         standing = {
                             "team": team_name,
                             "team_id": _as_text(team.get("id")) or None,
+                            "logo_url": logo_url,
                             "rank": rank,
                             "played": stats.get("gamesPlayed"),
                             "wins": stats.get("wins"),

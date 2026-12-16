@@ -16,15 +16,16 @@ import sqlite3
 import threading
 import time
 import unicodedata
+import uuid
 from collections import Counter, deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from html import escape, unescape
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import aiohttp
@@ -36,7 +37,9 @@ try:
         TELEGRAM_CHAT_ID as _CFG_TELEGRAM_CHAT_ID,
         OLLAMA_BASE_URL as _CFG_OLLAMA_BASE_URL,
         OLLAMA_MODEL as _CFG_OLLAMA_MODEL,
+        OLLAMA_SECOND_MODEL as _CFG_OLLAMA_SECOND_MODEL,
         OLLAMA_TIMEOUT_SECONDS as _CFG_OLLAMA_TIMEOUT_SECONDS,
+        OLLAMA_STARTUP_TIMEOUT_SECONDS as _CFG_OLLAMA_STARTUP_TIMEOUT_SECONDS,
         OLLAMA_NUM_CTX as _CFG_OLLAMA_NUM_CTX,
         MATCH_PREDICTION_ENGINE_PATH as _CFG_MATCH_PREDICTION_ENGINE_PATH,
         SPORTS_PREDICTION_MODEL_PATH as _CFG_SPORTS_PREDICTION_MODEL_PATH,
@@ -58,7 +61,9 @@ except ImportError:
     _CFG_HISTORY_DB_PATH = Path(__file__).with_name("football_history.db")
     _CFG_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
     _CFG_OLLAMA_MODEL = "qwen3:0.6b"
+    _CFG_OLLAMA_SECOND_MODEL = "qwen3:1.7b"
     _CFG_OLLAMA_TIMEOUT_SECONDS = 75.0
+    _CFG_OLLAMA_STARTUP_TIMEOUT_SECONDS = 600.0
     _CFG_OLLAMA_NUM_CTX = 4096
     _CFG_MATCH_PREDICTION_ENGINE_PATH = r"D:\AI-Models\match-prediction-engine"
     _CFG_SPORTS_PREDICTION_MODEL_PATH = str(
@@ -109,7 +114,12 @@ try:
     )
 except ValueError:
     MAX_CONSECUTIVE_SAME_MARKET_FAMILY = 3
-MAX_PREDICTIONS_PER_MATCH = 2
+try:
+    MAX_PREDICTIONS_PER_MATCH = max(
+        1, int(os.getenv("MAX_PREDICTIONS_PER_MATCH", "1").strip() or "1")
+    )
+except ValueError:
+    MAX_PREDICTIONS_PER_MATCH = 1
 logger = logging.getLogger(__name__)
 
 
@@ -137,11 +147,26 @@ def _detect_match_sport(match: Mapping[str, Any]) -> str:
     if game_id.startswith("espn_5_"):
         return "tennis"
     sport_id = match.get("_sport_id", match.get("sport_id"))
+    if sport_id == 3:
+        return "basketball"
     if sport_id == 4:
         return "basketball"
     if sport_id == 5:
         return "tennis"
     return "football"
+
+
+REJECTED_LOG_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _rotate_log_if_needed(path: Path, max_bytes: int = REJECTED_LOG_MAX_BYTES) -> None:
+    """Effectue une rotation simple vers `<nom>.1` si le fichier dépasse `max_bytes`."""
+    try:
+        if path.is_file() and path.stat().st_size >= max_bytes:
+            backup = path.with_name(f"{path.name}.1")
+            path.replace(backup)
+    except OSError:
+        pass
 
 
 def log_rejected_match_report(
@@ -266,7 +291,9 @@ def log_rejected_match_report(
             score_str = (
                 f"{float(score):.4f}" if isinstance(score, (int, float)) else "N/A"
             )
-            reasons = list(m.get("rejection_reasons") or ())
+            reasons: list[str] = [
+                str(reason) for reason in (m.get("rejection_reasons") or ())
+            ]
             filter2 = str(m.get("filter2_status") or "")
             if filter2.startswith("REJECTED:"):
                 reasons.append(filter2)
@@ -293,6 +320,7 @@ def log_rejected_match_report(
     for path, content in ((target_report, block), (target_log, compact_line)):
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
+            _rotate_log_if_needed(path)
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(content)
             wrote_any = True
@@ -357,19 +385,6 @@ def _read_positive_setting(name: str, default: float) -> float:
     if not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} doit être un nombre positif")
     return value
-
-
-def _feed_url_for_sport(feed_url: str, sport_id: str) -> str:
-    parts = urlsplit(feed_url)
-    query = [
-        (key, value)
-        for key, value in parse_qsl(parts.query, keep_blank_values=True)
-        if key.casefold() != "sportid"
-    ]
-    query.append(("sportId", sport_id))
-    return urlunsplit(
-        (parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment)
-    )
 
 
 SIGNAL_DROP_PCT = _read_positive_setting("SIGNAL_DROP_PCT", 15.0)
@@ -542,6 +557,10 @@ def _market_family(market: Any) -> str | None:
         return None
 
     market_key = str(market.get("market_key") or market.get("key") or "")
+    if market_key.startswith("ht-total:"):
+        return "Total 1ère mi-temps"
+    if market_key.startswith("goal-range:"):
+        return "Nombre exact de buts"
     if market_key.startswith("yellow-cards:"):
         return "Cartons jaunes"
     if market_key.startswith("corners:"):
@@ -565,6 +584,20 @@ def _market_family(market: Any) -> str | None:
     if group_id in (15, 62):
         return "Total équipe"
     if group_id == 17:
+        sport_id = market.get("sport_id")
+        try:
+            sport_id = int(sport_id) if sport_id is not None else None
+        except (TypeError, ValueError):
+            sport_id = None
+        if sport_id == 4:
+            return "Total points"
+        if sport_id == 5:
+            return "Total jeux"
+        label = _normalize_market_text(_market_text(market))
+        if "points" in label:
+            return "Total points"
+        if "jeux" in label:
+            return "Total jeux"
         return "Total buts"
     if group_id == 2270:
         return "Total pair / impair"
@@ -744,6 +777,163 @@ def _keep_complete_var_markets(markets: list[MarketQuote]) -> list[MarketQuote]:
     return [quote for quote in markets if not quote.key.startswith("var:")]
 
 
+def _is_first_half_label(text: str) -> bool:
+    normalized = _normalize_market_text(text)
+    if re.search(r"\b(?:2[eè]me?|2nd|second)\b", normalized):
+        return False
+    return bool(
+        re.search(
+            r"\b(?:1[eè]re?|1re|1st|first|premiere)\s*(?:mi[-\s]*temps|half)\b|\b1\s*half\b",
+            normalized,
+        )
+    )
+
+
+def _extract_first_half_total_quote(
+    match: Mapping[str, Any],
+    group_id: int | None,
+    event_type: int | None,
+    threshold: float | None,
+    odds: float,
+    is_center: bool,
+    group_label: str,
+    event_label: str,
+    *,
+    is_first_half_context: bool = False,
+) -> MarketQuote | None:
+    """Reconnaît les marchés Total buts en 1ère mi-temps (ex: Plus de 1.5 1ère MT)."""
+    if _detect_match_sport(match) != "football":
+        return None
+    if threshold is None or threshold < 0.5 or threshold > 5.5:
+        return None
+    if not math.isclose(threshold * 2, round(threshold * 2), abs_tol=1e-9):
+        return None
+
+    combined_text = _normalize_market_text(f"{group_label} {event_label}")
+    if not is_first_half_context and not _is_first_half_label(combined_text):
+        return None
+    if event_type in (11, 12, 13, 14) or group_id in (15, 62):
+        return None
+    if re.search(
+        r"\b(?:team|equipe)\s*[12]\b|\bhome\b|\baway\b|\bdomicile\b|\bexterieur\b",
+        combined_text,
+    ):
+        return None
+    if not is_first_half_context and group_id not in (None, 17, 19, 25, 26) and not re.search(
+        r"\b(?:total|buts?|goals?|over|under|plus\s+de|moins\s+de)\b",
+        combined_text,
+    ):
+        return None
+
+    is_over = event_type == 9
+    is_under = event_type == 10
+    if not is_over and not is_under:
+        if re.search(r"\b(?:over|plus\s+de|superieur|more)\b", combined_text):
+            is_over = True
+        elif re.search(r"\b(?:under|moins\s+de|inferieur|less)\b", combined_text):
+            is_under = True
+    if not is_over and not is_under:
+        return None
+
+    side_slug = "over" if is_over else "under"
+    side_label = "Plus de" if is_over else "Moins de"
+    return MarketQuote(
+        key=f"ht-total:{side_slug}:{threshold:g}",
+        label=f"Total. ({threshold:g}) {side_label}. 1ère mi-temps",
+        group_id=group_id or 17,
+        event_type=9 if is_over else 10,
+        odds=odds,
+        threshold=threshold,
+        is_center=is_center,
+        group_label="Total 1ère mi-temps",
+        outcome_label=side_label,
+        sport_id=1,
+    )
+
+
+def _extract_goal_range_quote(
+    match: Mapping[str, Any],
+    group_id: int | None,
+    event_type: int | None,
+    event: Mapping[str, Any],
+    odds: float,
+    is_center: bool,
+    group_label: str,
+    event_label: str,
+) -> MarketQuote | None:
+    """Reconnaît les marchés « Nombre exact de buts / Plage de buts » (ex: De 2 à 4)."""
+    if _detect_match_sport(match) != "football" or group_id == 136:
+        return None
+    combined_text = _normalize_market_text(f"{group_label} {event_label}")
+    if _is_first_half_label(combined_text):
+        return None
+    if re.search(
+        r"\b(?:team|equipe)\s*[12]\b|\bhome\b|\baway\b|\bdomicile\b|\bexterieur\b|"
+        r"\bcorners?\b|\bcartons?\b|\bfautes?\b|\bcards?\b|\bfouls?\b",
+        combined_text,
+    ):
+        return None
+    if not re.search(
+        r"nombre\s*exact|exact\s*(?:number|goals?)|multibut|multi[-\s]*goal|"
+        r"goals?\s*range|plage\s*de\s*buts|total\s+de\s+buts",
+        combined_text,
+    ):
+        return None
+
+    low: int | None = None
+    high: int | None = None
+    range_match = re.search(
+        r"\b(?:de|from|entre)\s+(\d+)\s+(?:a|to|et)\s+(\d+)\b",
+        combined_text,
+    )
+    if range_match is None:
+        range_match = re.search(r"\b(\d+)\s*[-–]\s*(\d+)\b", combined_text)
+    if range_match is not None:
+        low = int(range_match.group(1))
+        high = int(range_match.group(2))
+    else:
+        params = event.get("eventParams")
+        values = params.get("params") if isinstance(params, Mapping) else None
+        if isinstance(values, (list, tuple)) and len(values) >= 2:
+            p0 = _as_int(values[0])
+            p1 = _as_int(values[1])
+            if p0 is not None and p1 is not None:
+                low, high = p0, p1
+        else:
+            single_match = re.search(
+                r"\b(?:exact(?:ement)?|nombre\s+exact)\s*:?\s*(\d+)\b",
+                combined_text,
+            )
+            if single_match is not None:
+                val = int(single_match.group(1))
+                low, high = val, val
+
+    if low is None or high is None or low < 0 or high > 12 or low > high:
+        return None
+
+    outcome_words = set(re.findall(r"[a-z]+", _normalize_market_text(event_label)))
+    is_no = bool(outcome_words.intersection({"non", "no", "false"}))
+    outcome_slug = "no" if is_no else "yes"
+    outcome_label = "Non" if is_no else "Oui"
+    range_label = (
+        f"Nombre exact. De {low} à {high} - {outcome_label}"
+        if low != high
+        else f"Nombre exact. {low} buts - {outcome_label}"
+    )
+    return MarketQuote(
+        key=f"goal-range:{low}:{high}:{outcome_slug}",
+        label=range_label,
+        group_id=group_id or 0,
+        event_type=event_type or 0,
+        odds=odds,
+        threshold=float(low),
+        is_center=is_center,
+        group_label="Nombre exact de buts",
+        outcome_label=outcome_label,
+        sport_id=1,
+    )
+
+
 def _is_blocked_or_unreadable(event: Mapping[str, Any]) -> bool:
     if event.get("blocked") is True:
         return True
@@ -907,6 +1097,8 @@ def _extract_markets(
         _match_sport_id = int(_match_sport_id) if _match_sport_id is not None else None
     except (TypeError, ValueError):
         _match_sport_id = None
+    if _match_sport_id == 3:
+        _match_sport_id = 4
 
     for group in event_groups:
         if not isinstance(group, Mapping):
@@ -967,6 +1159,34 @@ def _extract_markets(
                 markets.append(special_market)
                 continue
             if _is_stat_market_label(group_label, event_label):
+                continue
+
+            ht_total_quote = _extract_first_half_total_quote(
+                match,
+                group_id,
+                event_type,
+                threshold,
+                odds,
+                is_center,
+                group_label,
+                event_label,
+            )
+            if ht_total_quote is not None:
+                markets.append(ht_total_quote)
+                continue
+
+            goal_range_quote = _extract_goal_range_quote(
+                match,
+                group_id,
+                event_type,
+                event,
+                odds,
+                is_center,
+                group_label,
+                event_label,
+            )
+            if goal_range_quote is not None:
+                markets.append(goal_range_quote)
                 continue
 
             if is_labeled_extra_penalties or numeric_extra_penalties_outcome:
@@ -1277,6 +1497,42 @@ def _extract_markets(
                         outcome_label=outcome_label,
                     )
                 )
+    raw_subgames = match.get("subGames") or match.get("subgames")
+    if isinstance(raw_subgames, list):
+        for sub in raw_subgames:
+            if not isinstance(sub, Mapping):
+                continue
+            sub_title = _market_text(sub)
+            period = sub.get("period")
+            if period != 1 and not _is_first_half_label(sub_title):
+                continue
+            sub_groups = sub.get("eventGroups")
+            if not isinstance(sub_groups, list):
+                continue
+            for sub_group in sub_groups:
+                if not isinstance(sub_group, Mapping):
+                    continue
+                sg_id = _as_int(sub_group.get("groupId"))
+                sg_label = _market_text(sub_group)
+                for event in _iter_events(sub_group.get("events", [])):
+                    if _is_blocked_or_unreadable(event):
+                        continue
+                    sg_odds = _as_finite_float(event.get("cf"))
+                    if sg_odds is None or sg_odds <= 0:
+                        continue
+                    ht_quote = _extract_first_half_total_quote(
+                        match,
+                        sg_id,
+                        _as_int(event.get("type")),
+                        _event_threshold(event),
+                        sg_odds,
+                        event.get("isCenter") is True,
+                        sg_label,
+                        _market_text(event).strip(),
+                        is_first_half_context=True,
+                    )
+                    if ht_quote is not None:
+                        markets.append(ht_quote)
     return _keep_complete_var_markets(_unique_market_keys(markets))
 
 
@@ -1318,6 +1574,32 @@ def _extract_flat_markets(match: Mapping[str, Any]) -> list[MarketQuote]:
             markets.append(special_market)
             continue
         if _is_stat_market_label(group_label, event_label):
+            continue
+        ht_total_quote = _extract_first_half_total_quote(
+            match,
+            group_id,
+            event_type,
+            threshold,
+            odds,
+            event.get("isCenter") is True,
+            group_label,
+            event_label,
+        )
+        if ht_total_quote is not None:
+            markets.append(ht_total_quote)
+            continue
+        goal_range_quote = _extract_goal_range_quote(
+            match,
+            group_id,
+            event_type,
+            event,
+            odds,
+            event.get("isCenter") is True,
+            group_label,
+            event_label,
+        )
+        if goal_range_quote is not None:
+            markets.append(goal_range_quote)
             continue
         if group_id in (77, 776, 1094):
             continue
@@ -2031,6 +2313,15 @@ def _add_strong_signal_badge(
 def _telegram_team_logo_url(
     match: Mapping[str, Any], team_number: int
 ) -> str | None:
+    try:
+        from src.api_endpoints import TeamLogoEndpoints
+
+        allowed_hosts = TeamLogoEndpoints.ALLOWED_IMAGE_HOSTS
+    except ImportError:
+        allowed_hosts = frozenset(
+            {"v3.traincdn.com", "a.espncdn.com", "www.thesportsdb.com", "r2.thesportsdb.com"}
+        )
+
     image_url = match.get(f"team{team_number}_logo_url")
     if isinstance(image_url, str) and image_url.strip():
         candidate = image_url.strip()
@@ -2041,13 +2332,12 @@ def _telegram_team_logo_url(
         if parsed is not None:
             host = (parsed.hostname or "").casefold()
             trusted_host = (
-                host == "traincdn.com"
+                host in allowed_hosts
                 or host.endswith(".traincdn.com")
-                or host == "espncdn.com"
                 or host.endswith(".espncdn.com")
             )
             if (
-                parsed.scheme == "https"
+                parsed.scheme in ("http", "https")
                 and trusted_host
                 and parsed.username is None
                 and parsed.password is None
@@ -2055,12 +2345,97 @@ def _telegram_team_logo_url(
                 return candidate
 
     logo_id = normalize_logo_id(match.get(f"team{team_number}_logo_id"))
-    if logo_id is None:
-        return None
-    return (
-        "https://v3.traincdn.com/resized/size160/"
-        f"sfiles/logo_teams/{logo_id}.png"
-    )
+    if logo_id is not None:
+        return (
+            "https://v3.traincdn.com/resized/size160/"
+            f"sfiles/logo_teams/{logo_id}.png"
+        )
+
+    team_name = str(match.get(f"team{team_number}") or "").strip()
+    if team_name:
+        try:
+            from team_logo_service import resolve_team_logo
+
+            resolved = resolve_team_logo(
+                team_name,
+                sport=_detect_match_sport(match),
+                allow_remote=True,
+            )
+            resolved_url = resolved.get("logo_url")
+            if isinstance(resolved_url, str) and resolved_url.strip():
+                return resolved_url.strip()
+        except Exception:
+            pass
+    return None
+
+
+def _build_multipart_form_data(
+    fields: Mapping[str, str],
+    files: Sequence[tuple[str, str, bytes, str]],
+) -> tuple[bytes, str]:
+    """Encode des champs et fichiers images en multipart/form-data (stdlib pure)."""
+    boundary = f"----OryxBoundary{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for name, value in fields.items():
+        chunks.append(f"--{boundary}\r\n".encode("ascii"))
+        chunks.append(
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8")
+        )
+        chunks.append(str(value).encode("utf-8"))
+        chunks.append(b"\r\n")
+    for field_name, filename, payload, content_type in files:
+        chunks.append(f"--{boundary}\r\n".encode("ascii"))
+        chunks.append(
+            (
+                f'Content-Disposition: form-data; name="{field_name}"; '
+                f'filename="{filename}"\r\n'
+                f"Content-Type: {content_type}\r\n\r\n"
+            ).encode("utf-8")
+        )
+        chunks.append(payload)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("ascii"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def _fetch_raster_team_logos(
+    match: Mapping[str, Any],
+) -> list[tuple[str, bytes, str]]:
+    """Télécharge les logos raster (PNG/JPG/WEBP) des 2 équipes pour upload Telegram."""
+    logos: list[tuple[str, bytes, str]] = []
+    sport = _detect_match_sport(match)
+    try:
+        from team_logo_service import get_team_logo_image
+    except ImportError:
+        return logos
+
+    ext_by_ctype = {
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/webp": "webp",
+    }
+    for team_number in (1, 2):
+        team_name = str(match.get(f"team{team_number}") or "").strip()
+        logo_id = normalize_logo_id(match.get(f"team{team_number}_logo_id"))
+        existing_url = _telegram_team_logo_url(match, team_number)
+        if not team_name and not logo_id and not existing_url:
+            continue
+        try:
+            data, content_type, _ = get_team_logo_image(
+                team_name or f"Team {team_number}",
+                sport=sport,
+                logo_id=logo_id,
+                existing_url=existing_url,
+            )
+        except Exception:
+            continue
+        ext = ext_by_ctype.get(content_type.lower())
+        if not ext or not data:
+            # Telegram n'accepte pas image/svg+xml en sendPhoto/sendMediaGroup
+            continue
+        logos.append((f"team{team_number}.{ext}", data, content_type))
+    return logos
 
 
 def send_prediction_message(
@@ -2068,49 +2443,58 @@ def send_prediction_message(
     match: Mapping[str, Any],
     signal: SignalReport | None = None,
 ) -> bool:
-    logo_urls = [
-        logo_url
-        for team_number in (1, 2)
-        if (logo_url := _telegram_team_logo_url(match, team_number)) is not None
-    ]
-    if not logo_urls:
-        return send_message(text, signal)
-
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         raise RuntimeError("TELEGRAM_BOT_TOKEN ou TELEGRAM_CHAT_ID manquant dans .env")
 
-    caption = _add_strong_signal_badge(text, signal)
-    media = [{"type": "photo", "media": logo_url} for logo_url in logo_urls]
-    media[0]["caption"] = caption
-    media[0]["parse_mode"] = "HTML"
-    method = "sendMediaGroup" if len(media) > 1 else "sendPhoto"
-    payload: dict[str, Any] = {"chat_id": chat_id}
-    if method == "sendMediaGroup":
-        payload["media"] = media
-    else:
-        payload.update(
-            {
-                "photo": media[0]["media"],
-                "caption": caption,
-                "parse_mode": "HTML",
-            }
-        )
+    full_text = _add_strong_signal_badge(text, signal)
+    raster_logos = _fetch_raster_team_logos(match)
+    if not raster_logos:
+        return send_message(text, signal)
 
+    caption_too_long = len(full_text) > 1000
+    if caption_too_long:
+        team1 = escape(str(match.get("team1") or "Équipe 1"))
+        team2 = escape(str(match.get("team2") or "Équipe 2"))
+        competition = _format_match_competition(match)
+        comp_line = f"\n🏆 <b>{escape(competition)}</b>" if competition else ""
+        caption = f"◆ <b>ORYX · PREMIUM</b>{comp_line}\n🏟 <b>{team1} vs {team2}</b>"
+    else:
+        caption = full_text
+
+    if len(raster_logos) >= 2:
+        method = "sendMediaGroup"
+        media = [
+            {"type": "photo", "media": "attach://logo1", "caption": caption, "parse_mode": "HTML"},
+            {"type": "photo", "media": "attach://logo2"},
+        ]
+        fields = {"chat_id": chat_id, "media": json.dumps(media, ensure_ascii=False)}
+        files = [
+            ("logo1", raster_logos[0][0], raster_logos[0][1], raster_logos[0][2]),
+            ("logo2", raster_logos[1][0], raster_logos[1][1], raster_logos[1][2]),
+        ]
+    else:
+        method = "sendPhoto"
+        fields = {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"}
+        files = [("photo", raster_logos[0][0], raster_logos[0][1], raster_logos[0][2])]
+
+    body, content_type_header = _build_multipart_form_data(fields, files)
     restore_getaddrinfo = _temporarily_force_ipv4()
     try:
         for attempt in range(1, 4):
             try:
                 request = Request(
                     f"{TELEGRAM_API}/bot{token}/{method}",
-                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    data=body,
+                    headers={"Content-Type": content_type_header},
                 )
-                with urlopen(request, timeout=20) as response:
+                with urlopen(request, timeout=25) as response:
                     result = json.loads(response.read().decode("utf-8"))
                 if result.get("ok"):
-                    logger.info("Pronostic Telegram envoyé avec les logos des équipes")
+                    logger.info("Pronostic Telegram envoyé avec les logos des équipes (%s)", method)
+                    if caption_too_long:
+                        return send_message(text, signal)
                     return True
                 logger.warning(
                     "Envoi Telegram avec logos refusé (code %s)",
@@ -2135,6 +2519,115 @@ def send_prediction_message(
 
     logger.info("Envoi du pronostic Telegram en texte seul après échec des logos")
     return send_message(text, signal)
+
+
+def _telegram_plain_text(text: str) -> str:
+    return unescape(re.sub(r"</?[A-Za-z][^>]*>", "", text))
+
+
+def _telegram_text_chunks(text: str, max_units: int = 4000) -> list[str]:
+    chunks: list[str] = []
+    current: list[str] = []
+    current_units = 0
+    for character in text:
+        units = 2 if ord(character) > 0xFFFF else 1
+        if current_units + units > max_units:
+            chunks.append("".join(current))
+            current = []
+            current_units = 0
+        current.append(character)
+        current_units += units
+    if current:
+        chunks.append("".join(current))
+    return chunks
+
+
+def _is_telegram_format_error(description: Any) -> bool:
+    if not isinstance(description, str):
+        return False
+    normalized = description.casefold()
+    return any(
+        phrase in normalized
+        for phrase in (
+            "message is too long",
+            "can't parse entities",
+            "cannot parse entities",
+            "unsupported start tag",
+            "can't find end tag",
+        )
+    )
+
+
+def _send_telegram_plain_fallback(
+    token: str,
+    chat_id: str,
+    text: str,
+) -> bool:
+    plain_text = _telegram_plain_text(text)
+    if not plain_text.strip():
+        logger.error("Le message Telegram est vide après simplification")
+        return False
+    chunks = _telegram_text_chunks(plain_text)
+    for chunk_index, chunk in enumerate(chunks, 1):
+        delivered = False
+        for attempt in range(1, 4):
+            try:
+                request = Request(
+                    f"{TELEGRAM_API}/bot{token}/sendMessage",
+                    data=urlencode(
+                        {
+                            "chat_id": chat_id,
+                            "text": chunk,
+                            "disable_web_page_preview": True,
+                        }
+                    ).encode("utf-8"),
+                )
+                with urlopen(request, timeout=15) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                if payload.get("ok"):
+                    delivered = True
+                    break
+                error_code = payload.get("error_code", 500)
+                logger.warning(
+                    "Échec Telegram du texte simplifié (%s : %s), bloc %s/%s",
+                    error_code,
+                    payload.get("description", "Erreur inconnue"),
+                    chunk_index,
+                    len(chunks),
+                )
+                if error_code in (400, 401, 403):
+                    return False
+            except HTTPError as exc:
+                logger.warning(
+                    "HTTP Telegram %s pour le texte simplifié, bloc %s/%s",
+                    exc.code,
+                    chunk_index,
+                    len(chunks),
+                )
+                if exc.code in (400, 401, 403):
+                    return False
+            except (URLError, TimeoutError, OSError, ValueError) as exc:
+                logger.warning(
+                    "Échec du texte simplifié Telegram (%s), bloc %s/%s, tentative %s/3",
+                    type(exc).__name__,
+                    chunk_index,
+                    len(chunks),
+                    attempt,
+                )
+            if attempt < 3:
+                time.sleep(2 * attempt)
+        if not delivered:
+            logger.error(
+                "Bloc Telegram %s/%s non envoyé après trois tentatives",
+                chunk_index,
+                len(chunks),
+            )
+            return False
+    logger.info(
+        "Message Telegram envoyé en texte simplifié (%d bloc(s))",
+        len(chunks),
+    )
+    return True
 
 
 def send_message(text: str, signal: SignalReport | None = None) -> bool:
@@ -2176,6 +2669,15 @@ def send_message(text: str, signal: SignalReport | None = None) -> bool:
                     attempt,
                 )
                 if error_code in (400, 401, 403):
+                    if error_code == 400 and _is_telegram_format_error(description):
+                        logger.info(
+                            "Nouvel essai Telegram en texte simplifié après rejet du format HTML"
+                        )
+                        return _send_telegram_plain_fallback(
+                            token,
+                            chat_id,
+                            text,
+                        )
                     return False
             except HTTPError as exc:
                 error_code = exc.code
@@ -2187,6 +2689,22 @@ def send_message(text: str, signal: SignalReport | None = None) -> bool:
                     body[:200],
                 )
                 if error_code in (400, 401, 403):
+                    if error_code == 400:
+                        try:
+                            error_payload = json.loads(body)
+                        except ValueError:
+                            error_payload = {}
+                        if _is_telegram_format_error(
+                            error_payload.get("description")
+                        ):
+                            logger.info(
+                                "Nouvel essai Telegram en texte simplifié après rejet du format HTML"
+                            )
+                            return _send_telegram_plain_fallback(
+                                token,
+                                chat_id,
+                                text,
+                            )
                     return False
             except URLError as exc:
                 logger.warning(
@@ -2504,6 +3022,55 @@ async def _run_command_listener(processor: "GameEventProcessor") -> None:
                     )
 
 
+def _format_match_competition(match: Mapping[str, Any]) -> str | None:
+    """Formate le nom du pays et du championnat/ligue pour les alertes Telegram."""
+    direct = match.get("league_name")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+
+    country = ""
+    raw_country = match.get("country")
+    if isinstance(raw_country, Mapping):
+        for key in ("name", "nameFr", "nameEn", "nameEng", "title"):
+            val = raw_country.get(key)
+            if isinstance(val, str) and val.strip():
+                country = val.strip()
+                break
+    elif isinstance(raw_country, str) and raw_country.strip():
+        country = raw_country.strip()
+    if not country:
+        for key in ("countryName", "regionName"):
+            val = match.get(key)
+            if isinstance(val, str) and val.strip():
+                country = val.strip()
+                break
+
+    league = ""
+    liga = match.get("liga")
+    if isinstance(liga, Mapping):
+        for key in ("name", "fullName", "nameFr", "nameEng", "fullNameEng"):
+            val = liga.get(key)
+            if isinstance(val, str) and val.strip():
+                league = val.strip()
+                break
+    for key in ("competition", "competition_name", "champ", "league"):
+        if league:
+            break
+        val = match.get(key)
+        if isinstance(val, str) and val.strip():
+            league = val.strip()
+    if not league:
+        ext = match.get("external_context")
+        if isinstance(ext, Mapping) and isinstance(ext.get("league_name"), str):
+            league = ext["league_name"].strip()
+
+    if not league:
+        return country or None
+    if country and country.casefold() not in league.casefold():
+        return f"{country} · {league}"
+    return league
+
+
 def format_prediction_message(
     match: Mapping[str, Any],
     analysis: GameAnalysis,
@@ -2614,7 +3181,23 @@ def format_prediction_message(
             return f"📅 {date_label}\n⏳ Coup d'envoi dans <b>{total_min} min {sec:02d} s</b>"
         return f"📅 {date_label}\n⏳ Coup d'envoi dans <b>{sec} s</b>"
 
-    lines: list[str] = []
+    sport_slug = _detect_match_sport(match)
+    if sport_slug == "tennis":
+        sport_icon = "🎾"
+        sport_display = "TENNIS"
+    elif sport_slug == "basketball":
+        sport_icon = "🏀"
+        sport_display = "BASKETBALL"
+    else:
+        sport_icon = "⚽"
+        sport_display = "FOOTBALL"
+    competition = _format_match_competition(match)
+    lines: list[str] = [
+        "◆ <b>ORYX · PREMIUM</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"{sport_icon} <b>MATCH INTELLIGENCE · {sport_display}</b>",
+        "",
+    ]
     if (
         signal is not None
         and signal.STRONG_SIGNAL
@@ -2626,10 +3209,19 @@ def format_prediction_message(
         largest_drop = max(item.drop_pct for item in signal.signals)
         lines.append(f"🚨 SIGNAL FORT (Chute de cote -{largest_drop:.1f}%)")
     if is_prematch:
-        lines.append("⚽ PRE-MATCH")
+        lines.append(f"{sport_icon} PRE-MATCH")
     else:
         lines.append(f"🔴 LIVE · Score : {int(score1)} - {int(score2)}")
+    if competition:
+        lines.append(f"🏆 <b>{escape(competition)}</b>")
     lines.append(f"🏟 <b>{escape(team1_name.upper())} vs {escape(team2_name.upper())}</b>")
+    odds_source = (
+        ai_review.get("odds_source")
+        if isinstance(ai_review, Mapping)
+        else None
+    )
+    if isinstance(odds_source, str) and odds_source.strip():
+        lines.append(f"📡 Cotes : <b>{escape(odds_source.strip())}</b>")
     approved_decision = (
         ai_review.get("decision")
         if isinstance(ai_review, Mapping) and ai_review.get("approved") is True
@@ -2723,7 +3315,7 @@ def format_prediction_message(
             pass
         return "\n".join(lines)
 
-    if isinstance(decision, Mapping):
+    if isinstance(decision, Mapping) and isinstance(ai_review, Mapping):
         label = str(decision.get("label") or decision.get("market_key") or "Marché")
         odds = decision.get("odds")
         confidence = decision.get("confidence_pct")
@@ -2731,10 +3323,13 @@ def format_prediction_message(
         selection_source = str(
             ai_review.get("selection_source") or "Ollama"
         ).strip()
+        ai_diagnostics = ai_review.get("ai_diagnostics")
+        if not isinstance(ai_diagnostics, (list, tuple)):
+            ai_diagnostics = []
         ollama_reason = next(
             (
                 str(item.get("reason") or "").strip()
-                for item in ai_review.get("ai_diagnostics", [])
+                for item in ai_diagnostics
                 if isinstance(item, Mapping)
                 and str(item.get("provider") or "").casefold()
                 == selection_source.casefold()
@@ -2743,6 +3338,7 @@ def format_prediction_message(
             "",
         )
         lines.append(f"🎯 <b>PRONOSTIC · {escape(selection_source.upper())}</b>")
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
         lines.append(f"<b>{escape(label)}</b>")
         if isinstance(odds, (int, float)) and math.isfinite(float(odds)):
             lines.append(f"💹 Cote : <b>@{float(odds):g}</b>")
@@ -2752,12 +3348,17 @@ def format_prediction_message(
             lines.append(f"📈 Historique : <b>{history_summary}</b>")
         if ollama_reason:
             lines.append(f"📝 {escape(ollama_reason[:220])}")
-        lines.append("⚠️ Pronostic non garanti · estimation indicative.")
         return "\n".join(lines)
+
+    _match_sport_id: int | None = None
+    raw_sport_id = match.get("_sport_id") or match.get("sport_id")
+    try:
+        _match_sport_id = int(raw_sport_id) if raw_sport_id is not None else None
+    except (TypeError, ValueError):
+        _match_sport_id = None
 
     indicative_markets = []
     if ai_review is not None:
-        _match_sport_id = match.get("_sport_id") or match.get("sport_id")
         indicative_markets = [
             market
             for market in (ai_review.get("indicative_markets") or [])
@@ -3148,6 +3749,7 @@ class GameEventProcessor:
         history_repository: Any | None = None,
         ai_brain: Any | None = None,
         ollama_reviewer: Any | None = None,
+        ollama_booster_reviewer: Any | None = None,
         ai_analysis_generator: Callable[[dict[str, Any]], str] | None = None,
         football_ou_model: Any | None = None,
         match_prediction_engine: Any | None = None,
@@ -3158,6 +3760,7 @@ class GameEventProcessor:
         self._history_repository = history_repository
         self.ai_brain = ai_brain
         self._ollama_reviewer = ollama_reviewer
+        self._ollama_booster_reviewer = ollama_booster_reviewer
         self._football_ou_model = football_ou_model
         self._match_prediction_engine = match_prediction_engine
         self._sports_prediction_model = sports_prediction_model
@@ -3218,7 +3821,9 @@ class GameEventProcessor:
                 (over, under)
                 for over in over_quotes
                 for under in under_quotes
-                if math.isclose(over.threshold, under.threshold, abs_tol=1e-6)
+                if over.threshold is not None
+                and under.threshold is not None
+                and math.isclose(over.threshold, under.threshold, abs_tol=1e-6)
             ),
             None,
         )
@@ -3363,11 +3968,15 @@ class GameEventProcessor:
         return "seuils_non_atteints"
 
     def _external_reviewers(self) -> list[tuple[str, Any]]:
-        return (
-            [("Ollama", self._ollama_reviewer)]
-            if self._ollama_reviewer is not None
-            else []
-        )
+        reviewers: list[tuple[str, Any]] = []
+        if self._ollama_reviewer is not None:
+            reviewers.append(("Ollama", self._ollama_reviewer))
+        return reviewers
+
+    @staticmethod
+    def _confirmed_odds_source(match: Mapping[str, Any]) -> str | None:
+        source = str(match.get("_source") or "").strip().casefold()
+        return "1xBet API" if source == "1xbet" else None
 
     def _consult_external_reviewers(
         self,
@@ -3420,6 +4029,28 @@ class GameEventProcessor:
         )
 
         if not reviewers:
+            odds_source = self._confirmed_odds_source(match)
+            if (
+                odds_source is not None
+                and review.get("approved") is True
+                and isinstance(local_decision, Mapping)
+                and local_decision.get("qualified") is True
+            ):
+                review["odds_source"] = odds_source
+                review["selection_source"] = "Terminat-AI"
+                review["motif_abstention"] = None
+                review["ai_diagnostics"].append(
+                    {
+                        "provider": "Terminat-AI",
+                        "status": "sélection",
+                        "market": str(local_decision.get("label") or local_key),
+                        "reason": (
+                            "Mode léger sans Ollama : sélection statistique "
+                            "qualifiée Terminat-AI retenue."
+                        ),
+                    }
+                )
+                return
             self._fallback_to_local_approval(
                 review,
                 candidates,
@@ -3439,13 +4070,36 @@ class GameEventProcessor:
         candidates_for_analysis = (
             candidates if analysis_candidates is None else analysis_candidates
         )
+        try:
+            from ollama_reviewer import audit_1xbet_odds
+
+            odds_audit = audit_1xbet_odds(candidates_for_analysis)
+        except (ImportError, RuntimeError, ValueError, TypeError):
+            odds_audit = {
+                "status": "clear",
+                "severe": False,
+                "anomalies": [],
+                "suspicious_keys": [],
+            }
         candidate_payload = []
         for item in candidates_for_analysis:
-            if not isinstance(item, Mapping) or item.get("qualified") is not True:
+            if not isinstance(item, Mapping):
+                continue
+            market_key = item.get("market_key")
+            odds = item.get("odds")
+            if not isinstance(market_key, str) or not market_key.strip():
+                continue
+            if (
+                not isinstance(odds, (int, float))
+                or isinstance(odds, bool)
+                or not math.isfinite(float(odds))
+                or odds <= 1
+            ):
                 continue
             candidate = dict(item)
-            candidate["ticket_eligible"] = True
-            candidate["terminat_ai_qualified"] = True
+            is_qualified = item.get("qualified") is True
+            candidate["ticket_eligible"] = is_qualified
+            candidate["terminat_ai_qualified"] = is_qualified
             candidate_payload.append(candidate)
         candidate_by_key = {
             item["market_key"]: item
@@ -3476,11 +4130,12 @@ class GameEventProcessor:
                 )
             return
 
-        if str(match.get("_source") or "").strip().casefold() != "1xbet":
+        odds_source = self._confirmed_odds_source(match)
+        if odds_source is None:
             self._fallback_to_local_approval(
                 review,
                 candidates,
-                "Cotes 1xBet non confirmées; analyse Ollama ignorée",
+                "Source des cotes non confirmée; analyse Ollama ignorée",
             )
             for provider_name, _ in reviewers:
                 review["ai_diagnostics"].append(
@@ -3488,11 +4143,12 @@ class GameEventProcessor:
                         "provider": provider_name,
                         "status": "non consultée",
                         "market": "aucun",
-                        "reason": "La source des cotes du match n'est pas 1xBet",
+                        "reason": "Aucun fournisseur de cotes vérifié pour ce match",
                         "markets_analyzed": 0,
                     }
                 )
             return
+        review["odds_source"] = odds_source
 
         now = time.monotonic()
         last_analysis_at = self._last_ai_analysis_at.get(game_id)
@@ -3535,12 +4191,7 @@ class GameEventProcessor:
         review_context = {
             "sport": match.get("sport_name") or match.get("sport"),
             "sport_id": match.get("_sport_id", match.get("sport_id")),
-            "odds_source": (
-                "1xBet API"
-                if str(match.get("_source") or "").strip().casefold()
-                == "1xbet"
-                else "Source de cote non confirmée"
-            ),
+            "odds_source": odds_source,
             "competition": match.get("competition")
             or match.get("competition_name"),
             "start_time": match.get("start_time") or match.get("start_ts"),
@@ -3573,8 +4224,11 @@ class GameEventProcessor:
                 if isinstance(match.get("sports_prediction_model"), Mapping)
                 else None
             ),
+            "odds_anomaly_audit": odds_audit,
         }
         reviewer_results: list[tuple[str, str | None, str]] = []
+        primary_selection_key: str | None = None
+        primary_selection_reason = ""
         for provider_name, reviewer in reviewers:
             provider_backoff_until = self._provider_backoff_until.get(
                 provider_name,
@@ -3592,7 +4246,30 @@ class GameEventProcessor:
                 )
                 continue
             try:
-                response = reviewer.analyze_match(review_context, candidate_payload)
+                if (
+                    provider_name == "Ollama-Booster"
+                    and hasattr(reviewer, "review_selection")
+                ):
+                    if primary_selection_key is None:
+                        review["ai_diagnostics"].append(
+                            {
+                                "provider": provider_name,
+                                "status": "non_consulté",
+                                "market": "aucun",
+                                "reason": (
+                                    "Premier arbitre sans sélection à vérifier."
+                                ),
+                            }
+                        )
+                        continue
+                    response = reviewer.review_selection(
+                        review_context,
+                        candidate_payload,
+                        primary_market_key=primary_selection_key,
+                        primary_reason=primary_selection_reason,
+                    )
+                else:
+                    response = reviewer.analyze_match(review_context, candidate_payload)
                 if response is None:
                     review["ai_diagnostics"].append(
                         {
@@ -3613,14 +4290,41 @@ class GameEventProcessor:
                     web_research = getattr(response, "web_research", None)
                 if selected_key is not None and not isinstance(selected_key, str):
                     raise ValueError("La clé de marché retournée n'est pas valide")
-                if selected_key is not None and (
-                    selected_key not in candidate_by_key
-                    or selected_key not in evaluated_by_key
-                    or evaluated_by_key[selected_key].get("qualified") is not True
+                if (
+                    selected_key is not None
+                    and odds_audit.get("severe") is True
+                    and selected_key in odds_audit.get("suspicious_keys", [])
                 ):
                     rejection_reason = (
-                        "Sélection bloquée : marché non admissible selon les filtres "
-                        "statistiques locaux."
+                        "Cote bloquée : anomalie critique vérifiable détectée "
+                        "par le détective des cotes."
+                    )
+                    review["ai_diagnostics"].append(
+                        {
+                            "provider": provider_name,
+                            "status": "cote suspecte",
+                            "market": str(selected_key),
+                            "reason": rejection_reason,
+                            "odds_audit": odds_audit,
+                            "markets_analyzed": (
+                                response.get("markets_analyzed", len(candidate_payload))
+                                if isinstance(response, Mapping)
+                                else getattr(
+                                    response,
+                                    "markets_analyzed",
+                                    len(candidate_payload),
+                                )
+                            ),
+                        }
+                    )
+                    reviewer_results.append((provider_name, None, rejection_reason))
+                    continue
+                if selected_key is not None and (
+                    selected_key not in candidate_by_key
+                ):
+                    rejection_reason = (
+                        "Sélection bloquée : marché absent des candidats réels "
+                        "ayant une cote 1xBet vérifiable."
                     )
                     review["ai_diagnostics"].append(
                         {
@@ -3642,17 +4346,42 @@ class GameEventProcessor:
                     reviewer_results.append(
                         (provider_name, None, rejection_reason)
                     )
-                    break
+                    continue
+                if (
+                    selected_key is not None
+                    and candidate_by_key[selected_key].get("ticket_eligible")
+                    is not True
+                ):
+                    rejection_reason = (
+                        "Sélection refusée : le marché ne satisfait pas les "
+                        "filtres statistiques locaux."
+                    )
+                    review["ai_diagnostics"].append(
+                        {
+                            "provider": provider_name,
+                            "status": "sélection rejetée",
+                            "market": str(selected_key),
+                            "reason": rejection_reason,
+                            "markets_analyzed": len(candidate_payload),
+                        }
+                    )
+                    reviewer_results.append(
+                        (provider_name, None, rejection_reason)
+                    )
+                    continue
                 if not isinstance(selection_reason, str) or not selection_reason.strip():
                     raise ValueError("L'IA n'a fourni aucune justification textuelle")
                 result_reason = selection_reason.strip()
                 reviewer_results.append((provider_name, selected_key, result_reason))
+                if provider_name == "Ollama" and selected_key is not None:
+                    primary_selection_key = selected_key
+                    primary_selection_reason = result_reason
                 selected_market = (
                     evaluated_by_key.get(selected_key)
                     if selected_key is not None
                     else None
                 )
-                diagnostic = {
+                diagnostic: dict[str, Any] = {
                     "provider": provider_name,
                     "status": (
                         "sélection" if selected_key is not None else "abstention"
@@ -3687,10 +4416,14 @@ class GameEventProcessor:
                                     diagnostic[field] = selected_market[field]
                     if isinstance(web_research, str) and web_research.strip():
                         diagnostic["web_research"] = web_research.strip()[:6000]
+                if provider_name == "Ollama-Booster" and selected_key is not None:
+                    diagnostic["market_key"] = selected_key
+                    diagnostic["role"] = "second_pass_confirmation"
                 review["ai_diagnostics"].append(diagnostic)
-                break
             except Exception as exc:
                 status_code = getattr(exc, "status_code", None)
+                if not isinstance(status_code, int) or isinstance(status_code, bool):
+                    status_code = None
                 is_rate_limited = status_code == 429
                 if is_rate_limited:
                     retry_after = getattr(exc, "retry_after", None)
@@ -3698,8 +4431,19 @@ class GameEventProcessor:
                     headers = getattr(response, "headers", {})
                     if retry_after is None and isinstance(headers, Mapping):
                         retry_after = headers.get("retry-after")
+                    if isinstance(retry_after, (int, float)):
+                        retry_after_value: float | None = float(retry_after)
+                    elif isinstance(retry_after, str):
+                        try:
+                            retry_after_value = float(retry_after.strip())
+                        except (TypeError, ValueError):
+                            retry_after_value = None
+                    else:
+                        retry_after_value = None
                     try:
-                        backoff_sec = float(retry_after)
+                        backoff_sec = (
+                            retry_after_value if retry_after_value is not None else 60.0
+                        )
                     except (TypeError, ValueError):
                         backoff_sec = 60.0
                     if not math.isfinite(backoff_sec) or backoff_sec <= 0:
@@ -3716,20 +4460,24 @@ class GameEventProcessor:
                         backoff_sec,
                     )
                 logger.warning(
-                    "Échec de l'analyse %s pour %s (%s): %s",
+                    "Échec de l'analyse %s pour %s (%s): %s: %s",
                     provider_name,
                     game_id,
                     phase,
                     f"HTTP {status_code}" if status_code else type(exc).__name__,
+                    str(exc)[:300],
                 )
-                diagnostic = {
+                diagnostic: dict[str, Any] = {
                     "provider": provider_name,
                     "status": "rate_limited" if is_rate_limited else "erreur",
                     "market": "aucun",
                     "reason": (
                         f"Limite {provider_name} atteinte (HTTP 429)"
                         if is_rate_limited
-                        else f"Échec de l'analyse {provider_name}"
+                        else (
+                            f"Échec de l'analyse {provider_name}: "
+                            f"{str(exc).strip()[:300] or type(exc).__name__}"
+                        )
                     ),
                 }
                 if isinstance(status_code, int):
@@ -3758,13 +4506,90 @@ class GameEventProcessor:
                 for name, selected_key, _ in reviewer_results
                 if selected_key is None
             ]
-            review["approved"] = False
-            review["decision"] = None
             rejected_selection = any(
                 "marché non admissible" in reason.casefold()
                 for _, selected_key, reason in reviewer_results
                 if selected_key is None
             )
+            explicit_block = any(
+                phrase in reason.casefold()
+                for _, selected_key, reason in reviewer_results
+                if selected_key is None
+                for phrase in (
+                    "insuffis",
+                    "donnée",
+                    "donnee",
+                    "rentab",
+                    "admissib",
+                    "suspect",
+                    "anomal",
+                    "rejet",
+                    "invalid",
+                )
+            )
+            local_fallback = None
+            if (
+                len(reviewers) == 1
+                and reviewers[0][0] == "Ollama"
+                and len(reviewer_results) == 1
+                and not rejected_selection
+                and not explicit_block
+                and isinstance(candidates, (list, tuple))
+            ):
+                suspicious_keys = set(odds_audit.get("suspicious_keys", ()))
+                local_fallback = next(
+                    (
+                        candidate
+                        for candidate in candidates
+                        if isinstance(candidate, Mapping)
+                        and candidate.get("qualified") is True
+                        and isinstance(candidate.get("market_key"), str)
+                        and candidate["market_key"] in evaluated_by_key
+                        and candidate["market_key"] in candidate_by_key
+                        and candidate_by_key[candidate["market_key"]].get(
+                            "ticket_eligible"
+                        ) is True
+                        and not (
+                            odds_audit.get("severe") is True
+                            and candidate["market_key"] in suspicious_keys
+                        )
+                    ),
+                    None,
+                )
+
+            if local_fallback is not None:
+                selected_key = local_fallback["market_key"]
+                chosen_market = evaluated_by_key[selected_key]
+                review["approved"] = True
+                review["decision"] = chosen_market
+                review["motif_abstention"] = None
+                review["reason"] = (
+                    "Sélection locale qualifiée retenue malgré l'abstention "
+                    f"d'Ollama : {reviewer_results[0][2]}"
+                )
+                review["selection_source"] = "Terminat-AI (repli après abstention Ollama)"
+                review["top_markets"] = [chosen_market] + [
+                    item
+                    for item in review.get("top_markets", [])
+                    if isinstance(item, Mapping)
+                    and item.get("market_key") != selected_key
+                ]
+                review["ai_diagnostics"].append(
+                    {
+                        "provider": "Terminat-AI",
+                        "status": "sélection locale de secours",
+                        "market": str(chosen_market.get("label") or selected_key),
+                        "reason": (
+                            "Marché qualifié localement, cote 1xBet vérifiée et "
+                            "aucune anomalie critique sur ce marché."
+                        ),
+                    }
+                )
+                self._ai_vetoes.pop(game_id, None)
+                return
+
+            review["approved"] = False
+            review["decision"] = None
             review["motif_abstention"] = (
                 "seuils_non_atteints"
                 if rejected_selection
@@ -3849,6 +4674,71 @@ class GameEventProcessor:
             }
         return context
 
+    def _notify_settled_predictions(
+        self,
+        match: Mapping[str, Any],
+        predictions: list[Mapping[str, Any]],
+    ) -> None:
+        if not predictions:
+            return
+
+        outcomes = {
+            "WON": "✅ GAGNÉ",
+            "LOST": "❌ PERDU",
+            "VOID": "↩️ REMBOURSÉ",
+        }
+        lines = []
+        for prediction in predictions:
+            status = str(prediction.get("prediction_status", "")).upper()
+            outcome = outcomes.get(status)
+            if outcome is None:
+                raise ValueError(f"Statut de règlement inconnu: {status!r}")
+            label = escape(str(prediction.get("market_label") or "Pronostic"))
+            try:
+                numeric_odds = float(prediction.get("odds"))
+            except (TypeError, ValueError):
+                numeric_odds = math.nan
+            odds_text = (
+                f"@{numeric_odds:.2f}"
+                if math.isfinite(numeric_odds) and numeric_odds > 0
+                else "cote indisponible"
+            )
+            lines.append(f"• <b>{label}</b> — {outcome} ({odds_text})")
+
+        team1 = escape(str(match.get("team1") or "Équipe 1"))
+        team2 = escape(str(match.get("team2") or "Équipe 2"))
+        score1 = escape(str(match.get("score1", "?")))
+        score2 = escape(str(match.get("score2", "?")))
+        sport_slug = _detect_match_sport(match)
+        sport_icon = (
+            "🎾" if sport_slug == "tennis" else "🏀" if sport_slug == "basketball" else "⚽"
+        )
+        competition = _format_match_competition(match) or (
+            str(predictions[0].get("league_name") or "").strip() if predictions else ""
+        )
+        ht1 = match.get("half_time_score1")
+        ht2 = match.get("half_time_score2")
+        if ht1 is None and predictions:
+            ht1 = predictions[0].get("half_time_score1")
+            ht2 = predictions[0].get("half_time_score2")
+        ht_suffix = (
+            f" <i>(MT {escape(str(ht1))}–{escape(str(ht2))})</i>"
+            if ht1 is not None and ht2 is not None
+            else ""
+        )
+        comp_line = f"🏆 {escape(competition)}\n" if competition else ""
+        message = (
+            "🏁 <b>RÉSULTAT FINAL — PRONOSTICS</b>\n"
+            f"{comp_line}"
+            f"{sport_icon} <b>{team1} {score1}–{score2} {team2}</b>{ht_suffix}\n\n"
+            + "\n".join(lines)
+        )
+        if not self._sender(message):
+            logger.warning(
+                "Échec de l'envoi Telegram du résultat final du match %s",
+                match.get("game_id", "inconnu"),
+            )
+
     def _record_history(self, match: Mapping[str, Any], analysis: GameAnalysis) -> None:
         if self._history_repository is None:
             return
@@ -3891,7 +4781,10 @@ class GameEventProcessor:
             ),
         )
         if match["status"] == "FINISHED":
-            self._history_repository.settle_sent_predictions(match)
+            settled = self._history_repository.settle_sent_predictions_with_results(
+                match
+            )
+            self._notify_settled_predictions(match, settled)
             self._history_repository.settle_exact_score_predictions(match)
             self._history_repository.settle_half_time_exact_score_predictions(match)
             if self.ai_brain is not None and self.ai_brain.maybe_train():
@@ -4243,29 +5136,6 @@ class GameEventProcessor:
         # Les analyses indicatives ne sont jamais envoyées comme pronostics.
         # Elles ne montrent ni cote exploitable ni ticket validé.
         return False
-        has_suggestions = bool(review.get("indicative_markets"))
-        has_statistical_context = review.get("odds_free_mode") is True and any(
-            isinstance(match.get(key), Mapping) and bool(match[key])
-            for key in ("match_statistics", "external_context")
-        )
-        if self.is_paused or not (
-            has_suggestions or has_statistical_context
-        ):
-            return False
-        if is_live:
-            if state.live_analysis_sent:
-                return False
-        elif state.prematch_analysis_sent:
-            return False
-
-        message = self._format_prediction(match, analysis, review, signal)
-        if self._send_prediction(message, match, signal) is False:
-            raise RuntimeError("L'envoi de l'analyse indicative Telegram a échoué")
-        if is_live:
-            state.live_analysis_sent = True
-        else:
-            state.prematch_analysis_sent = True
-        return True
 
     def process_game_event(
         self, data: Mapping[str, Any] | list[Any]
@@ -4293,34 +5163,28 @@ class GameEventProcessor:
                 duplicate = (
                     find_duplicate(match) if callable(find_duplicate) else None
                 )
-                history_match = match
                 if isinstance(duplicate, tuple) and len(duplicate) == 2:
                     duplicate_id, duplicate_source = duplicate
                     is_espn_fallback = (
                         str(match.get("_source") or "").lower() == "espn"
                         and str(duplicate_source or "").lower() == "1xbet"
                     )
-                    if not is_espn_fallback:
+                    if is_espn_fallback:
+                        logger.info(
+                            "Match ESPN %s ignoré après association au match "
+                            "1xBet %s; ses cotes ne sont pas des cotes 1xBet",
+                            game_id,
+                            duplicate_id,
+                        )
+                    else:
                         logger.info(
                             "Match %s ignoré comme doublon inter-sources de %s (source %s)",
                             game_id,
                             duplicate_id,
                             duplicate_source or "inconnue",
                         )
-                        return False
-
-                    logger.info(
-                        "Match ESPN %s rattaché à l'identifiant %s comme secours du flux 1xBet",
-                        game_id,
-                        duplicate_id,
-                    )
-                    game_id = str(duplicate_id)
-                    match["game_id"] = game_id
-                    match["gameId"] = game_id
-                    if "id" in match:
-                        match["id"] = game_id
-                    history_match = {**match, "_source": duplicate_source}
-                self._record_history(history_match, analysis)
+                    return False
+                self._record_history(match, analysis)
         else:
             self._record_history(match, analysis)
         self._processed_match_ids.add(game_id)
@@ -4350,8 +5214,40 @@ class GameEventProcessor:
             if self._history_repository is not None
             else []
         )
+        team_reservations_reader = (
+            getattr(
+                self._history_repository,
+                "get_reserved_predictions_for_teams",
+                None,
+            )
+            if self._history_repository is not None
+            else None
+        )
+        if callable(team_reservations_reader):
+            team_existing = team_reservations_reader(
+                str(match.get("team1") or ""),
+                str(match.get("team2") or ""),
+                phase,
+                start_ts=_match_start_timestamp(match),
+            )
+            seen_existing = {
+                (item.get("market_key"), item.get("market_label"))
+                for item in existing_predictions
+            }
+            for item in team_existing:
+                sig = (item.get("market_key"), item.get("market_label"))
+                if sig not in seen_existing:
+                    existing_predictions.append(item)
+                    seen_existing.add(sig)
         if phase == "PRE-MATCH":
             if len(existing_predictions) >= MAX_PREDICTIONS_PER_MATCH:
+                logger.debug(
+                    "Match %s (%s vs %s) ignoré : déjà %d ticket(s) envoyé(s)/réservé(s)",
+                    game_id,
+                    match.get("team1"),
+                    match.get("team2"),
+                    len(existing_predictions),
+                )
                 return False
             if self._history_repository is None and (
                 state.prematch_alert_sent or state.live_alert_sent
@@ -4496,7 +5392,7 @@ class GameEventProcessor:
             if self._history_repository is not None
             else None
         )
-        recent_markets = (
+        raw_recent_markets = (
             recent_markets_reader(MAX_CONSECUTIVE_SAME_MARKET_FAMILY)
             if callable(recent_markets_reader)
             else (
@@ -4505,6 +5401,12 @@ class GameEventProcessor:
                 else []
             )
         )
+        recent_markets: list[Mapping[str, Any]] = []
+        if isinstance(raw_recent_markets, (list, tuple)):
+            recent_markets = [
+                item for item in raw_recent_markets
+                if isinstance(item, Mapping)
+            ]
         previous_market = recent_markets[0] if recent_markets else None
         previous_family = _market_family(previous_market)
         consecutive_same_family = 0
@@ -4621,8 +5523,6 @@ class GameEventProcessor:
                     rejection_reasons = item.get("rejection_reasons", ())
                     if not isinstance(market_key, str) or not market_key.strip():
                         continue
-                    if item.get("qualified") is not True:
-                        continue
                     if (
                         not isinstance(odds, (int, float))
                         or isinstance(odds, bool)
@@ -4637,8 +5537,9 @@ class GameEventProcessor:
                     ):
                         continue
                     candidate = dict(item)
-                    candidate["ticket_eligible"] = True
-                    candidate["terminat_ai_qualified"] = True
+                    is_qualified = item.get("qualified") is True
+                    candidate["ticket_eligible"] = is_qualified
+                    candidate["terminat_ai_qualified"] = is_qualified
                     analysis_candidates.append(candidate)
             self._consult_external_reviewers(
                 review,
@@ -4798,6 +5699,10 @@ class GameEventProcessor:
         sent_any = False
         for candidate in predictions_to_send:
             candidate_key = str(candidate["market_key"])
+            # Ne réserver en base que le marché principal réellement envoyé afin
+            # d'éviter des lignes orphelines au statut SENDING.
+            if candidate_key != decision_key:
+                continue
             if (
                 self._history_repository is not None
                 and not self._history_repository.reserve_sent_prediction(
@@ -4808,8 +5713,6 @@ class GameEventProcessor:
 
             ticket_review = dict(review)
             ticket_review["decision"] = candidate
-            if candidate_key != decision_key:
-                continue
             message = self._format_prediction(
                 match, analysis, ticket_review, signal
             )
@@ -4886,11 +5789,16 @@ class GameEventProcessor:
         ):
             finished_match = {
                 "game_id": result["game_id"],
+                "team1": result.get("team1"),
+                "team2": result.get("team2"),
                 "status": "FINISHED",
                 "score1": result["score1"],
                 "score2": result["score2"],
             }
-            self._history_repository.settle_sent_predictions(finished_match)
+            settled = self._history_repository.settle_sent_predictions_with_results(
+                finished_match
+            )
+            self._notify_settled_predictions(finished_match, settled)
             self._history_repository.settle_exact_score_predictions(
                 finished_match
             )
@@ -4910,6 +5818,90 @@ class GameEventProcessor:
             return False
         self._record_history(match, analyze_game_event(match))
         return True
+
+
+async def _warm_ollama_reviewer(
+    reviewer: Any,
+    model: str,
+) -> None:
+    started_at = time.monotonic()
+    try:
+        await asyncio.to_thread(reviewer.warmup)
+    except (OSError, RuntimeError, TimeoutError) as exc:
+        logger.exception(
+            "Impossible de charger le modèle Ollama %s au démarrage (%s)",
+            model,
+            type(exc).__name__,
+        )
+        raise RuntimeError(
+            f"Le modèle Ollama {model} n'a pas pu être chargé au démarrage"
+        ) from exc
+    logger.info(
+        "Modèle Ollama %s prêt en %.1f s",
+        model,
+        time.monotonic() - started_at,
+    )
+
+async def _reconcile_pending_predictions_in_background(
+    repository: Any,
+    processor: GameEventProcessor,
+) -> None:
+    started_at = time.monotonic()
+    try:
+        reconciled = await asyncio.to_thread(
+            repository.reconcile_pending_predictions
+        )
+    except sqlite3.Error:
+        logger.exception(
+            "Rattrapage des pronostics échoué; les collecteurs continuent"
+        )
+        return
+    settled_predictions = reconciled.pop("settled_predictions", [])
+    grouped_predictions: dict[str, dict[str, Any]] = {}
+    for prediction in settled_predictions:
+        game_id = str(prediction["game_id"])
+        batch = grouped_predictions.setdefault(
+            game_id,
+            {
+                "match": {
+                    "game_id": game_id,
+                    "team1": prediction.get("team1"),
+                    "team2": prediction.get("team2"),
+                    "status": "FINISHED",
+                    "score1": prediction.get("final_score1"),
+                    "score2": prediction.get("final_score2"),
+                },
+                "predictions": [],
+            },
+        )
+        batch["predictions"].append(prediction)
+    for batch in grouped_predictions.values():
+        await asyncio.to_thread(
+            processor._notify_settled_predictions,
+            batch["match"],
+            batch["predictions"],
+        )
+
+    logger.info(
+        "Rattrapage des pronostics terminé en %.1f s: %s",
+        time.monotonic() - started_at,
+        reconciled,
+    )
+
+
+def _log_startup_task_failure(
+    task: asyncio.Task[Any],
+    operation: str,
+) -> None:
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error(
+            "%s a échoué de façon inattendue",
+            operation,
+            exc_info=(type(error), error, error.__traceback__),
+        )
 
 
 async def _run_collector() -> None:
@@ -4942,7 +5934,7 @@ async def _run_collector() -> None:
         )
         try:
             await asyncio.to_thread(football_ou_model.load)
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, EOFError):
             logger.warning(
                 "Artefact O/U incompatible ou absent; réentraînement automatique"
             )
@@ -4989,7 +5981,7 @@ async def _run_collector() -> None:
         )
         try:
             sports_prediction_model.load()
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, EOFError):
             logger.warning(
                 "Artefact sportif incompatible ou absent; réentraînement automatique"
             )
@@ -4999,14 +5991,6 @@ async def _run_collector() -> None:
                 model_path=sports_prediction_model.model_path,
             )
             sports_prediction_model.load()
-        sports_prediction_model.start_auto_training(
-            interval_seconds=3600,
-            on_trained=lambda result: logger.info(
-                "Modèle sportif réentraîné: %d échantillons, logloss %.3f",
-                result.samples,
-                result.metrics["logloss"],
-            ),
-        )
         logger.info(
             "Modèle sportif 1X2 chargé depuis %s",
             sports_prediction_model.model_path,
@@ -5016,77 +6000,104 @@ async def _run_collector() -> None:
             "Modèle sportif indisponible; Ollama conserve les autres preuves"
         )
         sports_prediction_model = None
+    enable_ollama = (
+        os.getenv("ENABLE_OLLAMA", "true").strip().lower()
+        not in {"0", "false", "no", "off"}
+    )
+    ollama_required = (
+        os.getenv("OLLAMA_REQUIRED", "false").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
     ollama_reviewer = None
-    try:
-        from ollama_reviewer import OllamaMatchReviewer
-
-        ollama_reviewer = OllamaMatchReviewer(
-            base_url=_CFG_OLLAMA_BASE_URL,
-            model=_CFG_OLLAMA_MODEL,
-            timeout_seconds=_CFG_OLLAMA_TIMEOUT_SECONDS,
-            num_ctx=_CFG_OLLAMA_NUM_CTX,
-        )
+    if not enable_ollama:
         logger.info(
-            "Ollama local est activé comme arbitre principal (modèle %s)",
-            _CFG_OLLAMA_MODEL,
+            "Ollama désactivé (ENABLE_OLLAMA=false) : démarrage en mode léger Terminat-AI seul."
         )
-    except (ImportError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
-        logger.warning(
-            "Ollama local indisponible (%s); aucun ticket ne sera envoyé",
-            type(exc).__name__,
-        )
+    else:
+        try:
+            from ollama_reviewer import OllamaMatchReviewer
+
+            ollama_reviewer = OllamaMatchReviewer(
+                base_url=_CFG_OLLAMA_BASE_URL,
+                model=_CFG_OLLAMA_MODEL,
+                timeout_seconds=_CFG_OLLAMA_TIMEOUT_SECONDS,
+                startup_timeout_seconds=_CFG_OLLAMA_STARTUP_TIMEOUT_SECONDS,
+                num_ctx=_CFG_OLLAMA_NUM_CTX,
+            )
+        except (ImportError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
+            logger.warning(
+                "Initialisation du modèle Ollama %s impossible (%s)",
+                _CFG_OLLAMA_MODEL,
+                exc,
+            )
+            if ollama_required:
+                raise RuntimeError(
+                    "Le bot ne démarre pas sans son modèle Ollama principal"
+                ) from exc
+            logger.warning(
+                "Poursuite sans Ollama (OLLAMA_REQUIRED=false) en mode léger Terminat-AI."
+            )
+            ollama_reviewer = None
     processor = GameEventProcessor(
         history_repository=history_repository,
         ai_brain=ai_brain,
         ollama_reviewer=ollama_reviewer,
+        ollama_booster_reviewer=None,
         ai_analysis_generator=None,
         football_ou_model=football_ou_model,
         match_prediction_engine=match_prediction_engine,
         sports_prediction_model=sports_prediction_model,
     )
-    if history_repository is not None:
-        reconciled = history_repository.reconcile_pending_predictions()
-        if any(reconciled.values()):
-            logger.info(
-                "Rattrapage des pronostics terminé: %s",
-                reconciled,
-            )
     if getattr(ai_brain, "training_completed_on_load", False) is True:
         logger.info("%s", ai_brain.format_training_summary())
-    from src.config import (
-        BASKETBALL_FEED_URL as _CFG_BASKETBALL_FEED_URL,
-        TENNIS_FEED_URL as _CFG_TENNIS_FEED_URL,
-    )
-
     poll_interval = _read_positive_setting(
         "POLL_INTERVAL_SEC", _CFG_POLL_INTERVAL_SEC
     )
-    sport_feed_urls = {
-        "1": football_feed_url,
-        "3": (
-            _feed_url_for_sport(football_feed_url, "3")
-            if feed_api_url
-            else _CFG_BASKETBALL_FEED_URL
-        ),
-        "4": (
-            _feed_url_for_sport(football_feed_url, "4")
-            if feed_api_url
-            else _CFG_TENNIS_FEED_URL
-        ),
-    }
     collectors: list[AsyncCollector] = [
         RealFootballCollector(
-            feed_api_url=sport_feed_urls[sport_id],
+            feed_api_url=football_feed_url,
             processor=processor,
-            poll_interval_sec=(
-                poll_interval
-                if sport_id == "1"
-                else max(poll_interval, 30.0)
-            ),
-            expected_sport_id=sport_id,
+            poll_interval_sec=poll_interval,
+            expected_sport_id=None,
         )
-        for sport_id in ("1", "3", "4")
     ]
+
+    if ollama_reviewer is not None:
+        try:
+            await _warm_ollama_reviewer(ollama_reviewer, _CFG_OLLAMA_MODEL)
+            loaded_models = await asyncio.to_thread(
+                ollama_reviewer.get_loaded_models
+            )
+            required_models = {_CFG_OLLAMA_MODEL}
+            missing_models = required_models - loaded_models
+            if missing_models:
+                missing = ", ".join(sorted(missing_models))
+                raise RuntimeError(
+                    f"Modèles Ollama absents de la mémoire après préchauffage: {missing}"
+                )
+            logger.info(
+                "Le modèle Ollama principal est chargé en mémoire: %s",
+                _CFG_OLLAMA_MODEL,
+            )
+        except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+            if ollama_required:
+                raise
+            logger.warning(
+                "Préchauffage Ollama indisponible (%s) : bascule automatique en mode léger Terminat-AI seul.",
+                exc,
+            )
+            ollama_reviewer = None
+            processor._ollama_reviewer = None
+
+    if sports_prediction_model is not None:
+        sports_prediction_model.start_auto_training(
+            interval_seconds=3600,
+            on_trained=lambda result: logger.info(
+                "Modèle sportif réentraîné: %d échantillons, logloss %.3f",
+                result.samples,
+                result.metrics["logloss"],
+            ),
+        )
 
     ai_brain.start_auto_training(
         on_trained=lambda: logger.info(
@@ -5094,22 +6105,26 @@ async def _run_collector() -> None:
         )
     )
     try:
-        try:
-            from espn_collector import ESPNCollector
-
-            collectors.append(
-                ESPNCollector(processor=processor, poll_interval_sec=30.0)
-            )
-            logger.info(
-                "ESPN activé en secours pour le football, le basketball et le tennis"
-            )
-        except ImportError:
-            logger.warning(
-                "espn_collector indisponible; le basketball et le tennis ne seront pas collectés"
-            )
         logger.info(
-            "Collecteurs 1xBet activés pour le football, le basketball et le tennis"
+            "Matchs et cotes collectés via l'API 1xBet uniquement "
+            "(sports autorisés par ALLOWED_SPORT_IDS)"
         )
+
+        startup_tasks: list[asyncio.Task[None]] = []
+        if history_repository is not None:
+            reconciliation_task = asyncio.create_task(
+                _reconcile_pending_predictions_in_background(
+                    history_repository, processor
+                ),
+                name="reconciliation-historique",
+            )
+            reconciliation_task.add_done_callback(
+                lambda task: _log_startup_task_failure(
+                    task,
+                    "Rattrapage des pronostics",
+                )
+            )
+            startup_tasks.append(reconciliation_task)
 
         try:
             await asyncio.gather(
@@ -5117,14 +6132,17 @@ async def _run_collector() -> None:
                 _run_command_listener(processor),
             )
         finally:
+            for task in startup_tasks:
+                if not task.done():
+                    task.cancel()
+            if startup_tasks:
+                await asyncio.gather(*startup_tasks, return_exceptions=True)
             ai_brain.stop_auto_training()
     finally:
         if sports_prediction_model is not None:
             sports_prediction_model.stop_auto_training()
-        for reviewer in (ollama_reviewer,):
-            if reviewer is None:
-                continue
-            close_reviewer = getattr(reviewer, "close", None)
+        if ollama_reviewer is not None:
+            close_reviewer = getattr(ollama_reviewer, "close", None)
             if callable(close_reviewer):
                 close_reviewer()
 
@@ -5134,19 +6152,10 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    from collector import (
-        FeedAccessError,
-        FeedRequestError,
-        InvalidFeedResponseError,
-    )
-
     try:
         asyncio.run(_run_collector())
     except KeyboardInterrupt:
         logging.getLogger(__name__).info("Arrêt demandé par l'utilisateur")
-    except (FeedAccessError, FeedRequestError, InvalidFeedResponseError) as exc:
-        logging.getLogger("collector").error("%s", exc)
-        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

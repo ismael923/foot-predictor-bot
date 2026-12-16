@@ -51,9 +51,11 @@ def shortlist_market_candidates(
     def _priority(candidate: Mapping[str, Any]) -> tuple[int, int, int, float, float, str]:
         eligible_rank = 0 if candidate.get("ticket_eligible") is True else 1
         group_id = candidate.get("group_id")
+        market_key = str(candidate.get("market_key") or "").casefold()
         primary_group_rank = (
             0
             if group_id in (1, 2, 8, 14, 15, 17, 19, 62, 2270, 2866, 2867)
+            or market_key.startswith(("ht-total:", "goal-range:"))
             else 1
         )
         hist_bets = candidate.get("historical_market_bets")
@@ -116,6 +118,8 @@ def build_market_selection_prompt(
         "market_key",
         "label",
         "odds",
+        "old_odds",
+        "odds_drop_pct",
         "market_type",
         "historical_matches",
         "historical_market_bets",
@@ -170,6 +174,7 @@ def build_market_selection_prompt(
             key: match_context[key]
             for key in (
                 "sport",
+                "sport_id",
                 "odds_source",
                 "competition",
                 "start_time",
@@ -194,13 +199,46 @@ def build_market_selection_prompt(
         ),
         "available_markets": safe_candidates,
     }
+    odds_audit = match_context.get("odds_anomaly_audit")
+    if isinstance(odds_audit, Mapping):
+        safe_anomalies = [
+            {
+                field: anomaly[field]
+                for field in ("market_key", "code", "severity", "reason")
+                if field in anomaly
+                and isinstance(anomaly[field], (str, int, float, bool))
+            }
+            for anomaly in odds_audit.get("anomalies", [])
+            if isinstance(anomaly, Mapping)
+        ]
+        prompt_data["odds_anomaly_audit"] = {
+            "status": odds_audit.get("status"),
+            "severe": odds_audit.get("severe"),
+            "suspicious_keys": odds_audit.get("suspicious_keys", [])[:30],
+            "anomalies": safe_anomalies[:30],
+        }
     sport_name = str(match_context.get("sport") or "").casefold()
     sport_id = match_context.get("sport_id")
+    try:
+        normalized_sport_id = int(sport_id) if sport_id is not None else None
+    except (TypeError, ValueError):
+        normalized_sport_id = None
+    if normalized_sport_id == 3:
+        normalized_sport_id = 4
     is_football = (
         "football" in sport_name
         or "soccer" in sport_name
         or sport_id == 1
         or sport_id == "1"
+        or normalized_sport_id == 1
+    )
+    is_basketball = (
+        "basket" in sport_name
+        or normalized_sport_id == 4
+    )
+    is_tennis = (
+        "tennis" in sport_name
+        or normalized_sport_id == 5
     )
     if is_football:
         model_prediction = _safe_football_ou_prediction(
@@ -248,12 +286,60 @@ def build_market_selection_prompt(
             "marchés sont réglés sur les événements de la période réglementaire "
             "(90 minutes et arrêts de jeu), sans prolongation. N'invente pas les "
             "marchés absents des candidats.\n"
+            "ANALYSE COMPLETE OBLIGATOIRE : pour chaque marché disponible, vérifie "
+            "séparément le championnat, le classement, la forme récente, les deux "
+            "équipes, les blessures, les butteurs, la météo, l'intensité récente, le "
+            "face-à-face, les corners, fautes, cartons, tirs cadrés, hors-jeu, "
+            "remplacements, dégagements, touches, VAR et la différence possible "
+            "première mi-temps/finale. Compare les familles suivantes lorsqu'elles "
+            "figurent réellement dans les candidats : 1X2, doubles chances, handicap, "
+            "BTTS, totaux globaux, totaux par équipe, scores exacts, MT-Fin, première "
+            "équipe à atteindre un nombre de buts, mi-temps/finale distinctes, corners "
+            "et corners de mi-temps, cartons jaunes, tirs cadrés, hors-jeu, fautes, "
+            "remplacements, dégagements de but, touches, premier événement, contrôles "
+            "VAR et autres marchés fournis par l'API. Ne crée aucun marché, aucune cote "
+            "et aucune statistique absente.\n"
+            "FIABILITÉ ET ABSTENTION : si une équipe dispose de trop peu de données "
+            "réelles, utilise uniquement les données vérifiées utiles (classement, forme, "
+            "météo, blessures officielles, face-à-face limité) pour estimer prudemment "
+            "le marché. Si aucune donnée fiable ne distingue les issues ou si les "
+            "informations sont insuffisantes ou contradictoires, retourne __ABSTAIN__ "
+            "au lieu d'inventer une prédiction.\n"
             "Le signal model_ou_prediction doit être présent dans le contexte de "
             "chaque candidat football et être pris en compte comme élément de "
             "cohérence de l'analyse. Il fournit une probabilité directe uniquement "
             "pour Plus/Moins de 2,5 buts; pour les autres marchés, utilise-le comme "
             "contexte de buts, jamais comme probabilité du 1X2, du BTTS ou d'un "
             "autre marché.\n"
+        )
+    basketball_rules = ""
+    if is_basketball:
+        basketball_rules = (
+            "RÈGLEMENT BASKETBALL : évalue les prolongations uniquement si elles "
+            "sont explicitement incluses par le marché 1xBet; un 1X2 ou vainqueur "
+            "n'inclut pas automatiquement le handicap. Compare la forme récente, "
+            "la moyenne de points marqués et encaissés, les blessés, les joueurs "
+            "absents, les rebonds, passes, turnovers, pourcentage au tir, rythme "
+            "et repos. Analyse 1X2/vainqueur, doubles chances si disponibles, "
+            "handicap/spread, Total Plus/Moins de points, total par équipe, quart-temps, "
+            "mi-temps/finale, score exact ou période si le marché existe, pair/impair "
+            "et tout marché spécifique présent. Ne convertis pas les cotes en preuve "
+            "sportive et n'invente aucune statistique. Exige au moins trois matchs "
+            "réels récents avant de valider un total ou un spread; sinon abstention.\n"
+        )
+    tennis_rules = ""
+    if is_tennis:
+        tennis_rules = (
+            "RÈGLEMENT TENNIS : distingue strictement vainqueur du match, vainqueur "
+            "d'un set, handicap de jeux ou de sets, Total Plus/Moins de jeux, Total "
+            "Plus/Moins de sets, score exact en sets, premier set, mi-match/finale, "
+            "breaks, aces, doubles fautes, points break convertis et tie-break. "
+            "Analyse la surface, les résultats récents, le classement ATP/WTA, les "
+            "confrontations, le niveau de service/retour, la forme sur la surface "
+            "actuelle, les blessures ou forfaits et les conditions. Ne confonds pas "
+            "jeux gagnés avec sets gagnés. Exige au moins trois résultats récents "
+            "comparables sur la même surface ou indique clairement l'incertitude. "
+            "Si les données sont insuffisantes, retourne __ABSTAIN__.\n"
         )
     return (
         "Tu es l'expert pronostiqueur principal en charge de sélectionner le meilleur pronostic "
@@ -276,10 +362,19 @@ def build_market_selection_prompt(
         "« données indisponibles » lorsque une source manque.\n"
         "N'utilise pas une note de confiance calculée "
         "par un autre modèle comme preuve statistique. Les cotes sont des prix de marché, pas des performances.\n"
+        "DETECTIVE DES COTES : utilise uniquement l'objet odds_anomaly_audit pour "
+        "identifier une anomalie vérifiable (cote hors plage, baisse extrême, somme "
+        "implicite incohérente ou marge excessive). Ne qualifie jamais une cote de "
+        "manipulée ou fausse sans anomalie explicite. Si le marché choisi appartient "
+        "à suspicious_keys ou si severe=true, exige une preuve statistique forte; "
+        "sinon abstiens-toi. Ne suppose pas qu'une forte baisse de cote prouve seule "
+        "qu'une cote est fausse.\n"
         "Respecte les tailles d'échantillon et distingue les données récentes du face-à-face. N'invente aucune "
         "statistique manquante. Si les données sont insuffisantes ou contradictoires, abstiens-toi.\n"
         "Évalue les marchés disponibles selon les statistiques réelles fournies et les historiques associés. "
         f"{football_rules}"
+        f"{basketball_rules}"
+        f"{tennis_rules}"
         "Analyse chaque marché fourni, sans présélectionner uniquement les plus fortes cotes. "
         "Tu es le décideur principal. Analyse tous les marchés réels, leurs cotes, "
         "leurs probabilités, leurs historiques et leurs motifs de rejet locaux. "
@@ -412,13 +507,11 @@ def _safe_quantitative_prediction(value: Any) -> dict[str, Any] | None:
             safe[field] = value[field]
     samples = value.get("samples")
     if isinstance(samples, Mapping):
-        safe_samples = {
-            team: count
-            for team in ("team1", "team2")
-            if isinstance(samples.get(team), int)
-            and not isinstance(samples.get(team), bool)
-            and samples[team] >= 0
-        }
+        safe_samples: dict[str, int] = {}
+        for team in ("team1", "team2"):
+            count = samples.get(team)
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                safe_samples[team] = count
         if safe_samples:
             safe["samples"] = safe_samples
     for field in ("expected_scoring", "match_result", "over_under", "btts"):
@@ -502,6 +595,18 @@ def _safe_match_statistics(value: Any) -> dict[str, Any]:
         metric_names = (
             "goals",
             "shots",
+            "points",
+            "sets",
+            "games",
+            "aces",
+            "double_faults",
+            "break_points",
+            "rebounds",
+            "assists",
+            "turnovers",
+            "field_goal_pct",
+            "three_point_pct",
+            "free_throw_pct",
             "yellow_cards",
             "corners",
             "fouls",
@@ -604,6 +709,9 @@ def _safe_external_context(value: Any) -> dict[str, Any]:
     domestic_competition = value.get("domestic_competition")
     if isinstance(domestic_competition, bool):
         safe["domestic_competition"] = domestic_competition
+    surface = value.get("surface")
+    if isinstance(surface, str) and surface.strip():
+        safe["surface"] = surface.strip()[:80]
 
     weather = value.get("weather")
     if isinstance(weather, Mapping):
@@ -637,6 +745,12 @@ def _safe_external_context(value: Any) -> dict[str, Any]:
             name = raw_team.get("name")
             if isinstance(name, str) and name.strip():
                 safe_team["name"] = name.strip()[:80]
+            record = raw_team.get("record")
+            if isinstance(record, str) and record.strip():
+                safe_team["record"] = record.strip()[:40]
+            ranking = raw_team.get("ranking")
+            if isinstance(ranking, (int, float, str)) and not isinstance(ranking, bool):
+                safe_team["ranking"] = ranking
 
             for field in ("lineup", "not_in_lineup", "coach"):
                 values = raw_team.get(field)
@@ -648,6 +762,16 @@ def _safe_external_context(value: Any) -> dict[str, Any]:
                     ]
                 elif isinstance(values, str) and values.strip():
                     safe_team[field] = values.strip()[:80]
+
+            stats = raw_team.get("stats")
+            if isinstance(stats, Mapping):
+                safe_team["stats"] = {
+                    str(key)[:60]: str(value)[:80]
+                    for key, value in list(stats.items())[:30]
+                    if isinstance(key, str)
+                    and isinstance(value, (str, int, float))
+                    and not isinstance(value, bool)
+                }
 
             standing = raw_team.get("standing")
             if isinstance(standing, Mapping):
@@ -726,7 +850,7 @@ def _safe_external_context(value: Any) -> dict[str, Any]:
                 safe_team["top_scorers"] = [
                     {
                         field: scorer[field]
-                        for field in ("name", "goals", "source")
+                        for field in ("name", "goals", "metric", "source")
                         if isinstance(scorer.get(field), (str, int, float))
                         and not isinstance(scorer.get(field), bool)
                     }
@@ -738,6 +862,68 @@ def _safe_external_context(value: Any) -> dict[str, Any]:
                 teams[team_key] = safe_team
         if teams:
             safe["teams"] = teams
+
+    api_football = value.get("api_football")
+    if isinstance(api_football, Mapping):
+        safe_api: dict[str, Any] = {}
+        for field in (
+            "source",
+            "fixture_id",
+            "team1_is_home",
+            "events_verified",
+            "yellow_cards_verified",
+            "var_verified",
+        ):
+            if field in api_football:
+                field_value = api_football[field]
+                if isinstance(field_value, (str, int, float, bool)):
+                    safe_api[field] = field_value
+
+        injuries = api_football.get("injuries")
+        if isinstance(injuries, Sequence) and not isinstance(
+            injuries, (str, bytes)
+        ):
+            safe_injuries = []
+            for injury in injuries[:12]:
+                if not isinstance(injury, Mapping):
+                    continue
+                player = injury.get("player")
+                player_name = (
+                    player.get("name")
+                    if isinstance(player, Mapping)
+                    else None
+                )
+                team = injury.get("team")
+                team_name = team.get("name") if isinstance(team, Mapping) else None
+                injury_type = injury.get("type")
+                injury_reason = injury.get("reason")
+                item = {
+                    field: text
+                    for field, text in (
+                        ("player", player_name),
+                        ("team", team_name),
+                        ("type", injury_type),
+                        ("reason", injury_reason),
+                    )
+                    if isinstance(text, str) and text.strip()
+                }
+                if item:
+                    safe_injuries.append(item)
+            if safe_injuries:
+                safe_api["injuries"] = safe_injuries
+
+        for field in (
+            "fixture_statistics",
+            "fixture_statistics_verified",
+            "yellow_cards",
+            "var_intervention",
+        ):
+            raw_value = api_football.get(field)
+            if isinstance(raw_value, Mapping):
+                safe_api[field] = dict(raw_value)
+
+        if safe_api:
+            safe["api_football"] = safe_api
     return safe
 
 
@@ -774,7 +960,13 @@ def validate_market_selection(
     if selection.market_key == "__ABSTAIN__":
         return selection.model_copy(update={"market_key": None})
     if selection.market_key is not None and selection.market_key not in candidate_keys:
-        raise ValueError(
-            "Le fournisseur IA a retourné un marché absent des candidats autorisés"
+        return selection.model_copy(
+            update={
+                "market_key": None,
+                "reason": (
+                    "Sélection refusée : la clé proposée est absente des candidats "
+                    "autorisés."
+                ),
+            }
         )
     return selection

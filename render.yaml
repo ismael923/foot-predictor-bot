@@ -2,6 +2,8 @@ services:
   - type: web
     name: foot-predictor-bot
     env: python
+    plan: free
+    healthCheckPath: /healthz
     buildCommand: pip install -r requirements.txt
     startCommand: python run_all.py
     envVars:
@@ -9,15 +11,33 @@ services:
         value: 3.11.0
       - key: DATA_SOURCE
         value: API
+      - key: ENABLE_OLLAMA
+        value: "false"
+      - key: OLLAMA_REQUIRED
+        value: "false"
+      - key: POLL_INTERVAL_SEC
+        value: "15"
+      - key: MIN_ODDS
+        value: "1.35"
+      - key: MIN_CONFIDENCE
+        value: "0.35"
+      - key: MIN_VALUE
+        value: "1.02"
+      - key: MIN_HISTORICAL_WIN_RATE
+        value: "0.50"
+      - key: MAX_PREDICTIONS_PER_MATCH
+        value: "1"
       - key: FEED_API_URL
         value: https://1xbet.mobi/service-api/main-line-feed/v3/games1x2?cfView=3&count=40&fcountry=165&gr=448&grMode=4&lng=fr&ref=165
       - key: BASKETBALL_FEED_URL
         value: https://1xbet.mobi/service-api/main-line-feed/v3/games1x2?cfView=3&count=40&fcountry=165&gr=448&grMode=4&lng=fr&ref=165&sportId=3
       - key: TENNIS_FEED_URL
         value: https://1xbet.mobi/service-api/main-line-feed/v3/games1x2?cfView=3&count=40&fcountry=165&gr=448&grMode=4&lng=fr&ref=165&sportId=4
-      - key: MIN_ODDS
-        value: "1.25"
-      - key: MIN_CONFIDENCE
-        value: "0.50"
-      - key: MIN_VALUE
-        value: "1.02"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: DASHBOARD_USERNAME
+        sync: false
+      - key: DASHBOARD_PASSWORD
+        sync: false

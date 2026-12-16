@@ -92,7 +92,7 @@ class _StatisticsPageParser(HTMLParser):
         self.page_text: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        classes = set(dict(attrs).get("class", "").split())
+        classes = set((dict(attrs).get("class") or "").split())
         if tag not in _VOID_TAGS:
             self._tag_stack.append(tag)
         depth = len(self._tag_stack)
