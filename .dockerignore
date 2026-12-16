@@ -19,5 +19,6 @@ botlog.txt
 output.txt
 terminal_output.txt
 test_result.txt
+deploy_hf_space.py
 .vscode/
 .copilot-azure/

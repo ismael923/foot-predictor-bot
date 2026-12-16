@@ -5925,81 +5925,90 @@ async def _run_collector() -> None:
         db_path=str(history_repository.db_path),
         odds_free_mode=False,
     )
+    low_memory_mode = (
+        os.getenv("LOW_MEMORY_MODE", "false").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
     football_ou_model = None
-    try:
-        from football_ou_model import FootballOUModel, train_football_ou_model
-
-        football_ou_model = FootballOUModel(
-            history_db_path=history_repository.db_path
-        )
-        try:
-            await asyncio.to_thread(football_ou_model.load)
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, EOFError):
-            logger.warning(
-                "Artefact O/U incompatible ou absent; réentraînement automatique"
-            )
-            await asyncio.to_thread(
-                train_football_ou_model,
-                history_db_path=history_repository.db_path,
-                model_path=football_ou_model.model_path,
-            )
-            await asyncio.to_thread(football_ou_model.load)
-        logger.info(
-            "Modèle football O/U 2.5 chargé depuis %s",
-            football_ou_model.model_path,
-        )
-    except (ImportError, OSError, ValueError):
-        logger.exception(
-            "Modèle football O/U 2.5 indisponible; le bot conserve ses filtres habituels"
-        )
-        football_ou_model = None
     match_prediction_engine = None
-    try:
-        from match_prediction_engine import MatchPredictionEngine
-
-        match_prediction_engine = MatchPredictionEngine(
-            repository_path=_CFG_MATCH_PREDICTION_ENGINE_PATH
-        )
-        logger.info(
-            "Moteur probabiliste match-prediction-engine activé depuis %s",
-            _CFG_MATCH_PREDICTION_ENGINE_PATH,
-        )
-    except (ImportError, OSError, RuntimeError, ValueError):
-        logger.exception(
-            "Moteur probabiliste indisponible; les autres modèles restent actifs"
-        )
     sports_prediction_model = None
-    try:
-        from sports_prediction_model import (
-            SportsPredictionModel,
-            train_sports_prediction_model,
-        )
-
-        sports_prediction_model = SportsPredictionModel(
-            model_path=_CFG_SPORTS_PREDICTION_MODEL_PATH,
-            history_db_path=history_repository.db_path,
-        )
-        try:
-            sports_prediction_model.load()
-        except (OSError, RuntimeError, ValueError, TypeError, AttributeError, EOFError):
-            logger.warning(
-                "Artefact sportif incompatible ou absent; réentraînement automatique"
-            )
-            await asyncio.to_thread(
-                train_sports_prediction_model,
-                db_path=history_repository.db_path,
-                model_path=sports_prediction_model.model_path,
-            )
-            sports_prediction_model.load()
+    if low_memory_mode:
         logger.info(
-            "Modèle sportif 1X2 chargé depuis %s",
-            sports_prediction_model.model_path,
+            "Mode basse mémoire (LOW_MEMORY_MODE=true) : modèles scikit-learn/pandas désactivés, Terminat-AI actif."
         )
-    except (ImportError, OSError, RuntimeError, ValueError):
-        logger.exception(
-            "Modèle sportif indisponible; Ollama conserve les autres preuves"
-        )
-        sports_prediction_model = None
+    else:
+        try:
+            from football_ou_model import FootballOUModel, train_football_ou_model
+
+            football_ou_model = FootballOUModel(
+                history_db_path=history_repository.db_path
+            )
+            try:
+                await asyncio.to_thread(football_ou_model.load)
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError, EOFError):
+                logger.warning(
+                    "Artefact O/U incompatible ou absent; réentraînement automatique"
+                )
+                await asyncio.to_thread(
+                    train_football_ou_model,
+                    history_db_path=history_repository.db_path,
+                    model_path=football_ou_model.model_path,
+                )
+                await asyncio.to_thread(football_ou_model.load)
+            logger.info(
+                "Modèle football O/U 2.5 chargé depuis %s",
+                football_ou_model.model_path,
+            )
+        except (ImportError, OSError, ValueError):
+            logger.exception(
+                "Modèle football O/U 2.5 indisponible; le bot conserve ses filtres habituels"
+            )
+            football_ou_model = None
+        try:
+            from match_prediction_engine import MatchPredictionEngine
+
+            match_prediction_engine = MatchPredictionEngine(
+                repository_path=_CFG_MATCH_PREDICTION_ENGINE_PATH
+            )
+            logger.info(
+                "Moteur probabiliste match-prediction-engine activé depuis %s",
+                _CFG_MATCH_PREDICTION_ENGINE_PATH,
+            )
+        except (ImportError, OSError, RuntimeError, ValueError):
+            logger.exception(
+                "Moteur probabiliste indisponible; les autres modèles restent actifs"
+            )
+        try:
+            from sports_prediction_model import (
+                SportsPredictionModel,
+                train_sports_prediction_model,
+            )
+
+            sports_prediction_model = SportsPredictionModel(
+                model_path=_CFG_SPORTS_PREDICTION_MODEL_PATH,
+                history_db_path=history_repository.db_path,
+            )
+            try:
+                sports_prediction_model.load()
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError, EOFError):
+                logger.warning(
+                    "Artefact sportif incompatible ou absent; réentraînement automatique"
+                )
+                await asyncio.to_thread(
+                    train_sports_prediction_model,
+                    db_path=history_repository.db_path,
+                    model_path=sports_prediction_model.model_path,
+                )
+                sports_prediction_model.load()
+            logger.info(
+                "Modèle sportif 1X2 chargé depuis %s",
+                sports_prediction_model.model_path,
+            )
+        except (ImportError, OSError, RuntimeError, ValueError):
+            logger.exception(
+                "Modèle sportif indisponible; Ollama conserve les autres preuves"
+            )
+            sports_prediction_model = None
     enable_ollama = (
         os.getenv("ENABLE_OLLAMA", "true").strip().lower()
         not in {"0", "false", "no", "off"}
