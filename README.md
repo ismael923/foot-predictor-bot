@@ -1,10 +1,16 @@
-# Agent Studio resources
+---
+title: ORYX Sport
+emoji: ⚽
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+---
 
-This repository is a portable Agent Studio library. It contains 0 agent definitions and 0 workflows.
+# ORYX Sport — Foot Predictor Bot & Dashboard
 
-## Layout
-
-- `.github/agents/` — editable `.agent.md` definitions.
-- `.vscode/agent-studio/workflows/` — editable workflow graph JSON files.
-
-Open this repository in VS Code with Agent Studio to add, select, edit, run, import, or export either resource type. Workflows reference agents by id, so keep related changes together in this repository.
+Application Python multi-sports (Football, Basketball, Tennis) combinant :
+- Collecte temps réel des cotes et matchs (`1xBet API`)
+- Analyse statistique calibrée (`Terminat-AI`) et sélection de marchés filtrée
+- Notifications Telegram enrichies et dashboard web temps réel (`aiohttp` sur le port `7860`, route `/healthz`)

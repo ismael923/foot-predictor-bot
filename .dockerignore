@@ -2,6 +2,7 @@
 .env.*
 .venv/
 venv/
+.vs/
 .git/
 __pycache__/
 *.py[cod]
@@ -9,7 +10,10 @@ __pycache__/
 *.bak*
 *.db-shm
 *.db-wal
-rapport_match.txt
+data/logo_cache/
+rapport_match.txt*
+tests/
+tools_verify_web_ai_temp.py
 bot_output.txt
 botlog.txt
 output.txt

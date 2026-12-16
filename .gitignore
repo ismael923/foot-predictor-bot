@@ -1,5 +1,6 @@
 .env
 .venv/
+.vs/
 .copilot-azure/
 __pycache__/
 *.py[cod]
@@ -14,7 +15,9 @@ ai_memory.json
 model_ou.joblib
 model_ou.json
 artifacts/
-rapport_match.txt
+data/logo_cache/
+rapport_match.txt*
+tools_verify_web_ai_temp.py
 bot_output.txt
 botlog.txt
 output.txt
