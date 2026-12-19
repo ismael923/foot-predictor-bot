@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Logo officiel Terminat-AI">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07111b"/>
+      <stop offset="55%" stop-color="#0d1d2e"/>
+      <stop offset="100%" stop-color="#10293d"/>
+    </linearGradient>
+    <radialGradient id="glowGrad" cx="50%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#4ef2b8" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#5eb8ff" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#07111b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="coreGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4ef2b8"/>
+      <stop offset="50%" stop-color="#5eb8ff"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#4ef2b8" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#5eb8ff" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#a78bfa" stop-opacity="0.9"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="116" fill="url(#bgGrad)"/>
+  <circle cx="256" cy="256" r="220" fill="url(#glowGrad)"/>
+  <rect x="18" y="18" width="476" height="476" rx="102" fill="none" stroke="rgba(148,184,210,0.18)" stroke-width="4"/>
+
+  <!-- Orbite neuronale externe -->
+  <circle cx="256" cy="256" r="158" fill="none" stroke="url(#ringGrad)" stroke-width="10" stroke-dasharray="22 14" stroke-linecap="round"/>
+  <circle cx="256" cy="256" r="118" fill="none" stroke="rgba(148,184,210,0.2)" stroke-width="3"/>
+
+  <!-- Nœuds orbitaux -->
+  <circle cx="256" cy="98" r="13" fill="#4ef2b8"/>
+  <circle cx="414" cy="256" r="13" fill="#5eb8ff"/>
+  <circle cx="256" cy="414" r="13" fill="#a78bfa"/>
+  <circle cx="98" cy="256" r="13" fill="#5eb8ff"/>
+
+  <!-- Étincelle IA centrale (style Gemini/Claude) -->
+  <path d="M256 126 C272 212 300 240 386 256 C300 272 272 300 256 386 C240 300 212 272 126 256 C212 240 240 212 256 126 Z" fill="url(#coreGrad)"/>
+
+  <!-- Monogramme T subtil au cœur -->
+  <circle cx="256" cy="256" r="38" fill="#08131e" stroke="rgba(255,255,255,0.22)" stroke-width="3"/>
+  <path d="M235 243 H277 M256 243 V278" stroke="#e9f3fc" stroke-width="9" stroke-linecap="round"/>
+</svg>

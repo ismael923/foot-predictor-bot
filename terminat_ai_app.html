@@ -1,0 +1,1216 @@
+<!DOCTYPE html>
+<html lang="fr">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#071019">
+  <title>Terminat-AI Pro · Assistant Autonome</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/terminat_ai_logo.svg">
+  <link rel="apple-touch-icon" href="/assets/terminat_ai_logo.svg">
+  <link rel="manifest" href="/terminat-ai/manifest.webmanifest">
+  <style>
+    :root {
+      --bg: #071019;
+      --sidebar: #091421;
+      --surface: #0d1a29;
+      --surface-soft: #122336;
+      --line: rgba(148, 184, 210, 0.14);
+      --line-strong: rgba(78, 242, 184, 0.42);
+      --text: #eaf3fb;
+      --muted: #8ea5ba;
+      --emerald: #4ef2b8;
+      --cyan: #5eb8ff;
+      --violet: #a78bfa;
+      --amber: #f5c05b;
+      --red: #ff6b7a;
+      --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      height: 100%;
+      margin: 0;
+      color: var(--text);
+      font-family: var(--font-sans);
+      background:
+        radial-gradient(circle at 15% 10%, rgba(78, 242, 184, 0.08), transparent 28rem),
+        radial-gradient(circle at 88% 12%, rgba(167, 139, 250, 0.09), transparent 26rem),
+        var(--bg);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    button,
+    input,
+    select,
+    textarea {
+      font: inherit;
+    }
+
+    .app-shell {
+      display: grid;
+      grid-template-columns: 290px minmax(0, 1fr);
+      height: 100dvh;
+      overflow: hidden;
+    }
+
+    /* Sidebar gauche style ChatGPT / Claude / Gemini */
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      padding: 16px;
+      background: var(--sidebar);
+      border-right: 1px solid var(--line);
+      overflow: hidden;
+      z-index: 30;
+    }
+
+    .app-brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 4px 2px;
+    }
+
+    .app-logo {
+      width: 40px;
+      height: 40px;
+      border-radius: 11px;
+      border: 1px solid rgba(148, 184, 210, 0.22);
+      flex: 0 0 auto;
+    }
+
+    .app-title-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .app-title {
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+
+    .pro-pill {
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: linear-gradient(120deg, rgba(78, 242, 184, 0.18), rgba(94, 184, 255, 0.18));
+      border: 1px solid rgba(78, 242, 184, 0.35);
+      color: var(--emerald);
+      font-size: 10px;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+    }
+
+    .app-sub {
+      color: var(--muted);
+      font-size: 11px;
+      margin-top: 2px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-height: 36px;
+      padding: 0 13px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 650;
+      cursor: pointer;
+      transition: 0.16s ease;
+      white-space: nowrap;
+    }
+
+    .btn:hover {
+      border-color: var(--line-strong);
+      background: var(--surface-soft);
+    }
+
+    .btn-primary {
+      border-color: transparent;
+      background: linear-gradient(120deg, var(--emerald), #2ad19b);
+      color: #051612;
+      font-weight: 800;
+    }
+
+    .btn-primary:hover {
+      filter: brightness(1.06);
+      background: linear-gradient(120deg, #67f8c6, #3be0aa);
+    }
+
+    .btn-toggle[aria-pressed="true"] {
+      border-color: rgba(78, 242, 184, 0.5);
+      background: rgba(78, 242, 184, 0.14);
+      color: var(--emerald);
+    }
+
+    .new-chat-btn {
+      width: 100%;
+      justify-content: flex-start;
+    }
+
+    .conv-section-label {
+      font-size: 10.5px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.09em;
+      color: var(--muted);
+      padding: 0 4px;
+    }
+
+    .conv-list {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding-right: 2px;
+    }
+
+    .conv-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 8px 10px;
+      border: 1px solid transparent;
+      border-radius: 10px;
+      background: transparent;
+      color: #c5d6e6;
+      font-size: 12.5px;
+      cursor: pointer;
+      text-align: left;
+      transition: 0.15s ease;
+    }
+
+    .conv-item:hover {
+      background: rgba(255, 255, 255, 0.04);
+      border-color: var(--line);
+    }
+
+    .conv-item.active {
+      background: rgba(78, 242, 184, 0.1);
+      border-color: rgba(78, 242, 184, 0.35);
+      color: var(--text);
+      font-weight: 650;
+    }
+
+    .conv-title {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .conv-del {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      padding: 2px 5px;
+      border-radius: 6px;
+      font-size: 12px;
+      opacity: 0.7;
+    }
+
+    .conv-del:hover {
+      color: var(--red);
+      background: rgba(255, 107, 122, 0.12);
+      opacity: 1;
+    }
+
+    .brain-widget {
+      padding: 12px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: rgba(13, 26, 41, 0.8);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 11.5px;
+    }
+
+    .brain-widget-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      color: var(--muted);
+    }
+
+    .brain-widget-row strong {
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sidebar-foot {
+      display: flex;
+      gap: 8px;
+    }
+
+    /* Workspace principal */
+    .workspace {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      min-width: 0;
+      position: relative;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--line);
+      background: rgba(7, 16, 25, 0.85);
+      backdrop-filter: blur(14px);
+    }
+
+    .topbar-left,
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .mobile-menu-btn {
+      display: none;
+    }
+
+    .mode-pills {
+      display: inline-flex;
+      padding: 3px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--surface);
+      gap: 3px;
+    }
+
+    .mode-pill {
+      padding: 5px 11px;
+      border: 0;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 650;
+      cursor: pointer;
+    }
+
+    .mode-pill.active {
+      background: linear-gradient(120deg, rgba(78, 242, 184, 0.2), rgba(94, 184, 255, 0.2));
+      color: var(--emerald);
+    }
+
+    .api-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(78, 242, 184, 0.28);
+      background: rgba(78, 242, 184, 0.08);
+      color: var(--emerald);
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .api-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--emerald);
+      box-shadow: 0 0 8px var(--emerald);
+    }
+
+    /* Tiroir Prédiction Match */
+    .predict-drawer {
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--line);
+      background: rgba(13, 26, 41, 0.94);
+    }
+
+    .predict-grid {
+      max-width: 920px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 1fr 1fr 90px 90px 90px auto;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .field-input {
+      min-height: 36px;
+      padding: 0 11px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      background: #071019;
+      color: var(--text);
+      font-size: 12.5px;
+      min-width: 0;
+    }
+
+    /* Flux de messages */
+    .chat-scroll {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 24px 18px 18px;
+    }
+
+    .chat-container {
+      max-width: 860px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .welcome {
+      margin: auto;
+      max-width: 720px;
+      text-align: center;
+      padding: 28px 10px 10px;
+    }
+
+    .welcome-logo {
+      width: 74px;
+      height: 74px;
+      border-radius: 20px;
+      border: 1px solid rgba(148, 184, 210, 0.25);
+      box-shadow: 0 16px 40px rgba(78, 242, 184, 0.14);
+    }
+
+    .welcome h1 {
+      margin: 16px 0 8px;
+      font-size: clamp(24px, 3.2vw, 34px);
+      font-weight: 850;
+      letter-spacing: -0.03em;
+      background: linear-gradient(120deg, #ffffff, #9ad8ff, #4ef2b8);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .welcome p {
+      margin: 0 auto 22px;
+      max-width: 54ch;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.55;
+    }
+
+    .starter-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      text-align: left;
+    }
+
+    .starter-card {
+      padding: 14px 16px;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: rgba(13, 26, 41, 0.72);
+      color: var(--text);
+      cursor: pointer;
+      transition: 0.16s ease;
+    }
+
+    .starter-card:hover {
+      border-color: var(--line-strong);
+      transform: translateY(-1px);
+      background: var(--surface-soft);
+    }
+
+    .starter-card strong {
+      display: block;
+      font-size: 13px;
+      margin-bottom: 4px;
+    }
+
+    .starter-card span {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.4;
+    }
+
+    .msg-row {
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+    }
+
+    .msg-row.user {
+      justify-content: flex-end;
+    }
+
+    .msg-avatar {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      flex: 0 0 auto;
+    }
+
+    .msg-bubble {
+      max-width: min(740px, 90%);
+      padding: 13px 16px;
+      border-radius: 16px;
+      border: 1px solid var(--line);
+      background: var(--surface);
+      line-height: 1.58;
+      font-size: 13.5px;
+      overflow-wrap: anywhere;
+    }
+
+    .msg-row.user .msg-bubble {
+      background: linear-gradient(135deg, #16324d, #11263b);
+      border-color: rgba(94, 184, 255, 0.3);
+      border-bottom-right-radius: 4px;
+    }
+
+    .msg-row.assistant .msg-bubble {
+      background: rgba(13, 26, 41, 0.9);
+      border-top-left-radius: 4px;
+    }
+
+    .msg-text {
+      white-space: pre-line;
+    }
+
+    .msg-actions {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(148, 184, 210, 0.1);
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .mini-btn {
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid rgba(148, 184, 210, 0.22);
+      background: rgba(255, 255, 255, 0.04);
+      color: #cfe0ef;
+      font-size: 11px;
+      font-weight: 650;
+      cursor: pointer;
+    }
+
+    .mini-btn:hover {
+      border-color: var(--line-strong);
+      color: var(--emerald);
+    }
+
+    .sources-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .source-card {
+      display: block;
+      padding: 8px 10px;
+      border: 1px solid rgba(148, 184, 210, 0.15);
+      border-radius: 10px;
+      background: rgba(7, 16, 25, 0.7);
+    }
+
+    .source-card:hover {
+      border-color: var(--line-strong);
+    }
+
+    .source-kicker {
+      font-size: 10px;
+      font-weight: 800;
+      color: var(--cyan);
+      text-transform: uppercase;
+    }
+
+    .source-title {
+      font-size: 12px;
+      font-weight: 700;
+      margin-top: 2px;
+    }
+
+    .source-snip {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 3px;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    /* Barre de saisie flottante */
+    .composer-wrap {
+      padding: 12px 18px 18px;
+      background: linear-gradient(180deg, transparent, rgba(7, 16, 25, 0.96) 28%);
+    }
+
+    .composer {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 10px 12px;
+      border: 1px solid rgba(148, 184, 210, 0.24);
+      border-radius: 18px;
+      background: var(--surface);
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .composer textarea {
+      width: 100%;
+      border: 0;
+      outline: 0;
+      resize: none;
+      background: transparent;
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.45;
+      min-height: 24px;
+      max-height: 150px;
+    }
+
+    .composer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .composer-left,
+    .composer-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .web-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: #c5d6e6;
+      cursor: pointer;
+    }
+
+    .disclaimer {
+      max-width: 860px;
+      margin: 6px auto 0;
+      text-align: center;
+      color: #6b8197;
+      font-size: 11px;
+    }
+
+    @media (max-width: 900px) {
+      .app-shell {
+        grid-template-columns: 1fr;
+      }
+
+      .sidebar {
+        position: fixed;
+        inset: 0 auto 0 0;
+        width: 280px;
+        transform: translateX(-105%);
+        transition: transform 0.2s ease;
+        box-shadow: 18px 0 50px rgba(0, 0, 0, 0.55);
+      }
+
+      .sidebar.open {
+        transform: translateX(0);
+      }
+
+      .mobile-menu-btn {
+        display: inline-flex;
+      }
+
+      .predict-grid,
+      .starter-grid,
+      .sources-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="app-brand">
+        <img class="app-logo" src="/assets/terminat_ai_logo.svg" alt="Logo Terminat-AI">
+        <div>
+          <div class="app-title-row">
+            <span class="app-title">Terminat-AI</span>
+            <span class="pro-pill">PRO v2</span>
+          </div>
+          <div class="app-sub">IA Autonome · Web &amp; Prédictions</div>
+        </div>
+      </div>
+
+      <button class="btn btn-primary new-chat-btn" id="new-chat-btn" type="button">＋ Nouvelle discussion</button>
+
+      <div class="conv-section-label">Historique des discussions</div>
+      <div class="conv-list" id="conv-list">
+        <div class="app-sub" style="padding:6px">Chargement…</div>
+      </div>
+
+      <div class="brain-widget">
+        <div class="brain-widget-row">
+          <span>🧠 Cerveau autonome</span>
+          <strong id="side-mode">—</strong>
+        </div>
+        <div class="brain-widget-row">
+          <span>Matchs / Tickets appris</span>
+          <strong id="side-trained">—</strong>
+        </div>
+        <div class="brain-widget-row">
+          <span>Brier Score · Log-Loss</span>
+          <strong id="side-brier">—</strong>
+        </div>
+        <button class="btn" id="side-train-btn" type="button" style="width:100%;min-height:32px;font-size:12px">⚡ Cycle d'auto-apprentissage</button>
+      </div>
+
+      <div class="sidebar-foot">
+        <a class="btn" href="/" style="flex:1">← ORYX Sport</a>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="btn mobile-menu-btn" id="menu-btn" type="button">☰</button>
+          <div class="mode-pills" role="group" aria-label="Mode Terminat-AI">
+            <button class="mode-pill active" type="button" data-mode="auto">Auto</button>
+            <button class="mode-pill" type="button" data-mode="sport">⚽ Sport</button>
+            <button class="mode-pill" type="button" data-mode="web">🌐 Web</button>
+            <button class="mode-pill" type="button" data-mode="brain">🧠 Cerveau</button>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button class="btn" id="toggle-predict-btn" type="button">🎯 Prédire un match</button>
+          <button class="btn btn-toggle" id="voice-btn" type="button" aria-pressed="false">🔇 Voix FR</button>
+          <button class="btn btn-primary" id="install-app-btn" type="button" hidden>📲 Installer l'App</button>
+          <span class="api-badge" title="API spéciale /api/v1/terminat/* connectée"><span class="api-dot"></span> API v1 active</span>
+        </div>
+      </header>
+
+      <section class="predict-drawer" id="predict-drawer" hidden>
+        <form class="predict-grid" id="predict-form">
+          <input class="field-input" id="pred-t1" type="text" placeholder="Équipe 1 (ex: Real Madrid)" required>
+          <input class="field-input" id="pred-t2" type="text" placeholder="Équipe 2 (ex: Barcelone)" required>
+          <input class="field-input" id="pred-o1" type="number" step="0.01" min="1.02" placeholder="Cote 1">
+          <input class="field-input" id="pred-ox" type="number" step="0.01" min="1.02" placeholder="Cote X">
+          <input class="field-input" id="pred-o2" type="number" step="0.01" min="1.02" placeholder="Cote 2">
+          <button class="btn btn-primary" id="pred-submit-btn" type="submit">Calculer</button>
+        </form>
+      </section>
+
+      <div class="chat-scroll" id="chat-scroll">
+        <div class="chat-container" id="chat-container"></div>
+      </div>
+
+      <div class="composer-wrap">
+        <form class="composer" id="chat-form">
+          <textarea id="chat-input" rows="1" maxlength="600" placeholder="Posez une question à Terminat-AI (sport, cotes, actualités Web, auto-apprentissage)…"></textarea>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <label class="web-toggle">
+                <input type="checkbox" id="web-toggle" checked>
+                <span>🌐 Recherche Web multi-sources</span>
+              </label>
+            </div>
+            <div class="composer-right">
+              <button class="btn btn-toggle" id="mic-btn" type="button" title="Dictée vocale en français">🎤 Parler</button>
+              <button class="btn btn-primary" id="send-btn" type="submit">Envoyer ↑</button>
+            </div>
+          </div>
+        </form>
+        <div class="disclaimer">Terminat-AI Pro v2 · Apprentissage autonome SQLite + Calibration Poisson/Wilson + API REST `/api/v1/terminat/*`</div>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    "use strict";
+
+    const appState = {
+      conversationId: null,
+      mode: "auto",
+      messages: [],
+      conversations: [],
+      voiceEnabled: false,
+      speakingId: null,
+      deferredPrompt: null,
+      speechMap: new Map(),
+    };
+
+    const $ = (sel) => document.querySelector(sel);
+    const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[c]);
+
+    const VOICE_KEY = "terminat_app_voice_enabled";
+
+    async function apiJson(url, options = {}) {
+      const resp = await fetch(url, {
+        credentials: "same-origin",
+        cache: "no-store",
+        ...options,
+      });
+      if (resp.status === 401 || resp.status === 303) {
+        window.location.assign("/login");
+        throw new Error("Session expirée");
+      }
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      return data;
+    }
+
+    function pickFrenchVoice() {
+      if (!("speechSynthesis" in window)) return null;
+      const voices = window.speechSynthesis.getVoices() || [];
+      const fr = voices.filter((v) => String(v.lang || "").toLowerCase().startsWith("fr"));
+      if (!fr.length) return null;
+      const frFr = fr.filter((v) => String(v.lang || "").toLowerCase().startsWith("fr-fr"));
+      const pool = frFr.length ? frFr : fr;
+      for (const hint of ["google", "microsoft", "denise", "hortense", "amelie", "thomas"]) {
+        const hit = pool.find((v) => String(v.name || "").toLowerCase().includes(hint));
+        if (hit) return hit;
+      }
+      return pool[0];
+    }
+
+    function cleanSpeechText(raw) {
+      return String(raw || "")
+        .replace(/@(\d+)\.(\d+)/g, "cote $1 virgule $2")
+        .replace(/(\d+)\.(\d+)%/g, "$1 virgule $2 pour cent")
+        .replace(/%/g, " pour cent")
+        .replace(/\bvs\b/gi, "contre")
+        .replace(/[⚽🏀🎾🌐🧠📊🚫✅🎯⚡🔊🔇🎤•·]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+
+    function speak(rawText, { force = false, id = null } = {}) {
+      if (!("speechSynthesis" in window)) return;
+      const text = cleanSpeechText(rawText);
+      if (!text) return;
+      if (force) window.speechSynthesis.cancel();
+      const utt = new SpeechSynthesisUtterance(text);
+      utt.lang = "fr-FR";
+      const v = pickFrenchVoice();
+      if (v) utt.voice = v;
+      appState.speakingId = id;
+      utt.onend = () => { appState.speakingId = null; };
+      utt.onerror = () => { appState.speakingId = null; };
+      window.speechSynthesis.speak(utt);
+    }
+
+    function renderBrain(brain) {
+      if (!brain) return;
+      const adaptive = brain.adaptive_thresholds || {};
+      $("#side-mode").textContent = String(adaptive.mode || "STANDARD").split(" ")[0];
+      $("#side-trained").textContent = `${brain.trained_matches || 0} m · ${brain.settled_tickets || 0} t`;
+      const brier = typeof brain.brier_score === "number" ? brain.brier_score.toFixed(4) : "—";
+      const ll = typeof brain.log_loss === "number" ? brain.log_loss.toFixed(4) : "—";
+      $("#side-brier").textContent = `${brier} · ${ll}`;
+    }
+
+    function renderConversations() {
+      const list = $("#conv-list");
+      if (!appState.conversations.length) {
+        list.innerHTML = `<div class="app-sub" style="padding:6px">Aucune discussion enregistrée.</div>`;
+        return;
+      }
+      list.innerHTML = appState.conversations.map((c) => `
+        <div class="conv-item ${c.id === appState.conversationId ? "active" : ""}" data-conv-id="${esc(c.id)}">
+          <span class="conv-title">${esc(c.title)}</span>
+          <button class="conv-del" type="button" data-del-id="${esc(c.id)}" title="Supprimer">✕</button>
+        </div>
+      `).join("");
+    }
+
+    function renderMessages() {
+      const container = $("#chat-container");
+      appState.speechMap.clear();
+      if (!appState.messages.length) {
+        container.innerHTML = `
+          <div class="welcome">
+            <img class="welcome-logo" src="/assets/terminat_ai_logo.svg" alt="Terminat-AI">
+            <h1>Bonjour, je suis Terminat-AI</h1>
+            <p>
+              Votre intelligence artificielle autonome multi-sports connectée au Web en temps réel.
+              J'apprends automatiquement de chaque match et ticket réglé sans intervention manuelle.
+            </p>
+            <div class="starter-grid">
+              <button class="starter-card" type="button" data-starter="Quel est l'état complet de ton auto-apprentissage, ton Brier Score et tes seuils adaptatifs ?">
+                <strong>🧠 État de mon auto-apprentissage</strong>
+                <span>Brier Score, Log-Loss, seuils auto-durcis et marchés PROVEN / AVOID</span>
+              </button>
+              <button class="starter-card" type="button" data-starter="Quels sont les meilleurs marchés rentables selon la base de données ?">
+                <strong>📊 Top marchés rentables</strong>
+                <span>Classement statistique par ROI réel et taux de réussite vérifié</span>
+              </button>
+              <button class="starter-card" type="button" data-starter="Dernières actualités football Ligue des Champions et blessures du jour">
+                <strong>🌐 Recherche Web Sport temps réel</strong>
+                <span>Interrogation parallèle DuckDuckGo, Actualités FR, Wikipédia et ESPN</span>
+              </button>
+              <button class="starter-card" type="button" data-starter="Explique ton architecture scientifique pour la soutenance">
+                <strong>🎓 Résumé technique pour la soutenance</strong>
+                <span>Dévigorisation, modèle de Poisson, calibration et boucle fermée</span>
+              </button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      container.innerHTML = appState.messages.map((msg, idx) => {
+        if (msg.role === "user") {
+          return `<div class="msg-row user"><div class="msg-bubble"><div class="msg-text">${esc(msg.content)}</div></div></div>`;
+        }
+        const speakKey = `msg-${idx}`;
+        const speech = msg.speech_text || msg.content;
+        appState.speechMap.set(speakKey, speech);
+        const sources = Array.isArray(msg.sources) ? msg.sources : [];
+        const latency = msg.metadata?.latency_ms;
+        const sourcesHtml = sources.length
+          ? `<div class="sources-grid">${sources.slice(0, 4).map((s) => `
+              <a class="source-card" href="${esc(s.url || "#")}" target="_blank" rel="noopener noreferrer">
+                <div class="source-kicker">${esc(s.source || "Web")}</div>
+                <div class="source-title">${esc(s.title || "")}</div>
+                <div class="source-snip">${esc(s.snippet || "")}</div>
+              </a>
+            `).join("")}</div>`
+          : "";
+        return `
+          <div class="msg-row assistant">
+            <img class="msg-avatar" src="/assets/terminat_ai_logo.svg" alt="Terminat-AI">
+            <div class="msg-bubble">
+              <div class="msg-text">${esc(msg.content)}</div>
+              ${sourcesHtml}
+              <div class="msg-actions">
+                <button class="mini-btn" type="button" data-speak="${esc(speakKey)}">🔊 Écouter</button>
+                <button class="mini-btn" type="button" data-copy="${esc(speakKey)}">📋 Copier</button>
+                ${typeof latency === "number" ? `<span>${latency} ms</span>` : ""}
+              </div>
+            </div>
+          </div>
+        `;
+      }).join("");
+      const scrollEl = $("#chat-scroll");
+      scrollEl.scrollTop = scrollEl.scrollHeight;
+    }
+
+    async function loadInitial() {
+      try {
+        const [statusData, convData] = await Promise.all([
+          apiJson("/api/v1/terminat/status"),
+          apiJson("/api/v1/terminat/conversations"),
+        ]);
+        renderBrain(statusData.brain);
+        appState.conversations = convData.conversations || [];
+        renderConversations();
+        renderMessages();
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    async function openConversation(convId) {
+      try {
+        const data = await apiJson(`/api/v1/terminat/conversations/${encodeURIComponent(convId)}`);
+        appState.conversationId = data.conversation.id;
+        appState.mode = data.conversation.mode || "auto";
+        appState.messages = data.messages || [];
+        document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("active", b.dataset.mode === appState.mode));
+        renderConversations();
+        renderMessages();
+        $("#sidebar").classList.remove("open");
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    async function sendChat(text) {
+      const clean = String(text || "").trim();
+      if (!clean) return;
+      appState.messages.push({ role: "user", content: clean });
+      appState.messages.push({ role: "assistant", content: "🔎 Terminat-AI analyse la base interne et interroge le Web…", sources: [] });
+      renderMessages();
+
+      const input = $("#chat-input");
+      if (input) { input.value = ""; input.style.height = "auto"; }
+      const sendBtn = $("#send-btn");
+      if (sendBtn) sendBtn.disabled = true;
+
+      try {
+        const res = await apiJson("/api/v1/terminat/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: clean,
+            conversation_id: appState.conversationId,
+            web_search: $("#web-toggle").checked,
+            mode: appState.mode,
+          }),
+        });
+        appState.conversationId = res.conversation_id;
+        appState.messages.pop();
+        appState.messages.push(res.assistant_message);
+        renderMessages();
+        const convData = await apiJson("/api/v1/terminat/conversations");
+        appState.conversations = convData.conversations || [];
+        renderConversations();
+        if (appState.voiceEnabled) {
+          speak(res.assistant_message.speech_text || res.assistant_message.content, { force: true });
+        }
+      } catch (err) {
+        appState.messages.pop();
+        appState.messages.push({ role: "assistant", content: `Erreur : ${err.message}`, sources: [] });
+        renderMessages();
+      } finally {
+        if (sendBtn) sendBtn.disabled = false;
+      }
+    }
+
+    $("#chat-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      sendChat($("#chat-input").value);
+    });
+
+    $("#chat-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendChat($("#chat-input").value);
+      }
+    });
+
+    $("#chat-input").addEventListener("input", (e) => {
+      e.target.style.height = "auto";
+      e.target.style.height = Math.min(150, e.target.scrollHeight) + "px";
+    });
+
+    $("#new-chat-btn").addEventListener("click", () => {
+      appState.conversationId = null;
+      appState.messages = [];
+      renderConversations();
+      renderMessages();
+      $("#sidebar").classList.remove("open");
+    });
+
+    $("#menu-btn").addEventListener("click", () => $("#sidebar").classList.toggle("open"));
+
+    document.querySelectorAll("[data-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        appState.mode = btn.dataset.mode;
+        document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+
+    $("#conv-list").addEventListener("click", async (e) => {
+      const delBtn = e.target.closest("[data-del-id]");
+      if (delBtn) {
+        e.stopPropagation();
+        const id = delBtn.dataset.delId;
+        await apiJson(`/api/v1/terminat/conversations/${encodeURIComponent(id)}`, { method: "DELETE" });
+        if (appState.conversationId === id) {
+          appState.conversationId = null;
+          appState.messages = [];
+          renderMessages();
+        }
+        const convData = await apiJson("/api/v1/terminat/conversations");
+        appState.conversations = convData.conversations || [];
+        renderConversations();
+        return;
+      }
+      const item = e.target.closest("[data-conv-id]");
+      if (item) openConversation(item.dataset.convId);
+    });
+
+    $("#chat-container").addEventListener("click", (e) => {
+      const starter = e.target.closest("[data-starter]");
+      if (starter) {
+        sendChat(starter.dataset.starter);
+        return;
+      }
+      const speakBtn = e.target.closest("[data-speak]");
+      if (speakBtn) {
+        const key = speakBtn.dataset.speak;
+        if (appState.speakingId === key && "speechSynthesis" in window) {
+          window.speechSynthesis.cancel();
+          appState.speakingId = null;
+          return;
+        }
+        speak(appState.speechMap.get(key) || "", { force: true, id: key });
+        return;
+      }
+      const copyBtn = e.target.closest("[data-copy]");
+      if (copyBtn) {
+        const key = copyBtn.dataset.copy;
+        navigator.clipboard?.writeText(appState.speechMap.get(key) || "");
+        copyBtn.textContent = "✅ Copié";
+        setTimeout(() => { copyBtn.textContent = "📋 Copier"; }, 1400);
+      }
+    });
+
+    $("#side-train-btn").addEventListener("click", async () => {
+      const btn = $("#side-train-btn");
+      btn.disabled = true;
+      btn.textContent = "⏳ Apprentissage…";
+      try {
+        const res = await apiJson("/api/v1/terminat/train", { method: "POST" });
+        if (res.diagnostics) renderBrain(res.diagnostics);
+        if (appState.voiceEnabled) speak("Cycle d'auto-apprentissage terminé.", { force: true });
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "⚡ Cycle d'auto-apprentissage";
+      }
+    });
+
+    $("#toggle-predict-btn").addEventListener("click", () => {
+      const drawer = $("#predict-drawer");
+      drawer.hidden = !drawer.hidden;
+    });
+
+    $("#predict-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("#pred-submit-btn");
+      btn.disabled = true;
+      try {
+        const res = await apiJson("/api/v1/terminat/predict", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            team1: $("#pred-t1").value,
+            team2: $("#pred-t2").value,
+            odds_home: $("#pred-o1").value || null,
+            odds_draw: $("#pred-ox").value || null,
+            odds_away: $("#pred-o2").value || null,
+          }),
+        });
+        $("#predict-drawer").hidden = true;
+        appState.messages.push({ role: "user", content: `🎯 Prédiction directe : ${res.match}` });
+        const lines = [
+          res.summary,
+          `• Plus de 2.5 buts : ${res.totals_2_5.over_pct}% | Moins de 2.5 buts : ${res.totals_2_5.under_pct}%`,
+          `• Les deux équipes marquent : Oui ${res.btts.yes_pct}% | Non ${res.btts.no_pct}%`,
+          `• Échantillon en base : ${res.historical_sample.team1_matches} matchs (${$("#pred-t1").value}) · ${res.historical_sample.team2_matches} matchs (${$("#pred-t2").value}) · H2H : ${res.historical_sample.h2h_matches}`,
+        ];
+        appState.messages.push({
+          role: "assistant",
+          content: lines.join("\n"),
+          speech_text: res.speech_text,
+          sources: [],
+        });
+        renderMessages();
+        if (appState.voiceEnabled) speak(res.speech_text, { force: true });
+      } catch (err) {
+        alert(err.message || "Erreur lors de la prédiction");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    function syncVoiceUI() {
+      const btn = $("#voice-btn");
+      const ok = "speechSynthesis" in window;
+      btn.disabled = !ok;
+      btn.setAttribute("aria-pressed", String(ok && appState.voiceEnabled));
+      btn.textContent = appState.voiceEnabled ? "🔊 Voix FR" : "🔇 Voix FR";
+    }
+
+    $("#voice-btn").addEventListener("click", () => {
+      appState.voiceEnabled = !appState.voiceEnabled;
+      try { localStorage.setItem(VOICE_KEY, String(appState.voiceEnabled)); } catch (_) {}
+      syncVoiceUI();
+      if (appState.voiceEnabled) {
+        speak("Voix de Terminat IA activée.", { force: true });
+      } else if ("speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+    });
+
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const micBtn = $("#mic-btn");
+    if (!SpeechRec) {
+      micBtn.disabled = true;
+    } else {
+      let rec = null;
+      micBtn.addEventListener("click", () => {
+        if (rec) { rec.stop(); return; }
+        rec = new SpeechRec();
+        rec.lang = "fr-FR";
+        rec.interimResults = false;
+        micBtn.setAttribute("aria-pressed", "true");
+        micBtn.textContent = "🎙️ Écoute…";
+        rec.onresult = (evt) => {
+          const text = evt.results?.[0]?.[0]?.transcript || "";
+          if (text) sendChat(text);
+        };
+        rec.onend = () => {
+          rec = null;
+          micBtn.setAttribute("aria-pressed", "false");
+          micBtn.textContent = "🎤 Parler";
+        };
+        rec.onerror = rec.onend;
+        rec.start();
+      });
+    }
+
+    window.addEventListener("beforeinstallprompt", (e) => {
+      e.preventDefault();
+      appState.deferredPrompt = e;
+      $("#install-app-btn").hidden = false;
+    });
+
+    $("#install-app-btn").addEventListener("click", async () => {
+      if (!appState.deferredPrompt) return;
+      appState.deferredPrompt.prompt();
+      await appState.deferredPrompt.userChoice;
+      appState.deferredPrompt = null;
+      $("#install-app-btn").hidden = true;
+    });
+
+    try { appState.voiceEnabled = localStorage.getItem(VOICE_KEY) === "true"; } catch (_) {}
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.getVoices();
+      window.speechSynthesis.onvoiceschanged = () => pickFrenchVoice();
+    }
+    syncVoiceUI();
+    loadInitial();
+  </script>
+</body>
+
+</html>

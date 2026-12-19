@@ -1,0 +1,15 @@
+[package]
+name = "oryx_rust_engine"
+version = "1.0.0"
+edition = "2021"
+description = "Noyau natif haute performance (FFI C-ABI) pour Terminat-AI et ORYX Assistance"
+
+[lib]
+name = "oryx_rust_engine"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

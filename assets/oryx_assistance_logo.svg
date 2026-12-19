@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="ORYX AI">
+  <defs>
+    <linearGradient id="oryxSilver" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f3f5f8"/>
+      <stop offset="55%" stop-color="#cfd6e2"/>
+      <stop offset="100%" stop-color="#8b95a5"/>
+    </linearGradient>
+    <linearGradient id="oryxCyan" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+  </defs>
+  <!-- Cornes droites géométriques stylisées Oryx -->
+  <path d="M51 54 L36 14 L56 44 Z" fill="url(#oryxSilver)"/>
+  <path d="M77 54 L92 14 L72 44 Z" fill="url(#oryxSilver)"/>
+  <!-- Oreilles latérales angulaires -->
+  <path d="M47 58 L27 52 L42 68 Z" fill="#b4bcc9"/>
+  <path d="M81 58 L101 52 L86 68 Z" fill="#b4bcc9"/>
+  <!-- Tête géométrique facettée -->
+  <path d="M52 50 L64 44 L76 50 L82 68 L64 112 L46 68 Z" fill="url(#oryxSilver)"/>
+  <!-- Facettes d'ombre pour le relief low-poly -->
+  <path d="M64 44 L76 50 L82 68 L64 112 Z" fill="#1b1c1f" opacity="0.22"/>
+  <path d="M64 58 L72 67 L64 106 L56 67 Z" fill="#141517" opacity="0.78"/>
+  <!-- Accent cyan discret sur l'arête frontale -->
+  <path d="M64 49 L68 62 L64 76 L60 62 Z" fill="url(#oryxCyan)"/>
+</svg>

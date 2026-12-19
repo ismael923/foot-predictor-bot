@@ -1,0 +1,2409 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#141517">
+<title>ORYX AI · Assistant Personnel</title>
+<link rel="icon" href="/assets/oryx_assistance_logo.svg" type="image/svg+xml">
+<link rel="manifest" href="/oryx-assistance/manifest.webmanifest">
+<style>
+  :root {
+    --bg-main: #141517;
+    --bg-sidebar: #1b1c1f;
+    --bg-elevated: #202226;
+    --bg-bubble: #24262a;
+    --bg-hover: #2a2d33;
+    --bg-code: #0f1012;
+    --border: #2a2c31;
+    --border-strong: #383b42;
+    --text-main: #eceff4;
+    --text-soft: #b8bec8;
+    --text-muted: #7f8694;
+    --cyan: #38bdf8;
+    --cyan-soft: rgba(56, 189, 248, 0.16);
+    --green: #34d399;
+    --amber: #f59e0b;
+    --red: #f87171;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 18px;
+    --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    height: 100%;
+    background: var(--bg-main);
+    color: var(--text-main);
+    font-family: var(--font-sans);
+    font-size: 14.5px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  button, input, textarea, select {
+    font-family: inherit;
+    color: inherit;
+  }
+
+  /* ===== LAYOUT PRINCIPAL ===== */
+  .app-shell {
+    display: flex;
+    height: 100vh;
+    width: 100vw;
+    background: var(--bg-main);
+  }
+
+  /* ===== SIDEBAR GAUCHE ===== */
+  .sidebar {
+    width: 262px;
+    flex-shrink: 0;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    transition: width 0.2s ease, transform 0.2s ease;
+    z-index: 30;
+  }
+  .sidebar.collapsed {
+    width: 0;
+    overflow: hidden;
+    border-right: none;
+  }
+
+  .sidebar-top {
+    padding: 14px 14px 10px;
+  }
+  .btn-new-chat {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-bubble);
+    color: var(--text-main);
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .btn-new-chat:hover {
+    background: var(--bg-hover);
+    border-color: #4b4f58;
+  }
+
+  .brand-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 16px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand-logo {
+    width: 38px;
+    height: 38px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .brand-logo img {
+    width: 36px;
+    height: 36px;
+    object-fit: contain;
+    filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.2));
+  }
+  .brand-title {
+    font-size: 16.5px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: #f8fafc;
+    line-height: 1.2;
+  }
+  .brand-sub {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-top: 1px;
+  }
+
+  .history-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 10px;
+  }
+  .history-scroll::-webkit-scrollbar { width: 5px; }
+  .history-scroll::-webkit-scrollbar-thumb { background: #2c2f36; border-radius: 4px; }
+
+  .history-group-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    padding: 10px 10px 6px;
+    letter-spacing: 0.02em;
+  }
+  .conv-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    color: var(--text-soft);
+    font-size: 13px;
+    cursor: pointer;
+    transition: background 0.14s, color 0.14s;
+    margin-bottom: 2px;
+  }
+  .conv-item:hover {
+    background: rgba(255, 255, 255, 0.045);
+    color: var(--text-main);
+  }
+  .conv-item.active {
+    background: var(--bg-bubble);
+    color: #ffffff;
+    font-weight: 500;
+  }
+  .conv-title {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+  }
+  .conv-del {
+    opacity: 0;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 4px;
+    font-size: 13px;
+    line-height: 1;
+  }
+  .conv-item:hover .conv-del { opacity: 1; }
+  .conv-del:hover { color: var(--red); background: rgba(248, 113, 113, 0.12); }
+
+  .sidebar-footer {
+    border-top: 1px solid var(--border);
+    padding: 8px 10px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .nav-util-btn {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    width: 100%;
+    padding: 9px 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-soft);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.14s, color 0.14s;
+  }
+  .nav-util-btn:hover {
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-main);
+  }
+  .nav-util-btn svg {
+    width: 17px;
+    height: 17px;
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+  .nav-util-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .nav-util-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sidebar-profile {
+    margin-top: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-left: 6px;
+    padding-right: 4px;
+  }
+  .profile-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    cursor: pointer;
+    min-width: 0;
+  }
+  .profile-avatar {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: #2b2e36;
+    border: 1px solid var(--border-strong);
+    display: grid;
+    place-items: center;
+    color: var(--text-soft);
+    flex-shrink: 0;
+  }
+  .profile-name {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-main);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sport-link {
+    font-size: 11px;
+    color: var(--text-muted);
+    text-decoration: none;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    transition: color 0.14s, border-color 0.14s;
+    flex-shrink: 0;
+  }
+  .sport-link:hover {
+    color: var(--text-main);
+    border-color: var(--border-strong);
+  }
+
+  /* ===== ZONE PRINCIPALE ===== */
+  .main-pane {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: var(--bg-main);
+    position: relative;
+  }
+
+  /* TOPBAR MINIMALISTE */
+  .topbar {
+    height: 58px;
+    padding: 0 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    position: relative;
+  }
+  .icon-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-soft);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }
+  .icon-btn:hover {
+    background: var(--bg-bubble);
+    color: var(--text-main);
+  }
+
+  .model-trigger {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 8px;
+    transition: background 0.15s;
+  }
+  .model-trigger:hover { background: rgba(255, 255, 255, 0.04); }
+  .model-trigger-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 14px;
+    font-weight: 600;
+    color: #f3f4f6;
+  }
+  .model-badge-sub {
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--text-muted);
+    background: #1f2125;
+    border: 1px solid var(--border);
+    padding: 1px 7px;
+    border-radius: 999px;
+    line-height: 1.4;
+  }
+
+  .mode-dropdown {
+    position: absolute;
+    top: 52px;
+    left: 42px;
+    width: 260px;
+    background: #1d1f23;
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: 6px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+    display: none;
+    z-index: 60;
+  }
+  .mode-dropdown.open { display: block; }
+  .mode-option {
+    width: 100%;
+    padding: 9px 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .mode-option:hover { background: var(--bg-hover); }
+  .mode-option.active { background: var(--bg-bubble); border: 1px solid var(--border-strong); }
+  .mode-opt-title { font-size: 13px; font-weight: 600; color: var(--text-main); }
+  .mode-opt-desc { font-size: 11.5px; color: var(--text-muted); }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .top-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 34px;
+    padding: 0 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elevated);
+    color: var(--text-soft);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+  .top-pill:hover {
+    background: var(--bg-hover);
+    color: var(--text-main);
+  }
+  .top-pill.active-web {
+    border-color: rgba(52, 211, 153, 0.35);
+    color: #e5e7eb;
+  }
+  .top-pill.handsfree-on {
+    border-color: rgba(56, 189, 248, 0.55);
+    background: rgba(56, 189, 248, 0.12);
+    color: #e0f2fe;
+  }
+
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    display: inline-block;
+  }
+  .status-dot.on {
+    background: var(--green);
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.65);
+  }
+  .status-dot.listening {
+    background: var(--cyan);
+    box-shadow: 0 0 10px rgba(56, 189, 248, 0.85);
+    animation: pulseDot 1.4s infinite;
+  }
+  @keyframes pulseDot {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.45); opacity: 0.65; }
+  }
+
+  /* BANDEAU MAINS LIBRES ACTIF */
+  .handsfree-banner {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 7px 16px;
+    background: rgba(56, 189, 248, 0.08);
+    border-bottom: 1px solid rgba(56, 189, 248, 0.22);
+    font-size: 12.5px;
+    color: #bae6fd;
+  }
+  .handsfree-banner.visible { display: flex; }
+  .handsfree-banner button {
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    background: rgba(56, 189, 248, 0.12);
+    color: #e0f2fe;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  /* ===== FLUX DE MESSAGES ===== */
+  .chat-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 28px 20px 24px;
+  }
+  .chat-scroll::-webkit-scrollbar { width: 6px; }
+  .chat-scroll::-webkit-scrollbar-thumb { background: #292b31; border-radius: 4px; }
+
+  .chat-container {
+    max-width: 780px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  /* ÉCRAN D'ACCUEIL SOBRE */
+  .empty-state {
+    max-width: 680px;
+    margin: 6vh auto 0;
+    text-align: center;
+  }
+  .empty-orb {
+    width: 66px;
+    height: 66px;
+    margin: 0 auto 18px;
+    border-radius: 50%;
+    background: #1a1d22;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    box-shadow: 0 0 28px rgba(56, 189, 248, 0.18);
+    display: grid;
+    place-items: center;
+  }
+  .empty-orb img { width: 42px; height: 42px; }
+  .empty-state h1 {
+    font-size: 22px;
+    font-weight: 600;
+    color: #f3f4f6;
+    margin-bottom: 6px;
+    letter-spacing: -0.01em;
+  }
+  .empty-state p {
+    font-size: 13.5px;
+    color: var(--text-muted);
+    margin-bottom: 26px;
+  }
+  .starter-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    text-align: left;
+  }
+  .starter-card {
+    padding: 13px 15px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--bg-sidebar);
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .starter-card:hover {
+    background: var(--bg-bubble);
+    border-color: var(--border-strong);
+  }
+  .starter-card-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-main);
+    margin-bottom: 3px;
+  }
+  .starter-card-desc {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  /* MESSAGE UTILISATEUR (BULLE DROITE) */
+  .msg-row-user {
+    display: flex;
+    justify-content: flex-end;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .user-bubble {
+    max-width: 78%;
+    background: var(--bg-bubble);
+    border: 1px solid #2e3036;
+    border-radius: 14px;
+    padding: 12px 16px;
+    color: #f3f4f6;
+    font-size: 14px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .user-avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: #2b2e35;
+    border: 1px solid #3a3e47;
+    display: grid;
+    place-items: center;
+    color: #9ca3af;
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+
+  /* MESSAGE ASSISTANT (AVATAR ORYX HALO CYAN À GAUCHE) */
+  .msg-row-assistant {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+  }
+  .oryx-avatar {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #171a1f;
+    border: 1px solid rgba(56, 189, 248, 0.48);
+    box-shadow: 0 0 16px rgba(56, 189, 248, 0.25);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+  .oryx-avatar img {
+    width: 22px;
+    height: 22px;
+    object-fit: contain;
+  }
+
+  .assistant-body {
+    flex: 1;
+    min-width: 0;
+  }
+  .md-content {
+    color: #e5e7eb;
+    font-size: 14.5px;
+    line-height: 1.65;
+    word-break: break-word;
+  }
+  .md-content h1, .md-content h2, .md-content h3 {
+    color: #ffffff;
+    font-weight: 700;
+    margin: 2px 0 10px;
+    line-height: 1.3;
+  }
+  .md-content h1 { font-size: 18px; }
+  .md-content h2 { font-size: 16.5px; }
+  .md-content h3 { font-size: 15.5px; }
+  .md-content p { margin-bottom: 10px; }
+  .md-content p:last-child { margin-bottom: 0; }
+  .md-content ul, .md-content ol { margin: 6px 0 10px 20px; }
+  .md-content li { margin-bottom: 4px; }
+  .md-content strong { color: #ffffff; font-weight: 600; }
+  .md-content a { color: #7dd3fc; text-decoration: none; }
+  .md-content a:hover { text-decoration: underline; }
+  .md-content code {
+    font-family: var(--font-mono);
+    font-size: 12.8px;
+    background: #22252b;
+    padding: 2px 6px;
+    border-radius: 5px;
+    color: #e2e8f0;
+  }
+  .code-block-wrap {
+    margin: 12px 0;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--bg-code);
+    overflow: hidden;
+  }
+  .code-block-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    background: #17191d;
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+  }
+  .code-copy-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-soft);
+    font-size: 11.5px;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  .code-copy-btn:hover { background: var(--bg-hover); color: #fff; }
+  .code-block-wrap pre {
+    margin: 0;
+    padding: 13px 14px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 12.8px;
+    line-height: 1.55;
+    color: #dbe3ee;
+  }
+  .code-block-wrap pre code {
+    background: transparent;
+    padding: 0;
+  }
+  .md-content table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0;
+    font-size: 13px;
+  }
+  .md-content th, .md-content td {
+    border: 1px solid var(--border);
+    padding: 7px 10px;
+    text-align: left;
+  }
+  .md-content th {
+    background: #1b1d22;
+    color: #f3f4f6;
+    font-weight: 600;
+  }
+
+  /* SOURCES WEB INLINE (COMME LE MOCKUP) */
+  .sources-inline {
+    margin-top: 12px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+  .sources-inline a {
+    color: #cbd5e1;
+    text-decoration: none;
+    border-bottom: 1px dotted #4b5563;
+  }
+  .sources-inline a:hover { color: #7dd3fc; border-bottom-color: #7dd3fc; }
+
+  .suggestions-row {
+    margin-top: 10px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .sugg-chip {
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elevated);
+    color: #e2e8f0;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .sugg-chip:hover { border-color: var(--cyan); color: #fff; }
+
+  /* BARRE D'ACTIONS COMPACTE SOUS LA RÉPONSE (EXACTE AU MOCKUP) */
+  .msg-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+    margin-top: 14px;
+  }
+  .action-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: #1b1d21;
+    color: var(--text-soft);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+  }
+  .action-pill:hover {
+    background: var(--bg-hover);
+    color: #ffffff;
+    border-color: #4b505b;
+  }
+  .action-pill.active-vote {
+    border-color: rgba(56, 189, 248, 0.5);
+    color: #7dd3fc;
+  }
+
+  /* TYPING LOADER */
+  .typing-dots {
+    display: inline-flex;
+    gap: 5px;
+    padding: 6px 2px;
+  }
+  .typing-dots span {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    animation: bounce 1.2s infinite ease-in-out;
+  }
+  .typing-dots span:nth-child(2) { animation-delay: 0.15s; }
+  .typing-dots span:nth-child(3) { animation-delay: 0.3s; }
+  @keyframes bounce {
+    0%, 80%, 100% { transform: scale(0.7); opacity: 0.4; }
+    40% { transform: scale(1); opacity: 1; }
+  }
+
+  /* ===== COMPOSER FLOTTANT BAS (EXACT AU MOCKUP) ===== */
+  .composer-area {
+    padding: 10px 20px 14px;
+    flex-shrink: 0;
+  }
+  .composer-box {
+    max-width: 780px;
+    margin: 0 auto;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: 16px;
+    padding: 10px 14px 10px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.32);
+    transition: border-color 0.15s;
+  }
+  .composer-box:focus-within {
+    border-color: #4b505d;
+  }
+  .composer-pills {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .composer-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: #272a30;
+    color: #d1d5db;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.14s, border-color 0.14s;
+  }
+  .composer-pill:hover { background: #30343c; }
+  .composer-pill.is-listening {
+    border-color: rgba(56, 189, 248, 0.6);
+    background: rgba(56, 189, 248, 0.14);
+    color: #e0f2fe;
+  }
+  .attached-file-chip {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #bae6fd;
+    font-size: 11.5px;
+  }
+  .attached-file-chip.visible { display: inline-flex; }
+  .attached-file-chip button {
+    border: none;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    font-size: 13px;
+  }
+
+  .composer-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+  }
+  .composer-input {
+    flex: 1;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text-main);
+    font-size: 14.5px;
+    line-height: 1.5;
+    resize: none;
+    min-height: 26px;
+    max-height: 160px;
+    padding: 3px 0;
+  }
+  .composer-input::placeholder { color: var(--text-muted); }
+
+  .composer-tools {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .tool-icon-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .tool-icon-btn:hover { background: var(--bg-hover); color: var(--text-main); }
+  .tool-icon-btn.active { color: var(--cyan); background: var(--cyan-soft); }
+  .tool-icon-btn.recording {
+    color: #fecaca;
+    background: rgba(248, 113, 113, 0.22);
+    animation: pulseDot 1.2s infinite;
+  }
+
+  .btn-send {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: none;
+    background: #3a3e47;
+    color: #f8fafc;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background 0.15s, transform 0.1s;
+    margin-left: 2px;
+  }
+  .btn-send:hover { background: #525764; }
+  .btn-send.ready { background: #e5e7eb; color: #111317; }
+  .btn-send.ready:hover { background: #ffffff; }
+  .btn-send:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .composer-disclaimer {
+    text-align: center;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-top: 8px;
+  }
+
+  /* ===== MODALES SOBRES (MODÈLES, PROMPTS, PARAMÈTRES) ===== */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(8, 9, 12, 0.72);
+    backdrop-filter: blur(4px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    z-index: 100;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: min(640px, 100%);
+    max-height: 86vh;
+    overflow-y: auto;
+    background: #1b1c1f;
+    border: 1px solid var(--border-strong);
+    border-radius: 16px;
+    padding: 20px 22px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 12px;
+    margin-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .modal-head h2 { font-size: 16px; font-weight: 600; color: #f8fafc; }
+  .modal-close {
+    width: 30px; height: 30px; border-radius: 8px; border: none;
+    background: transparent; color: var(--text-muted); font-size: 18px; cursor: pointer;
+  }
+  .modal-close:hover { background: var(--bg-hover); color: #fff; }
+
+  .panel-section {
+    background: #141517;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 15px;
+    margin-bottom: 12px;
+  }
+  .panel-section h3 {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #f3f4f6;
+    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .panel-kv {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12.8px;
+    padding: 4px 0;
+    color: var(--text-soft);
+    border-bottom: 1px solid rgba(255,255,255,0.04);
+  }
+  .panel-kv:last-child { border-bottom: none; }
+  .panel-kv strong { color: #f3f4f6; font-weight: 500; }
+
+  .btn-secondary {
+    padding: 8px 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-bubble);
+    color: #f3f4f6;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .btn-secondary:hover { background: var(--bg-hover); }
+  .btn-primary-dark {
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: none;
+    background: #e5e7eb;
+    color: #111317;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-primary-dark:hover { background: #ffffff; }
+
+  .field-row {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+    flex-wrap: wrap;
+  }
+  .dark-input {
+    flex: 1;
+    min-width: 150px;
+    height: 36px;
+    padding: 0 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: #1b1d22;
+    color: #f3f4f6;
+    font-size: 13px;
+    outline: none;
+  }
+  .dark-input:focus { border-color: var(--cyan); }
+
+  .prompt-lib-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px;
+  }
+  .prompt-card {
+    padding: 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: #141517;
+    cursor: pointer;
+    text-align: left;
+  }
+  .prompt-card:hover { background: var(--bg-bubble); border-color: var(--border-strong); }
+  .prompt-card-tag {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--cyan);
+    margin-bottom: 4px;
+    font-weight: 600;
+  }
+  .prompt-card-name { font-size: 13px; font-weight: 600; color: #f3f4f6; margin-bottom: 3px; }
+  .prompt-card-text { font-size: 12px; color: var(--text-muted); }
+
+  .toast {
+    position: fixed;
+    bottom: 24px;
+    right: 24px;
+    background: #24262a;
+    border: 1px solid var(--border-strong);
+    color: #f3f4f6;
+    padding: 9px 14px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(8px);
+    transition: opacity 0.2s, transform 0.2s;
+    z-index: 200;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 820px) {
+    .sidebar {
+      position: fixed;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      transform: translateX(0);
+    }
+    .sidebar.collapsed {
+      width: 262px;
+      transform: translateX(-100%);
+    }
+    .starter-grid, .prompt-lib-grid { grid-template-columns: 1fr; }
+    .top-pill span.hide-sm { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <!-- ===== SIDEBAR GAUCHE ===== -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-top">
+      <button class="btn-new-chat" id="btnNewChat" type="button">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 5v14M5 12h14"/>
+        </svg>
+        Nouveau chat
+      </button>
+    </div>
+
+    <div class="brand-header">
+      <div class="brand-logo">
+        <img src="/assets/oryx_assistance_logo.svg" alt="ORYX AI">
+      </div>
+      <div>
+        <div class="brand-title">ORYX AI</div>
+        <div class="brand-sub">Assistant Personnel</div>
+      </div>
+    </div>
+
+    <div class="history-scroll" id="historyList">
+      <!-- Rempli dynamiquement groupé par Aujourd'hui / 7 derniers jours -->
+    </div>
+
+    <div class="sidebar-footer">
+      <button class="nav-util-btn" id="btnOpenModels" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"/>
+        </svg>
+        <div class="nav-util-meta">
+          <span>Modèles</span>
+          <span class="nav-util-sub" id="sidebarModelSub">ORYX 2.1 / Grounding activé</span>
+        </div>
+      </button>
+
+      <button class="nav-util-btn" id="btnOpenPrompts" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+        </svg>
+        <span>Bibliothèque de prompts</span>
+      </button>
+
+      <button class="nav-util-btn" id="btnOpenSettings" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+        <span>Paramètres</span>
+      </button>
+
+      <div class="sidebar-profile">
+        <div class="profile-left" id="profileOpenSettings" title="Compte & Sécurité PC">
+          <div class="profile-avatar">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+              <circle cx="12" cy="7" r="4"/>
+            </svg>
+          </div>
+          <span class="profile-name" id="profileUsername">Admin System</span>
+        </div>
+        <a class="sport-link" href="/" title="Ouvrir le desk ORYX Sport">ORYX Sport ↗</a>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ===== ZONE PRINCIPALE ===== -->
+  <main class="main-pane">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn" id="btnToggleSidebar" type="button" title="Afficher/Masquer le panneau">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <line x1="3" y1="6" x2="21" y2="6"/>
+            <line x1="3" y1="12" x2="21" y2="12"/>
+            <line x1="3" y1="18" x2="21" y2="18"/>
+          </svg>
+        </button>
+
+        <button class="model-trigger" id="btnModelMenu" type="button">
+          <span class="model-trigger-top">
+            <span id="activeModelName">ORYX 2.1</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+          </span>
+          <span class="model-badge-sub" id="activeModelSub">Connecté au Web / Grounded</span>
+        </button>
+
+        <div class="mode-dropdown" id="modeDropdown">
+          <button class="mode-option active" data-mode="general" data-label="ORYX 2.1" data-sub="Connecté au Web / Grounded">
+            <span class="mode-opt-title">ORYX 2.1 · Universel</span>
+            <span class="mode-opt-desc">Culture, Web temps réel, Gemini & Anti-hallucination</span>
+          </button>
+          <button class="mode-option" data-mode="compute" data-label="ORYX Compute" data-sub="C++17 + Rust FFI + Maths">
+            <span class="mode-opt-title">ORYX Compute & Code</span>
+            <span class="mode-opt-desc">Équations, matrices, Monte Carlo, analyse Python AST</span>
+          </button>
+          <button class="mode-option" data-mode="cyber" data-label="ORYX Cyber" data-sub="Défense PC Windows · Zero Trust">
+            <span class="mode-opt-title">ORYX Cyber Défense PC</span>
+            <span class="mode-opt-desc">Pare-feu, Defender, ports, RAM/CPU/batterie, SHA-256</span>
+          </button>
+          <button class="mode-option" data-mode="sport" data-label="ORYX Sport" data-sub="Terminat-AI + Base 1xBet">
+            <span class="mode-opt-title">ORYX Sport & Matchs</span>
+            <span class="mode-opt-desc">Analyse approfondie des matchs et statistiques BDD</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button class="top-pill active-web" id="btnTopWeb" type="button" title="Activer ou désactiver la recherche Web">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="2" y1="12" x2="22" y2="12"/>
+            <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+          </svg>
+          <span class="hide-sm" id="topWebLabel">Recherche Web active</span>
+        </button>
+
+        <button class="top-pill" id="btnTopHandsFree" type="button" title="Discuter avec ORYX à la voix en continu sans toucher le PC">
+          <span class="status-dot" id="topHandsFreeDot"></span>
+          <span class="hide-sm" id="topHandsFreeLabel">Mains libres</span>
+        </button>
+
+        <button class="top-pill" id="btnShare" type="button" title="Copier la discussion en Markdown">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
+            <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/>
+            <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
+          </svg>
+          <span class="hide-sm">Share</span>
+        </button>
+
+        <button class="icon-btn" id="btnInfo" type="button" title="État du PC et des moteurs IA">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="12" y1="16" x2="12" y2="12"/>
+            <line x1="12" y1="8" x2="12.01" y2="8"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- BANDEAU ÉTAT VOCAL MAINS LIBRES -->
+    <div class="handsfree-banner" id="handsFreeBanner">
+      <span class="status-dot listening"></span>
+      <span id="handsFreeStatusText">Mode Mains Libres actif : parlez naturellement (ou dites « ORYX »).</span>
+      <button type="button" id="btnToggleWakeMode">Mode : Direct</button>
+      <button type="button" id="btnStopHandsFree">Arrêter</button>
+    </div>
+
+    <!-- ZONE CHAT -->
+    <section class="chat-scroll" id="chatScroll">
+      <div class="chat-container" id="chatContainer">
+        <!-- État initial ou messages injectés en JS -->
+      </div>
+    </section>
+
+    <!-- COMPOSER FLOTTANT BAS -->
+    <footer class="composer-area">
+      <div class="composer-box">
+        <div class="composer-pills">
+          <button class="composer-pill" id="pillWebStatus" type="button">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+              <circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/>
+              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+            </svg>
+            <span id="pillWebText">Recherche Web : Activée</span>
+            <span class="status-dot on" id="pillWebDot"></span>
+          </button>
+
+          <button class="composer-pill" id="pillHandsFree" type="button" title="Conversation vocale continue sans toucher clavier ni souris">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" y1="19" x2="12" y2="23"/>
+            </svg>
+            <span id="pillHandsFreeText">Mains libres PC : OFF</span>
+            <span class="status-dot" id="pillHandsFreeDot"></span>
+          </button>
+
+          <span class="attached-file-chip" id="attachedFileChip">
+            <span id="attachedFileName">fichier.py</span>
+            <button type="button" id="btnRemoveFile" title="Retirer">×</button>
+          </span>
+        </div>
+
+        <div class="composer-row">
+          <textarea
+            id="composerInput"
+            class="composer-input"
+            rows="1"
+            placeholder="Envoyez un message à ORYX (Maj+Entrée pour sauter une ligne)..."
+          ></textarea>
+
+          <div class="composer-tools">
+            <input type="file" id="fileInput" accept=".py,.txt,.md,.json,.csv,.js,.html,.css,.sql,.log" hidden>
+            <button class="tool-icon-btn" id="btnAttach" type="button" title="Joindre un fichier texte ou code">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+              </svg>
+            </button>
+
+            <button class="tool-icon-btn" id="btnMicOnce" type="button" title="Dicter un message à la voix">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                <line x1="12" y1="19" x2="12" y2="23"/>
+              </svg>
+            </button>
+
+            <button class="tool-icon-btn active" id="btnInlineWeb" type="button" title="Basculer Recherche Web">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <circle cx="12" cy="12" r="10"/>
+                <line x1="2" y1="12" x2="22" y2="12"/>
+                <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+              </svg>
+            </button>
+
+            <button class="btn-send" id="btnSend" type="button" title="Envoyer">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <line x1="22" y1="2" x2="11" y2="13"/>
+                <polygon points="22 2 15 22 11 13 2 9 22 2"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="composer-disclaimer">ORYX peut faire des erreurs. Vérifiez les informations importantes.</div>
+    </footer>
+  </main>
+</div>
+
+<!-- ===== MODALE : MODÈLES & MOTEURS ===== -->
+<div class="modal-backdrop" id="modalModels">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>Modèles &amp; Moteurs ORYX AI</h2>
+      <button class="modal-close" data-close="modalModels" type="button">×</button>
+    </div>
+    <div class="panel-section" id="modelsEngineInfo">
+      <h3>État des moteurs actifs</h3>
+      <div class="panel-kv"><span>Chargement…</span><strong>…</strong></div>
+    </div>
+    <div class="panel-section">
+      <h3>Console Calcul Rapide (C++17 / Rust FFI)</h3>
+      <div class="field-row">
+        <input class="dark-input" id="computeQuickInput" placeholder="Ex: 3x^2 - 5x + 2 = 0 ou montecarlo 1.85 1.15 5000">
+        <button class="btn-primary-dark" id="btnRunCompute" type="button">Calculer</button>
+      </div>
+      <div id="computeQuickOut" style="margin-top:10px;font-size:13px;color:#cbd5e1;"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== MODALE : BIBLIOTHÈQUE DE PROMPTS ===== -->
+<div class="modal-backdrop" id="modalPrompts">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>Bibliothèque de prompts</h2>
+      <button class="modal-close" data-close="modalPrompts" type="button">×</button>
+    </div>
+    <div class="prompt-lib-grid" id="promptLibGrid"></div>
+  </div>
+</div>
+
+<!-- ===== MODALE : PARAMÈTRES, CYBER PC & CONNEXION SANS TOUCHER LE PC ===== -->
+<div class="modal-backdrop" id="modalSettings">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>Paramètres · Connexion PC &amp; Sécurité</h2>
+      <button class="modal-close" data-close="modalSettings" type="button">×</button>
+    </div>
+
+    <!-- Connexion PC vocal sans toucher l'écran -->
+    <div class="panel-section">
+      <h3>
+        <span>Connexion vocale au PC (Sans toucher le PC)</span>
+        <span id="pcLiveBadge" style="font-size:11.5px;color:#7dd3fc;">Localhost</span>
+      </h3>
+      <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;">
+        <strong>Option 1 (Navigateur)</strong> : cliquez sur <strong>Mains libres</strong> en haut pour discuter en continu. ORYX vous répond à voix haute et reprend l'écoute automatiquement.<br>
+        <strong>Option 2 (PC Windows, même navigateur fermé)</strong> : lancez dans PowerShell :
+      </p>
+      <div class="code-block-wrap" style="margin:6px 0 10px;">
+        <pre><code>.\start_oryx_voice_pc.ps1</code></pre>
+      </div>
+      <div class="field-row">
+        <label style="display:flex;align-items:center;gap:7px;font-size:12.8px;color:var(--text-soft);cursor:pointer;">
+          <input type="checkbox" id="chkAutoSpeak" checked> Lire automatiquement les réponses à voix haute (TTS FR)
+        </label>
+        <label style="display:flex;align-items:center;gap:7px;font-size:12.8px;color:var(--text-soft);cursor:pointer;">
+          <input type="checkbox" id="chkWakeWord"> Exiger le mot-clé « ORYX » en mode Mains libres
+        </label>
+      </div>
+    </div>
+
+    <!-- Défense Cybersécurité & État PC -->
+    <div class="panel-section">
+      <h3>Défense Cybersécurité &amp; Télémétrie PC</h3>
+      <div class="field-row">
+        <button class="btn-secondary" id="btnSettingsPcStatus" type="button">État CPU / RAM / Batterie</button>
+        <button class="btn-secondary" id="btnSettingsCyberAudit" type="button">Audit Cyber PC</button>
+        <button class="btn-secondary" id="btnSettingsDefender" type="button">Scan rapide Defender</button>
+      </div>
+      <div class="field-row">
+        <input class="dark-input" id="cyberFileInput" placeholder="Chemin fichier Windows à vérifier (SHA-256 + signature)">
+        <button class="btn-secondary" id="btnSettingsScanFile" type="button">Vérifier fichier</button>
+      </div>
+      <div id="settingsPcOutput" style="margin-top:10px;font-size:12.5px;color:#cbd5e1;"></div>
+    </div>
+
+    <!-- Authentification Admin (Optionnelle dans Paramètres) -->
+    <div class="panel-section">
+      <h3>Session Administrateur (Zero Trust PC Local)</h3>
+      <div id="authStatusLine" style="font-size:12.5px;color:var(--text-muted);margin-bottom:8px;">Vérification…</div>
+      <div id="authLoginForm" class="field-row">
+        <input class="dark-input" id="authUser" placeholder="Identifiant" autocomplete="username">
+        <input class="dark-input" id="authPass" type="password" placeholder="Mot de passe" autocomplete="current-password">
+        <button class="btn-primary-dark" id="btnDoLogin" type="button">Se connecter</button>
+      </div>
+      <div id="authLogoutRow" style="display:none;margin-top:8px;">
+        <button class="btn-secondary" id="btnDoLogout" type="button">Déconnexion</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const API_BASE = "/api/v1/oryx-assistance";
+  const state = {
+    conversations: [],
+    currentConvId: null,
+    messages: [],
+    webEnabled: true,
+    mode: "general",
+    sending: false,
+    attachedFile: null,
+    autoSpeak: localStorage.getItem("oryx_auto_speak") !== "0",
+    requireWakeWord: localStorage.getItem("oryx_wake_word") === "1",
+    handsFree: false,
+    isSpeaking: false,
+    recognition: null,
+    onceRecognition: null,
+    engineStatus: null,
+    authenticated: false,
+    username: "Admin System",
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const elSidebar = $("sidebar");
+  const elHistoryList = $("historyList");
+  const elChatScroll = $("chatScroll");
+  const elChatContainer = $("chatContainer");
+  const elInput = $("composerInput");
+  const elBtnSend = $("btnSend");
+  const elModeDropdown = $("modeDropdown");
+
+  const PROMPT_LIBRARY = [
+    {
+      tag: "Cyber PC",
+      name: "Audit défensif système Windows",
+      text: "Lance un audit cybersécurité complet de mon PC Windows (pare-feu, Defender, ports ouverts et processus).",
+      mode: "cyber",
+    },
+    {
+      tag: "PC Temps Réel",
+      name: "État matériel de mon PC",
+      text: "Quel est l'état de mon PC maintenant (CPU, RAM, disque et batterie) ?",
+      mode: "general",
+    },
+    {
+      tag: "Web Temps Réel",
+      name: "Actualités tech & IA du jour",
+      text: "Quelles sont les dernières actualités importantes en intelligence artificielle et cybersécurité aujourd'hui ?",
+      mode: "general",
+    },
+    {
+      tag: "Calcul C++ / Rust",
+      name: "Simulation Monte Carlo & équation",
+      text: "montecarlo 1.85 1.15 5000",
+      mode: "compute",
+    },
+    {
+      tag: "Code Python",
+      name: "Modèle Python loi de Poisson",
+      text: "Donne-moi un exemple de code Python propre pour calculer les probabilités d'un match avec la loi de Poisson.",
+      mode: "code",
+    },
+    {
+      tag: "ORYX Sport",
+      name: "Diagnostic du cerveau Terminat-AI",
+      text: "Fais le bilan complet de l'auto-apprentissage de mon bot Terminat-AI et de ses marchés rentables.",
+      mode: "bot",
+    },
+  ];
+
+  function showToast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.classList.add("show");
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.classList.remove("show"), 2600);
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function renderMarkdown(raw) {
+    let text = String(raw || "").replace(/\r\n/g, "\n");
+    const codeBlocks = [];
+    text = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+      const idx = codeBlocks.length;
+      const safeLang = escapeHtml(lang || "code");
+      const safeCode = escapeHtml(code.replace(/\n$/, ""));
+      codeBlocks.push(
+        `<div class="code-block-wrap">` +
+          `<div class="code-block-head"><span>${safeLang}</span><button type="button" class="code-copy-btn" data-copy-code="${idx}">Copier</button></div>` +
+          `<pre><code data-code-idx="${idx}">${safeCode}</code></pre>` +
+        `</div>`
+      );
+      return `@@CODEBLOCK_${idx}@@`;
+    });
+
+    const lines = text.split("\n");
+    const html = [];
+    let inUl = false;
+    let inOl = false;
+    let inTable = false;
+
+    function closeLists() {
+      if (inUl) { html.push("</ul>"); inUl = false; }
+      if (inOl) { html.push("</ol>"); inOl = false; }
+      if (inTable) { html.push("</tbody></table>"); inTable = false; }
+    }
+
+    function fmtInline(s) {
+      let out = escapeHtml(s);
+      out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+      out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+      out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      out = out.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+      return out;
+    }
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      if (/^@@CODEBLOCK_(\d+)@@$/.test(trimmed)) {
+        closeLists();
+        const idx = Number(trimmed.match(/\d+/)[0]);
+        html.push(codeBlocks[idx] || "");
+        continue;
+      }
+
+      if (!trimmed) {
+        closeLists();
+        continue;
+      }
+
+      // Table Markdown
+      if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+        const nextLine = (lines[i + 1] || "").trim();
+        if (!inTable && /^\|[\s:-]+\|$/.test(nextLine.replace(/\|/g, "|"))) {
+          closeLists();
+          const heads = trimmed.slice(1, -1).split("|").map((c) => `<th>${fmtInline(c.trim())}</th>`).join("");
+          html.push(`<table><thead><tr>${heads}</tr></thead><tbody>`);
+          inTable = true;
+          i++;
+          continue;
+        }
+        if (inTable) {
+          const cells = trimmed.slice(1, -1).split("|").map((c) => `<td>${fmtInline(c.trim())}</td>`).join("");
+          html.push(`<tr>${cells}</tr>`);
+          continue;
+        }
+      } else if (inTable) {
+        closeLists();
+      }
+
+      const hMatch = trimmed.match(/^(#{1,3})\s+(.*)$/);
+      if (hMatch) {
+        closeLists();
+        const lvl = hMatch[1].length;
+        html.push(`<h${lvl}>${fmtInline(hMatch[2])}</h${lvl}>`);
+        continue;
+      }
+
+      const ulMatch = trimmed.match(/^[-*•]\s+(.*)$/);
+      if (ulMatch) {
+        if (inOl) { html.push("</ol>"); inOl = false; }
+        if (!inUl) { html.push("<ul>"); inUl = true; }
+        html.push(`<li>${fmtInline(ulMatch[1])}</li>`);
+        continue;
+      }
+
+      const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+      if (olMatch) {
+        if (inUl) { html.push("</ul>"); inUl = false; }
+        if (!inOl) { html.push("<ol>"); inOl = true; }
+        html.push(`<li>${fmtInline(olMatch[1])}</li>`);
+        continue;
+      }
+
+      closeLists();
+      html.push(`<p>${fmtInline(line)}</p>`);
+    }
+    closeLists();
+    return html.join("");
+  }
+
+  /* ===== SYNTHÈSE VOCALE FR + BOUCLE MAINS LIBRES CONTINUE ===== */
+  function stopSpeaking() {
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    state.isSpeaking = false;
+  }
+
+  function speakText(text, onFinished) {
+    if (!("speechSynthesis" in window)) {
+      if (onFinished) onFinished();
+      return;
+    }
+    const clean = String(text || "")
+      .replace(/```[\s\S]*?```/g, " Un bloc de code est affiché à l'écran. ")
+      .replace(/[#*_`>|[\]()]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 620);
+    if (!clean) {
+      if (onFinished) onFinished();
+      return;
+    }
+    stopSpeaking();
+    const utter = new SpeechSynthesisUtterance(clean);
+    utter.lang = "fr-FR";
+    utter.rate = 1.04;
+    const voices = window.speechSynthesis.getVoices() || [];
+    const frVoice = voices.find((v) => /fr/i.test(v.lang) && /Denise|Henri|Hortense|Google|Natural/i.test(v.name))
+      || voices.find((v) => /fr/i.test(v.lang));
+    if (frVoice) utter.voice = frVoice;
+
+    state.isSpeaking = true;
+    // Met en pause l'écoute micro pendant qu'ORYX parle (évite l'écho)
+    if (state.handsFree && state.recognition) {
+      try { state.recognition.stop(); } catch (_) {}
+    }
+
+    const done = () => {
+      state.isSpeaking = false;
+      if (onFinished) onFinished();
+      // Reprend automatiquement l'écoute mains libres après la réponse
+      if (state.handsFree && !state.sending) {
+        setTimeout(() => startHandsFreeRecognition(), 350);
+      }
+    };
+    utter.onend = done;
+    utter.onerror = done;
+    window.speechSynthesis.speak(utter);
+  }
+
+  function updateHandsFreeUI() {
+    const on = state.handsFree;
+    $("btnTopHandsFree").classList.toggle("handsfree-on", on);
+    $("topHandsFreeDot").className = "status-dot " + (on ? "listening" : "");
+    $("topHandsFreeLabel").textContent = on ? "Mains libres : ON" : "Mains libres";
+    $("pillHandsFree").classList.toggle("is-listening", on);
+    $("pillHandsFreeDot").className = "status-dot " + (on ? "listening" : "");
+    $("pillHandsFreeText").textContent = on ? "Mains libres PC : ON" : "Mains libres PC : OFF";
+    $("handsFreeBanner").classList.toggle("visible", on);
+    $("btnToggleWakeMode").textContent = state.requireWakeWord ? "Mode : ORYX" : "Mode : Direct";
+    $("handsFreeStatusText").textContent = state.requireWakeWord
+      ? "Écoute active : dites « ORYX » puis votre question (sans toucher le PC)."
+      : "Conversation vocale directe active : parlez librement à ORYX (sans toucher le PC).";
+  }
+
+  function startHandsFreeRecognition() {
+    if (!state.handsFree || state.isSpeaking) return;
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      showToast("Reconnaissance vocale non supportée par ce navigateur (utilisez Edge ou Chrome).");
+      state.handsFree = false;
+      updateHandsFreeUI();
+      return;
+    }
+    if (state.recognition) {
+      try { state.recognition.abort(); } catch (_) {}
+    }
+    const rec = new SR();
+    rec.lang = "fr-FR";
+    rec.continuous = true;
+    rec.interimResults = false;
+
+    rec.onresult = (ev) => {
+      if (state.isSpeaking || state.sending) return;
+      const last = ev.results[ev.results.length - 1];
+      if (!last || !last.isFinal) return;
+      const transcript = (last[0].transcript || "").trim();
+      if (!transcript) return;
+
+      const low = transcript.toLowerCase();
+      if (/^(stop|arr[êe]te|silence)\s+oryx/.test(low)) {
+        toggleHandsFree(false);
+        speakText("Mode mains libres désactivé.");
+        return;
+      }
+
+      let promptText = transcript;
+      if (state.requireWakeWord) {
+        const m = transcript.match(/\b(?:hey|ok|dis|salut|bonjour)?\s*(?:oryx|orix|aurix|horix|orixe|orics|orique|alors\s+x|hors\s+x|or\s+x)\b[,:\s-]*(.*)/i);
+        if (!m) return;
+        promptText = (m[1] || "").trim();
+        if (!promptText) {
+          speakText("Oui, je vous écoute.");
+          return;
+        }
+      }
+
+      elInput.value = promptText;
+      sendMessage(promptText);
+    };
+
+    rec.onerror = (ev) => {
+      if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
+        showToast("Autorisez le microphone dans votre navigateur pour le mode Mains libres.");
+        state.handsFree = false;
+        updateHandsFreeUI();
+      }
+    };
+
+    rec.onend = () => {
+      if (state.handsFree && !state.isSpeaking) {
+        setTimeout(() => startHandsFreeRecognition(), 300);
+      }
+    };
+
+    state.recognition = rec;
+    try {
+      rec.start();
+    } catch (_) {}
+  }
+
+  function toggleHandsFree(forceState) {
+    const next = typeof forceState === "boolean" ? forceState : !state.handsFree;
+    state.handsFree = next;
+    if (next) {
+      state.autoSpeak = true;
+      $("chkAutoSpeak").checked = true;
+      localStorage.setItem("oryx_auto_speak", "1");
+      updateHandsFreeUI();
+      speakText("Mode mains libres activé. Je vous écoute.");
+    } else {
+      if (state.recognition) {
+        try { state.recognition.stop(); } catch (_) {}
+        state.recognition = null;
+      }
+      stopSpeaking();
+      updateHandsFreeUI();
+    }
+  }
+
+  function startSingleDictation() {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      showToast("Micro non supporté dans ce navigateur (utilisez Chrome ou Edge).");
+      return;
+    }
+    const btn = $("btnMicOnce");
+    if (state.onceRecognition) {
+      try { state.onceRecognition.stop(); } catch (_) {}
+      state.onceRecognition = null;
+      btn.classList.remove("recording");
+      return;
+    }
+    const rec = new SR();
+    rec.lang = "fr-FR";
+    rec.interimResults = false;
+    btn.classList.add("recording");
+    rec.onresult = (ev) => {
+      const txt = (ev.results[0][0].transcript || "").trim();
+      if (txt) {
+        elInput.value = (elInput.value ? elInput.value + " " : "") + txt;
+        autoResizeInput();
+        updateSendReady();
+      }
+    };
+    rec.onend = () => {
+      btn.classList.remove("recording");
+      state.onceRecognition = null;
+    };
+    rec.onerror = () => {
+      btn.classList.remove("recording");
+      state.onceRecognition = null;
+    };
+    state.onceRecognition = rec;
+    rec.start();
+  }
+
+  /* ===== HISTORIQUE GROUPÉ PAR DATES (AUJOURD'HUI / 7 DERNIERS JOURS) ===== */
+  function groupBucket(isoStr) {
+    if (!isoStr) return "Aujourd'hui";
+    const d = new Date(isoStr.replace(" ", "T") + (isoStr.includes("Z") || isoStr.includes("+") ? "" : "Z"));
+    if (isNaN(d.getTime())) return "Aujourd'hui";
+    const now = new Date();
+    const diffDays = (now.getTime() - d.getTime()) / (1000 * 60 * 60 * 24);
+    if (d.toDateString() === now.toDateString() || diffDays < 1) return "Aujourd'hui";
+    if (diffDays <= 7) return "7 derniers jours";
+    return "Plus ancien";
+  }
+
+  function renderHistorySidebar() {
+    if (!state.conversations.length) {
+      elHistoryList.innerHTML = `<div class="history-group-label">Aujourd'hui</div><div style="padding:8px 10px;font-size:12px;color:var(--text-muted);">Aucune discussion enregistrée</div>`;
+      return;
+    }
+    const groups = { "Aujourd'hui": [], "7 derniers jours": [], "Plus ancien": [] };
+    for (const c of state.conversations) {
+      const b = groupBucket(c.updated_at || c.created_at);
+      groups[b].push(c);
+    }
+    let html = "";
+    for (const label of ["Aujourd'hui", "7 derniers jours", "Plus ancien"]) {
+      const list = groups[label];
+      if (!list.length) continue;
+      html += `<div class="history-group-label">${label}</div>`;
+      for (const c of list) {
+        const active = c.id === state.currentConvId ? "active" : "";
+        html += `<div class="conv-item ${active}" data-conv-id="${escapeHtml(c.id)}">` +
+          `<span class="conv-title">${escapeHtml(c.title || "Discussion")}</span>` +
+          `<button class="conv-del" data-del-id="${escapeHtml(c.id)}" type="button" title="Supprimer">×</button>` +
+        `</div>`;
+      }
+    }
+    elHistoryList.innerHTML = html;
+  }
+
+  /* ===== RENDU DU FIL DE CONVERSATION ===== */
+  function renderChat() {
+    if (!state.messages.length) {
+      elChatContainer.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-orb">
+            <img src="/assets/oryx_assistance_logo.svg" alt="ORYX AI">
+          </div>
+          <h1>ORYX AI · Assistant Personnel</h1>
+          <p>Connecté au Web temps réel, à votre PC Windows (voix mains libres &amp; cyber défense) et au moteur C++17 / Rust.</p>
+          <div class="starter-grid">
+            ${PROMPT_LIBRARY.slice(0, 4).map((p, idx) => `
+              <button class="starter-card" data-starter="${idx}" type="button">
+                <div class="starter-card-title">${escapeHtml(p.name)}</div>
+                <div class="starter-card-desc">${escapeHtml(p.text)}</div>
+              </button>
+            `).join("")}
+          </div>
+        </div>`;
+      return;
+    }
+
+    const parts = [];
+    state.messages.forEach((m, idx) => {
+      if (m.role === "user") {
+        parts.push(`
+          <div class="msg-row-user">
+            <div class="user-bubble">${escapeHtml(m.content)}</div>
+            <div class="user-avatar" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+                <circle cx="12" cy="7" r="4"/>
+              </svg>
+            </div>
+          </div>`);
+      } else {
+        const sources = Array.isArray(m.sources) ? m.sources : [];
+        const meta = m.metadata || {};
+        const suggestions = Array.isArray(meta.suggestions) ? meta.suggestions : [];
+        const srcHtml = sources.length
+          ? `<div class="sources-inline">[Sources web consultées : ${sources.slice(0, 4).map((s) =>
+              `<a href="${escapeHtml(s.url || "#")}" target="_blank" rel="noopener noreferrer">${escapeHtml(s.title || s.source || "Source")}</a>`
+            ).join(", ")}]</div>`
+          : "";
+        const suggHtml = suggestions.length
+          ? `<div class="suggestions-row"><span>Vouliez-vous dire :</span>${suggestions.map((s) =>
+              `<button class="sugg-chip" data-sugg="${escapeHtml(s)}" type="button">${escapeHtml(s)}</button>`
+            ).join("")}</div>`
+          : "";
+
+        parts.push(`
+          <div class="msg-row-assistant" data-msg-idx="${idx}">
+            <div class="oryx-avatar">
+              <img src="/assets/oryx_assistance_logo.svg" alt="ORYX">
+            </div>
+            <div class="assistant-body">
+              <div class="md-content">${renderMarkdown(m.content)}</div>
+              ${srcHtml}
+              ${suggHtml}
+              <div class="msg-actions">
+                <button class="action-pill" data-act="web-retry" data-idx="${idx}" type="button">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  Rechercher sur le Web
+                </button>
+                <button class="action-pill" data-act="copy" data-idx="${idx}" type="button">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  Copier
+                </button>
+                <button class="action-pill" data-act="speak" data-idx="${idx}" type="button">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+                  Écouter
+                </button>
+                <button class="action-pill" data-act="retry" data-idx="${idx}" type="button">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                  Réessayer
+                </button>
+                <button class="action-pill" data-act="vote" data-idx="${idx}" type="button">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg>
+                  Utile / Pas utile
+                </button>
+              </div>
+            </div>
+          </div>`);
+      }
+    });
+
+    if (state.sending) {
+      parts.push(`
+        <div class="msg-row-assistant">
+          <div class="oryx-avatar"><img src="/assets/oryx_assistance_logo.svg" alt="ORYX"></div>
+          <div class="assistant-body">
+            <div class="typing-dots"><span></span><span></span><span></span></div>
+          </div>
+        </div>`);
+    }
+
+    elChatContainer.innerHTML = parts.join("");
+    elChatScroll.scrollTop = elChatScroll.scrollHeight;
+  }
+
+  /* ===== APPELS API ===== */
+  async function loadStatus() {
+    try {
+      const r = await fetch(`${API_BASE}/status`, { cache: "no-store" });
+      if (!r.ok) return;
+      const data = await r.json();
+      state.engineStatus = data;
+      const eng = data.engine || {};
+      const provider = eng.llm_provider || "ORYX 2.1";
+      $("sidebarModelSub").textContent = `${provider} · Web activé`;
+      if (state.mode === "general") {
+        $("activeModelSub").textContent = eng.llm_configured
+          ? `${provider} / Grounded`
+          : "Connecté au Web / Grounded";
+      }
+    } catch (_) {}
+  }
+
+  async function loadAuthStatus() {
+    try {
+      const r = await fetch("/api/auth/status", { cache: "no-store" });
+      if (!r.ok) return;
+      const data = await r.json();
+      state.authenticated = Boolean(data.authenticated);
+      state.username = data.username || "Admin System";
+      $("profileUsername").textContent = state.authenticated ? state.username : "Admin System";
+      $("authStatusLine").textContent = state.authenticated
+        ? `Connecté en tant que ${state.username} (Accès Cyber PC & Télémétrie activé).`
+        : "Non connecté. Connectez-vous pour autoriser l'audit Cyber PC & CPU/RAM depuis le navigateur.";
+      $("authLoginForm").style.display = state.authenticated ? "none" : "flex";
+      $("authLogoutRow").style.display = state.authenticated ? "block" : "none";
+    } catch (_) {}
+  }
+
+  async function loadConversations() {
+    try {
+      const r = await fetch(`${API_BASE}/conversations`, { cache: "no-store" });
+      if (!r.ok) return;
+      const data = await r.json();
+      state.conversations = Array.isArray(data.conversations) ? data.conversations : [];
+      renderHistorySidebar();
+    } catch (_) {}
+  }
+
+  async function openConversation(convId) {
+    try {
+      const r = await fetch(`${API_BASE}/conversations/${encodeURIComponent(convId)}`, { cache: "no-store" });
+      if (!r.ok) return;
+      const data = await r.json();
+      state.currentConvId = data.conversation.id;
+      state.messages = Array.isArray(data.messages) ? data.messages : [];
+      renderHistorySidebar();
+      renderChat();
+    } catch (_) {}
+  }
+
+  async function deleteConversation(convId) {
+    try {
+      await fetch(`${API_BASE}/conversations/${encodeURIComponent(convId)}`, { method: "DELETE" });
+      if (state.currentConvId === convId) {
+        state.currentConvId = null;
+        state.messages = [];
+        renderChat();
+      }
+      await loadConversations();
+      showToast("Discussion supprimée.");
+    } catch (_) {}
+  }
+
+  async function sendMessage(overrideText, opts = {}) {
+    if (state.sending) return;
+    let raw = typeof overrideText === "string" ? overrideText : elInput.value;
+    raw = raw.trim();
+    if (!raw && !state.attachedFile) return;
+
+    let finalMessage = raw;
+    if (state.attachedFile) {
+      finalMessage = `[Fichier: ${state.attachedFile.name}]\n${state.attachedFile.content}\n\n${raw || "Analyse ce fichier."}`;
+      clearAttachedFile();
+    }
+
+    elInput.value = "";
+    autoResizeInput();
+    updateSendReady();
+
+    state.messages.push({ role: "user", content: raw || finalMessage });
+    state.sending = true;
+    renderChat();
+
+    const useWeb = typeof opts.forceWeb === "boolean" ? opts.forceWeb : state.webEnabled;
+    const modeToSend = opts.mode || state.mode;
+
+    try {
+      const r = await fetch(`${API_BASE}/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: finalMessage,
+          conversation_id: state.currentConvId,
+          web_search: useWeb,
+          mode: modeToSend,
+        }),
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        throw new Error(data.error || "Erreur serveur ORYX AI");
+      }
+      if (data.conversation && data.conversation.id) {
+        state.currentConvId = data.conversation.id;
+      }
+      const am = data.assistant_message || {};
+      state.messages.push({
+        role: "assistant",
+        content: am.content || "Réponse reçue.",
+        speech_text: am.speech_text || "",
+        sources: am.sources || [],
+        metadata: am.metadata || {},
+      });
+      state.sending = false;
+      renderChat();
+      loadConversations();
+
+      if (state.autoSpeak || state.handsFree) {
+        speakText(am.speech_text || am.content || "");
+      }
+    } catch (err) {
+      state.sending = false;
+      state.messages.push({
+        role: "assistant",
+        content: `### Erreur de connexion\n\nImpossible d'obtenir une réponse : \`${err.message}\`.`,
+        sources: [],
+        metadata: {},
+      });
+      renderChat();
+    }
+  }
+
+  /* ===== CONTRÔLES UI ===== */
+  function syncWebUI() {
+    $("btnTopWeb").classList.toggle("active-web", state.webEnabled);
+    $("topWebLabel").textContent = state.webEnabled ? "Recherche Web active" : "Recherche Web coupée";
+    $("pillWebText").textContent = state.webEnabled ? "Recherche Web : Activée" : "Recherche Web : Désactivée";
+    $("pillWebDot").className = "status-dot " + (state.webEnabled ? "on" : "");
+    $("btnInlineWeb").classList.toggle("active", state.webEnabled);
+  }
+
+  function autoResizeInput() {
+    elInput.style.height = "auto";
+    elInput.style.height = Math.min(elInput.scrollHeight, 160) + "px";
+  }
+
+  function updateSendReady() {
+    const ok = Boolean(elInput.value.trim() || state.attachedFile);
+    elBtnSend.classList.toggle("ready", ok);
+  }
+
+  function clearAttachedFile() {
+    state.attachedFile = null;
+    $("fileInput").value = "";
+    $("attachedFileChip").classList.remove("visible");
+  }
+
+  function openModal(id) {
+    $(id).classList.add("open");
+  }
+  function closeModal(id) {
+    $(id).classList.remove("open");
+  }
+
+  function fillModelsModal() {
+    const d = state.engineStatus || {};
+    const eng = d.engine || {};
+    const rust = d.native_engine || {};
+    const cpp = d.cpp_engine || {};
+    $("modelsEngineInfo").innerHTML = `
+      <h3>État des moteurs actifs</h3>
+      <div class="panel-kv"><span>Cerveau principal</span><strong>${escapeHtml(eng.llm_provider || "ORYX Autonome")}</strong></div>
+      <div class="panel-kv"><span>Grounding Web</span><strong>Google Search + Wikipedia + Actualités</strong></div>
+      <div class="panel-kv"><span>Accélérateur Rust FFI</span><strong>${rust.rust_active ? "Actif (natif)" : "Repli Python"}</strong></div>
+      <div class="panel-kv"><span>Accélérateur C++17 (-O3)</span><strong>${cpp.cpp_active ? "Actif (DLL native)" : "Prêt à compiler (build_cpp.ps1)"}</strong></div>
+      <div class="panel-kv"><span>Anti-hallucination</span><strong>Activé (abstention si aucune source fiable)</strong></div>
+    `;
+  }
+
+  function fillPromptsModal() {
+    $("promptLibGrid").innerHTML = PROMPT_LIBRARY.map((p, idx) => `
+      <button class="prompt-card" data-lib-idx="${idx}" type="button">
+        <div class="prompt-card-tag">${escapeHtml(p.tag)}</div>
+        <div class="prompt-card-name">${escapeHtml(p.name)}</div>
+        <div class="prompt-card-text">${escapeHtml(p.text)}</div>
+      </button>
+    `).join("");
+  }
+
+  /* ===== ÉVÉNEMENTS ===== */
+  $("btnNewChat").addEventListener("click", () => {
+    state.currentConvId = null;
+    state.messages = [];
+    stopSpeaking();
+    renderHistorySidebar();
+    renderChat();
+    elInput.focus();
+  });
+
+  $("btnToggleSidebar").addEventListener("click", () => {
+    elSidebar.classList.toggle("collapsed");
+  });
+
+  $("btnModelMenu").addEventListener("click", (e) => {
+    e.stopPropagation();
+    elModeDropdown.classList.toggle("open");
+  });
+  document.addEventListener("click", () => elModeDropdown.classList.remove("open"));
+
+  elModeDropdown.addEventListener("click", (e) => {
+    const opt = e.target.closest(".mode-option");
+    if (!opt) return;
+    state.mode = opt.dataset.mode;
+    $("activeModelName").textContent = opt.dataset.label;
+    $("activeModelSub").textContent = opt.dataset.sub;
+    elModeDropdown.querySelectorAll(".mode-option").forEach((b) => b.classList.toggle("active", b === opt));
+    elModeDropdown.classList.remove("open");
+    showToast(`Mode actif : ${opt.dataset.label}`);
+  });
+
+  const toggleWeb = () => {
+    state.webEnabled = !state.webEnabled;
+    syncWebUI();
+    showToast(state.webEnabled ? "Recherche Web activée" : "Recherche Web désactivée");
+  };
+  $("btnTopWeb").addEventListener("click", toggleWeb);
+  $("pillWebStatus").addEventListener("click", toggleWeb);
+  $("btnInlineWeb").addEventListener("click", toggleWeb);
+
+  $("btnTopHandsFree").addEventListener("click", () => toggleHandsFree());
+  $("pillHandsFree").addEventListener("click", () => toggleHandsFree());
+  $("btnStopHandsFree").addEventListener("click", () => toggleHandsFree(false));
+  $("btnToggleWakeMode").addEventListener("click", () => {
+    state.requireWakeWord = !state.requireWakeWord;
+    $("chkWakeWord").checked = state.requireWakeWord;
+    localStorage.setItem("oryx_wake_word", state.requireWakeWord ? "1" : "0");
+    updateHandsFreeUI();
+  });
+
+  $("btnMicOnce").addEventListener("click", startSingleDictation);
+  $("btnAttach").addEventListener("click", () => $("fileInput").click());
+  $("btnRemoveFile").addEventListener("click", clearAttachedFile);
+  $("fileInput").addEventListener("change", (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      state.attachedFile = { name: file.name, content: String(reader.result || "").slice(0, 12000) };
+      $("attachedFileName").textContent = file.name;
+      $("attachedFileChip").classList.add("visible");
+      updateSendReady();
+    };
+    reader.readAsText(file);
+  });
+
+  elInput.addEventListener("input", () => { autoResizeInput(); updateSendReady(); });
+  elInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      sendMessage();
+    }
+  });
+  elBtnSend.addEventListener("click", () => sendMessage());
+
+  elHistoryList.addEventListener("click", (ev) => {
+    const delBtn = ev.target.closest("[data-del-id]");
+    if (delBtn) {
+      ev.stopPropagation();
+      deleteConversation(delBtn.dataset.delId);
+      return;
+    }
+    const item = ev.target.closest("[data-conv-id]");
+    if (item) openConversation(item.dataset.convId);
+  });
+
+  elChatContainer.addEventListener("click", (ev) => {
+    const starter = ev.target.closest("[data-starter]");
+    if (starter) {
+      const p = PROMPT_LIBRARY[Number(starter.dataset.starter)];
+      if (p) sendMessage(p.text, { mode: p.mode });
+      return;
+    }
+    const sugg = ev.target.closest("[data-sugg]");
+    if (sugg) {
+      sendMessage(sugg.dataset.sugg, { forceWeb: true });
+      return;
+    }
+    const copyCode = ev.target.closest("[data-copy-code]");
+    if (copyCode) {
+      const codeEl = copyCode.closest(".code-block-wrap").querySelector("code");
+      navigator.clipboard.writeText(codeEl ? codeEl.textContent : "");
+      showToast("Code copié.");
+      return;
+    }
+    const actBtn = ev.target.closest("[data-act]");
+    if (!actBtn) return;
+    const idx = Number(actBtn.dataset.idx);
+    const msg = state.messages[idx];
+    if (!msg) return;
+    const act = actBtn.dataset.act;
+    if (act === "copy") {
+      navigator.clipboard.writeText(msg.content || "");
+      showToast("Réponse copiée.");
+    } else if (act === "speak") {
+      speakText(msg.speech_text || msg.content || "");
+    } else if (act === "retry" || act === "web-retry") {
+      let prevUser = null;
+      for (let i = idx - 1; i >= 0; i--) {
+        if (state.messages[i].role === "user") { prevUser = state.messages[i].content; break; }
+      }
+      if (prevUser) sendMessage(prevUser, { forceWeb: act === "web-retry" ? true : state.webEnabled });
+    } else if (act === "vote") {
+      actBtn.classList.toggle("active-vote");
+      showToast("Retour enregistré.");
+    }
+  });
+
+  $("btnShare").addEventListener("click", () => {
+    if (!state.messages.length) {
+      showToast("Aucune discussion à partager.");
+      return;
+    }
+    const md = state.messages.map((m) => `### ${m.role === "user" ? "Vous" : "ORYX AI"}\n\n${m.content}`).join("\n\n---\n\n");
+    navigator.clipboard.writeText(md);
+    showToast("Conversation copiée en Markdown.");
+  });
+
+  $("btnOpenModels").addEventListener("click", () => { fillModelsModal(); openModal("modalModels"); });
+  $("btnInfo").addEventListener("click", () => { fillModelsModal(); openModal("modalModels"); });
+  $("btnOpenPrompts").addEventListener("click", () => { fillPromptsModal(); openModal("modalPrompts"); });
+  $("btnOpenSettings").addEventListener("click", () => { loadAuthStatus(); openModal("modalSettings"); });
+  $("profileOpenSettings").addEventListener("click", () => { loadAuthStatus(); openModal("modalSettings"); });
+
+  document.querySelectorAll("[data-close]").forEach((btn) => {
+    btn.addEventListener("click", () => closeModal(btn.dataset.close));
+  });
+  document.querySelectorAll(".modal-backdrop").forEach((bd) => {
+    bd.addEventListener("click", (ev) => { if (ev.target === bd) bd.classList.remove("open"); });
+  });
+
+  $("promptLibGrid").addEventListener("click", (ev) => {
+    const card = ev.target.closest("[data-lib-idx]");
+    if (!card) return;
+    const p = PROMPT_LIBRARY[Number(card.dataset.libIdx)];
+    closeModal("modalPrompts");
+    if (p) sendMessage(p.text, { mode: p.mode });
+  });
+
+  $("btnRunCompute").addEventListener("click", async () => {
+    const expr = $("computeQuickInput").value.trim();
+    if (!expr) return;
+    $("computeQuickOut").textContent = "Calcul en cours…";
+    try {
+      const r = await fetch(`${API_BASE}/compute`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expression: expr }),
+      });
+      const data = await r.json();
+      $("computeQuickOut").innerHTML = renderMarkdown(data.answer_markdown || JSON.stringify(data));
+    } catch (e) {
+      $("computeQuickOut").textContent = "Erreur : " + e.message;
+    }
+  });
+
+  // Paramètres : Voix + Cyber PC + Auth
+  $("chkAutoSpeak").checked = state.autoSpeak;
+  $("chkAutoSpeak").addEventListener("change", (ev) => {
+    state.autoSpeak = ev.target.checked;
+    localStorage.setItem("oryx_auto_speak", state.autoSpeak ? "1" : "0");
+  });
+  $("chkWakeWord").checked = state.requireWakeWord;
+  $("chkWakeWord").addEventListener("change", (ev) => {
+    state.requireWakeWord = ev.target.checked;
+    localStorage.setItem("oryx_wake_word", state.requireWakeWord ? "1" : "0");
+    updateHandsFreeUI();
+  });
+
+  $("btnSettingsPcStatus").addEventListener("click", async () => {
+    $("settingsPcOutput").textContent = "Lecture CPU / RAM / Batterie…";
+    const r = await fetch("/api/v1/cyber/pc-status", { cache: "no-store" });
+    if (r.status === 401 || r.status === 403) {
+      $("settingsPcOutput").textContent = "Connectez-vous ci-dessous pour autoriser la lecture PC locale.";
+      return;
+    }
+    const d = await r.json();
+    $("settingsPcOutput").innerHTML = renderMarkdown(d.markdown_report || JSON.stringify(d));
+    if (state.autoSpeak && d.speech_text) speakText(d.speech_text);
+  });
+
+  $("btnSettingsCyberAudit").addEventListener("click", async () => {
+    $("settingsPcOutput").textContent = "Audit cybersécurité en cours…";
+    const r = await fetch("/api/v1/cyber/audit", { cache: "no-store" });
+    if (r.status === 401 || r.status === 403) {
+      $("settingsPcOutput").textContent = "Connectez-vous ci-dessous pour autoriser l'audit Cyber PC.";
+      return;
+    }
+    const d = await r.json();
+    $("settingsPcOutput").innerHTML = renderMarkdown(d.markdown_report || "");
+    if (state.autoSpeak && d.speech_text) speakText(d.speech_text);
+  });
+
+  $("btnSettingsDefender").addEventListener("click", async () => {
+    const r = await fetch("/api/v1/cyber/defender-scan", { method: "POST" });
+    if (r.status === 401 || r.status === 403) {
+      $("settingsPcOutput").textContent = "Connectez-vous ci-dessous pour lancer Windows Defender.";
+      return;
+    }
+    const d = await r.json();
+    $("settingsPcOutput").textContent = d.message || "Commande envoyée.";
+    showToast(d.message || "Scan lancé.");
+  });
+
+  $("btnSettingsScanFile").addEventListener("click", async () => {
+    const p = $("cyberFileInput").value.trim();
+    if (!p) return;
+    const r = await fetch("/api/v1/cyber/scan-file", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: p }),
+    });
+    if (r.status === 401 || r.status === 403) {
+      $("settingsPcOutput").textContent = "Connectez-vous ci-dessous pour vérifier un fichier local.";
+      return;
+    }
+    const d = await r.json();
+    $("settingsPcOutput").innerHTML = d.ok
+      ? `<strong>${escapeHtml(d.file_name)}</strong> · Signature : <strong>${escapeHtml(d.signature_status)}</strong><br>SHA-256 : <code>${escapeHtml(d.sha256)}</code>`
+      : escapeHtml(d.error || "Erreur");
+  });
+
+  $("btnDoLogin").addEventListener("click", async () => {
+    const username = $("authUser").value.trim();
+    const password = $("authPass").value;
+    if (!username || !password) return;
+    const r = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    if (r.ok) {
+      $("authPass").value = "";
+      await loadAuthStatus();
+      showToast("Session administrateur activée.");
+    } else {
+      showToast("Identifiants incorrects.");
+    }
+  });
+
+  $("btnDoLogout").addEventListener("click", async () => {
+    await fetch("/api/auth/logout", { method: "POST" });
+    await loadAuthStatus();
+    showToast("Déconnecté.");
+  });
+
+  // Initialisation
+  syncWebUI();
+  updateHandsFreeUI();
+  renderChat();
+  loadStatus();
+  loadAuthStatus();
+  loadConversations();
+})();
+</script>
+</body>
+</html>
