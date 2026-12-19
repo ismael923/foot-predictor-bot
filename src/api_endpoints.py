@@ -154,6 +154,7 @@ class TeamLogoEndpoints:
             "r2.thesportsdb.com",
             "media.api-sports.io",
             "crests.football-data.org",
+            "upload.wikimedia.org",
         }
     )
     HEADERS: dict[str, str] = {

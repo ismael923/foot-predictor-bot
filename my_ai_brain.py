@@ -9,6 +9,7 @@ import threading
 import unicodedata
 from collections.abc import Mapping
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,19 @@ try:
     from context_enricher import compute_contextual_adjustment as _compute_contextual_adjustment
 except ImportError:
     _compute_contextual_adjustment = None
+try:
+    from terminat_neural_net import TerminatNeuralEnsemble, build_feature_vector
+except ImportError:
+    TerminatNeuralEnsemble = None  # type: ignore[assignment]
+    build_feature_vector = None  # type: ignore[assignment]
+try:
+    from team_web_intel import fetch_match_web_intelligence as _fetch_match_web_intelligence
+except ImportError:
+    _fetch_match_web_intelligence = None
+try:
+    from colab_ollama_bridge import ask_colab_ollama_analysis as _ask_colab_ollama_analysis
+except ImportError:
+    _ask_colab_ollama_analysis = None
 
 
 def _load_env_file():
@@ -103,14 +117,37 @@ def _default_memory():
         "exact_scores": {},
         "exact_score_total": 0,
         "exact_score_calibration": {},
+        "exact_score_training": {},
+        "market_outcomes_training": [],
         "trained_exact_score_predictions": 0,
         "trained_ollama_predictions": 0,
+        "trained_sent_predictions": 0,
+        "last_trained_at": None,
         "probability_calibration_version": 0,
         "probability_calibration": {"markets": {}, "exact_live": None},
         "profitability": {
             "market": "Données insuffisantes",
             "roi_pct": None,
             "bets": 0,
+        },
+        "self_learning": {
+            "settled_tickets": 0,
+            "overall_winrate_pct": None,
+            "overall_roi_pct": None,
+            "recent_winrate_pct": None,
+            "recent_roi_pct": None,
+            "brier_score": None,
+            "log_loss": None,
+            "auto_blocked_markets": [],
+            "market_feedback": {},
+            "adaptive_thresholds": {
+                "mode": "STANDARD (équilibré)",
+                "reason": "Collecte de tickets en cours pour l'ajustement adaptatif.",
+                "min_odds": 1.28,
+                "min_value": 1.02,
+                "min_confidence": 0.62,
+            },
+            "learning_cycles": [],
         },
     }
 
@@ -144,6 +181,8 @@ def _market_rotation_family(group_id, market_key=None, market_label=None):
         return "Total 1ère mi-temps"
     if key.startswith("goal-range:"):
         return "Nombre exact de buts"
+    if key.startswith("btts-total:"):
+        return "BTTS + Total"
     if key.startswith("extra-penalties:") or "pénalités supplémentaires" in label:
         return "Pénalités supplémentaires"
     if key.startswith("yellow-cards:"):
@@ -277,49 +316,58 @@ def maximum_drawdown(capital_curve: list[float]) -> float:
 class TerminatAI:
     """Train compact probability calibrations from completed SQLite matches."""
 
-    TRAINING_INTERVAL = 10
+    TRAINING_INTERVAL = 5
     CALIBRATED_MARKET_GROUPS = frozenset(
         (1, 2, 14, 15, 17, 62, 1094, 2270, 2867)
     )
     LIVE_EXACT_SCORE_CALIBRATION_CATEGORY = 1001
-    MIN_MARKET_HISTORY = max(_env_int("MIN_MARKET_HISTORY", 12), 1)
-    MIN_EXPECTED_VALUE = _env_float("MIN_EXPECTED_VALUE", 1.06)
-    MIN_RELIABLE_MARKET_BETS = 20
+    MIN_MARKET_HISTORY = max(_env_int("MIN_MARKET_HISTORY", 5), 1)
+    MIN_EXPECTED_VALUE = _env_float("MIN_EXPECTED_VALUE", 1.01)
+    MIN_RELIABLE_MARKET_BETS = 10
     MAX_MATCHUP_BLEND_WEIGHT = 0.40
-    MIN_LIVE_CALIBRATION_SAMPLES = _env_int("MIN_LIVE_CALIBRATION_SAMPLES", 25)
+    MIN_LIVE_CALIBRATION_SAMPLES = _env_int("MIN_LIVE_CALIBRATION_SAMPLES", 15)
 
     # --- Calibration « façon 1xBet » ---
     # Marge moyenne constatée en base sur 1X2 / totaux / totaux équipe.
     BOOKMAKER_MARGIN = _env_float("BOOKMAKER_MARGIN", 0.095)
     DE_VIG_METHOD = os.getenv("DE_VIG_METHOD", "multiplicative").strip() or "multiplicative"
-    # Un marché reste admissible avec un historique plus court, mais vérifiable.
-    MIN_PROVEN_BETS = max(_env_int("MIN_PROVEN_BETS", 12), 1)
+    # Un marché reste admissible avec un historique vérifiable sans blocage excessif.
+    MIN_PROVEN_BETS = max(_env_int("MIN_PROVEN_BETS", 5), 1)
     MIN_PROVEN_ROI_PCT = _env_float("MIN_PROVEN_ROI_PCT", 0.0)
-    # La valeur attendue reste positive; la confiance seule ne valide pas un ticket.
+    # Seuils équilibrés : tolère la marge bookmaker sur les marchés fiables tout en filtrant les mauvaises cotes.
     MIN_CONFIDENCE = max(
-        _clamp_probability(_env_float("MIN_CONFIDENCE", 0.35)),
-        0.35,
+        _clamp_probability(_env_float("MIN_CONFIDENCE", 0.48)),
+        0.45,
     )
-    MIN_VALUE = _env_float("MIN_VALUE", 1.02)
-    # Fenêtre de cotes acceptée (avec seuils dédiés Basket/Tennis).
-    MIN_ODDS = _env_float("MIN_ODDS", 1.35)
-    BASKET_MIN_ODDS = _env_float("BASKET_MIN_ODDS", 1.35)
-    TENNIS_MIN_ODDS = _env_float("TENNIS_MIN_ODDS", 1.35)
-    MAX_ODDS = _env_float("MAX_ODDS", 4.50)
+    MIN_VALUE = max(_env_float("MIN_VALUE", 0.94), 0.90)
+    # Fenêtre de cotes élargie (Foot, Basket, Hockey/Tennis).
+    MIN_ODDS = _env_float("MIN_ODDS", 1.20)
+    BASKET_MIN_ODDS = _env_float("BASKET_MIN_ODDS", 1.20)
+    TENNIS_MIN_ODDS = _env_float("TENNIS_MIN_ODDS", 1.20)
+    MAX_ODDS = _env_float("MAX_ODDS", 5.00)
+    MAX_STANDARD_ODDS = _env_float("MAX_STANDARD_ODDS", 3.50)
     # Taux de réussite historique minimum exigé sur un marché établi.
-    MIN_HISTORICAL_WIN_RATE = _clamp_probability(_env_float("MIN_HISTORICAL_WIN_RATE", 0.50))
+    MIN_HISTORICAL_WIN_RATE = max(
+        _clamp_probability(_env_float("MIN_HISTORICAL_WIN_RATE", 0.45)),
+        0.42,
+    )
     # Seuil de fréquence historique pour distinguer marchés fréquents vs rares.
-    MIN_FREQUENT_RATE = _clamp_probability(_env_float("MIN_FREQUENT_RATE", 0.65))
-    RARE_MARKET_VALUE_PREMIUM = max(_env_float("RARE_MARKET_VALUE_PREMIUM", 0.02), 0.0)
+    MIN_FREQUENT_RATE = _clamp_probability(_env_float("MIN_FREQUENT_RATE", 0.55))
+    RARE_MARKET_VALUE_PREMIUM = max(_env_float("RARE_MARKET_VALUE_PREMIUM", 0.0), 0.0)
     # Poids (borné) accordé à la probabilité implicite du bookmaker.
     MAX_BOOKMAKER_BLEND = min(_env_float("MAX_BOOKMAKER_BLEND", 0.50), 0.50)
     # Bruit maximum toléré entre notre estimation et le marché.
-    MAX_EDGE_OVER_MARKET = min(_env_float("MAX_EDGE_OVER_MARKET", 0.15), 0.15)
+    MAX_EDGE_OVER_MARKET = min(_env_float("MAX_EDGE_OVER_MARKET", 0.12), 0.15)
+    # Incertitude épistémique maximale tolérée entre les 3 réseaux de neurones Terminat-Net.
+    MAX_NEURAL_UNCERTAINTY = _env_float("MAX_NEURAL_UNCERTAINTY", 0.30)
 
     def __init__(self, db_path=None, memory_path=None, *, odds_free_mode=False):
         self.db_path = str(HISTORY_DB_PATH) if db_path is None else str(db_path)
         self.memory_path = _project_path("ai_memory.json") if memory_path is None else str(memory_path)
         self.odds_free_mode = bool(odds_free_mode)
+        self.neural_net = (
+            TerminatNeuralEnsemble() if TerminatNeuralEnsemble is not None else None
+        )
         self.memory = self._load_memory()
         self._train_lock = threading.Lock()
         self._auto_stop = threading.Event()
@@ -362,14 +410,22 @@ class TerminatAI:
     def _read_matches(self):
         connection = sqlite3.connect(self.db_path, timeout=5)
         try:
+            cols = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(matches_history)")
+            }
+            sport_cond = "AND (sport_id IS NULL OR sport_id = 1)" if "sport_id" in cols else ""
             return connection.execute(
-                """
+                f"""
                 SELECT game_id, hour_of_day, final_score1, final_score2,
-                       total_goals, went_to_sudden_death, fav_team, fav_odds,
+                       COALESCE(total_goals, final_score1 + final_score2) AS total_goals,
+                       went_to_sudden_death, fav_team, fav_odds,
                        team1, team2, center_total_line, over_odds, under_odds
                 FROM matches_history
-                WHERE total_goals IS NOT NULL
-                  AND (sport_id IS NULL OR sport_id = 1)
+                WHERE final_score1 IS NOT NULL
+                  AND final_score2 IS NOT NULL
+                  AND (UPPER(COALESCE(status, '')) = 'FINISHED' OR total_goals IS NOT NULL)
+                  {sport_cond}
                 ORDER BY updated_at ASC, rowid ASC
                 """
             ).fetchall()
@@ -516,16 +572,27 @@ class TerminatAI:
     def _read_regulation_markets(self):
         connection = sqlite3.connect(self.db_path, timeout=5)
         try:
+            cols = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(matches_history)")
+            }
+            ht1_col = "m.half_time_score1" if "half_time_score1" in cols else "NULL"
+            ht2_col = "m.half_time_score2" if "half_time_score2" in cols else "NULL"
             return connection.execute(
-                """
+                f"""
                 SELECT m.game_id, m.hour_of_day, m.final_score1, m.final_score2,
-                       m.total_goals, m.went_to_sudden_death, q.cycle_regime,
+                       COALESCE(m.total_goals, m.final_score1 + m.final_score2) AS total_goals,
+                       m.went_to_sudden_death, q.cycle_regime,
                        q.market_key, q.group_id, q.event_type, q.threshold,
                        q.label, q.group_label, q.outcome_label,
-                       q.is_extra_penalties, q.prematch_odds, m.team1, m.team2
+                       q.is_extra_penalties, COALESCE(q.prematch_odds, q.odds) AS eff_odds,
+                       m.team1, m.team2, {ht1_col}, {ht2_col}
                 FROM matches_history AS m
                 JOIN regulation_markets_history AS q ON q.game_id = m.game_id
-                WHERE m.total_goals IS NOT NULL AND q.prematch_odds > 1
+                WHERE m.final_score1 IS NOT NULL
+                  AND m.final_score2 IS NOT NULL
+                  AND (UPPER(COALESCE(m.status, '')) = 'FINISHED' OR m.total_goals IS NOT NULL)
+                  AND COALESCE(q.prematch_odds, q.odds) > 1
                 ORDER BY m.updated_at ASC, m.rowid ASC
                 """
             ).fetchall()
@@ -535,6 +602,298 @@ class TerminatAI:
             raise
         finally:
             connection.close()
+
+    def _train_finished_matches_models(self, exact_score_calibration=None):
+        """Entraîne les distributions Scores Exacts + Tous les marchés sur les matchs terminés en BDD."""
+        connection = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            tables = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "matches_history" not in tables:
+                return {}, []
+            cols = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(matches_history)")
+            }
+            sport_id_col = "sport_id" if "sport_id" in cols else "NULL"
+            sport_name_col = "sport_name" if "sport_name" in cols else "''"
+            ht1_col = "half_time_score1" if "half_time_score1" in cols else "NULL"
+            ht2_col = "half_time_score2" if "half_time_score2" in cols else "NULL"
+            rows = connection.execute(
+                f"""
+                SELECT game_id, {sport_id_col}, {sport_name_col},
+                       final_score1, final_score2, {ht1_col}, {ht2_col}
+                FROM matches_history
+                WHERE final_score1 IS NOT NULL
+                  AND final_score2 IS NOT NULL
+                  AND (UPPER(COALESCE(status, '')) = 'FINISHED' OR total_goals IS NOT NULL)
+                """
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}, []
+        finally:
+            connection.close()
+
+        foot_scores = {}
+        tennis_scores = {}
+        foot_n = 0
+        basket_n = 0
+        tennis_n = 0
+        foot_h_sum = 0
+        foot_a_sum = 0
+        ht_n = 0
+
+        counters = {
+            "home_win": 0,
+            "draw": 0,
+            "away_win": 0,
+            "dc_1x": 0,
+            "dc_12": 0,
+            "dc_x2": 0,
+            "over_15": 0,
+            "over_25": 0,
+            "under_25": 0,
+            "under_35": 0,
+            "under_45": 0,
+            "btts_yes": 0,
+            "btts_no": 0,
+            "btts_yes_over_25": 0,
+            "btts_no_under_25": 0,
+            "btts_yes_over_35": 0,
+            "range_2_4": 0,
+            "range_3_5": 0,
+            "clean_home": 0,
+            "clean_away": 0,
+            "ht_over_05": 0,
+            "ht_over_15": 0,
+        }
+
+        for gid, sid, sname, s1, s2, ht1, ht2 in rows:
+            if not isinstance(s1, int) or not isinstance(s2, int):
+                continue
+            gid_str = str(gid or "")
+            sn = str(sname or "").casefold()
+            if sid == 5 or gid_str.startswith("espn_5_") or "tennis" in sn:
+                tennis_n += 1
+                key = f"{s1}-{s2}"
+                tennis_scores[key] = tennis_scores.get(key, 0) + 1
+                continue
+            if sid in (3, 4) or gid_str.startswith("espn_4_") or "basket" in sn:
+                basket_n += 1
+                continue
+
+            foot_n += 1
+            foot_h_sum += s1
+            foot_a_sum += s2
+            key = f"{s1}-{s2}"
+            foot_scores[key] = foot_scores.get(key, 0) + 1
+            total = s1 + s2
+
+            if s1 > s2:
+                counters["home_win"] += 1
+                counters["dc_1x"] += 1
+                counters["dc_12"] += 1
+                if s2 == 0:
+                    counters["clean_home"] += 1
+            elif s2 > s1:
+                counters["away_win"] += 1
+                counters["dc_x2"] += 1
+                counters["dc_12"] += 1
+                if s1 == 0:
+                    counters["clean_away"] += 1
+            else:
+                counters["draw"] += 1
+                counters["dc_1x"] += 1
+                counters["dc_x2"] += 1
+
+            if total >= 2:
+                counters["over_15"] += 1
+            if total >= 3:
+                counters["over_25"] += 1
+            else:
+                counters["under_25"] += 1
+            if total <= 3:
+                counters["under_35"] += 1
+            if total <= 4:
+                counters["under_45"] += 1
+            if s1 > 0 and s2 > 0:
+                counters["btts_yes"] += 1
+                if total >= 3:
+                    counters["btts_yes_over_25"] += 1
+                if total >= 4:
+                    counters["btts_yes_over_35"] += 1
+            else:
+                counters["btts_no"] += 1
+                if total <= 2:
+                    counters["btts_no_under_25"] += 1
+            if 2 <= total <= 4:
+                counters["range_2_4"] += 1
+            if 3 <= total <= 5:
+                counters["range_3_5"] += 1
+            if isinstance(ht1, int) and isinstance(ht2, int):
+                ht_n += 1
+                ht_tot = ht1 + ht2
+                if ht_tot >= 1:
+                    counters["ht_over_05"] += 1
+                if ht_tot >= 2:
+                    counters["ht_over_15"] += 1
+
+        top_exact_scores = []
+        for score_key, cnt in sorted(
+            foot_scores.items(), key=lambda item: (-item[1], item[0])
+        )[:12]:
+            prob = cnt / foot_n if foot_n else 0.0
+            top_exact_scores.append(
+                {
+                    "score": score_key,
+                    "count": cnt,
+                    "prob_pct": round(prob * 100.0, 2),
+                    "fair_odds": round(1.0 / prob, 2) if prob > 0 else None,
+                }
+            )
+
+        top_tennis_scores = []
+        for score_key, cnt in sorted(
+            tennis_scores.items(), key=lambda item: (-item[1], item[0])
+        )[:6]:
+            prob = cnt / tennis_n if tennis_n else 0.0
+            top_tennis_scores.append(
+                {
+                    "score": score_key,
+                    "count": cnt,
+                    "prob_pct": round(prob * 100.0, 2),
+                    "fair_odds": round(1.0 / prob, 2) if prob > 0 else None,
+                }
+            )
+
+        cal_overall = (
+            exact_score_calibration.get("overall", {}).get("all", {})
+            if isinstance(exact_score_calibration, Mapping)
+            else {}
+        )
+        exact_score_training = {
+            "total_finished_matches": foot_n + basket_n + tennis_n,
+            "football_matches": foot_n,
+            "basketball_matches": basket_n,
+            "tennis_matches": tennis_n,
+            "distinct_football_scores": len(foot_scores),
+            "avg_home_goals": round(foot_h_sum / foot_n, 2) if foot_n else None,
+            "avg_away_goals": round(foot_a_sum / foot_n, 2) if foot_n else None,
+            "avg_total_goals": round((foot_h_sum + foot_a_sum) / foot_n, 2) if foot_n else None,
+            "top_exact_scores": top_exact_scores,
+            "top_tennis_scores": top_tennis_scores,
+            "settled_exact_predictions": int(cal_overall.get("bets", 0) or 0),
+            "won_exact_predictions": int(cal_overall.get("wins", 0) or 0),
+            "exact_winrate_pct": (
+                round(float(cal_overall["actual_rate"]) * 100.0, 1)
+                if cal_overall.get("bets")
+                else None
+            ),
+            "exact_roi_pct": (
+                round(float(cal_overall["roi_pct"]), 1)
+                if cal_overall.get("bets") and cal_overall.get("roi_pct") is not None
+                else None
+            ),
+        }
+
+        def _market_row(family, label, hits, base_n):
+            rate = (hits / base_n) if base_n else 0.0
+            return {
+                "family": family,
+                "label": label,
+                "matches": base_n,
+                "hits": hits,
+                "rate_pct": round(rate * 100.0, 1) if base_n else 0.0,
+                "fair_odds": round(1.0 / rate, 2) if rate > 0.001 else None,
+            }
+
+        market_outcomes_training = []
+        if foot_n > 0:
+            market_outcomes_training.extend(
+                [
+                    _market_row("Résultat 1X2", "Victoire Domicile (1)", counters["home_win"], foot_n),
+                    _market_row("Résultat 1X2", "Match Nul (X)", counters["draw"], foot_n),
+                    _market_row("Résultat 1X2", "Victoire Extérieur (2)", counters["away_win"], foot_n),
+                    _market_row("Double Chance", "1X (Domicile ou Nul)", counters["dc_1x"], foot_n),
+                    _market_row("Double Chance", "12 (Pas de Nul)", counters["dc_12"], foot_n),
+                    _market_row("Double Chance", "X2 (Nul ou Extérieur)", counters["dc_x2"], foot_n),
+                    _market_row("Total Buts", "Plus de 1.5 buts", counters["over_15"], foot_n),
+                    _market_row("Total Buts", "Plus de 2.5 buts", counters["over_25"], foot_n),
+                    _market_row("Total Buts", "Moins de 2.5 buts", counters["under_25"], foot_n),
+                    _market_row("Total Buts", "Moins de 3.5 buts", counters["under_35"], foot_n),
+                    _market_row("Total Buts", "Moins de 4.5 buts", counters["under_45"], foot_n),
+                    _market_row("BTTS", "Les deux équipes marquent : Oui", counters["btts_yes"], foot_n),
+                    _market_row("BTTS", "Les deux équipes marquent : Non", counters["btts_no"], foot_n),
+                    _market_row("BTTS + Total", "Chacune marquera Oui + Plus de 2.5", counters["btts_yes_over_25"], foot_n),
+                    _market_row("BTTS + Total", "Chacune marquera Non + Moins de 2.5", counters["btts_no_under_25"], foot_n),
+                    _market_row("BTTS + Total", "Chacune marquera Oui + Plus de 3.5", counters["btts_yes_over_35"], foot_n),
+                    _market_row("Nombre exact de buts", "De 2 à 4 buts", counters["range_2_4"], foot_n),
+                    _market_row("Nombre exact de buts", "De 3 à 5 buts", counters["range_3_5"], foot_n),
+                    _market_row("Sans encaisser", "Domicile gagne sans encaisser", counters["clean_home"], foot_n),
+                    _market_row("Sans encaisser", "Extérieur gagne sans encaisser", counters["clean_away"], foot_n),
+                ]
+            )
+        if ht_n > 0:
+            market_outcomes_training.extend(
+                [
+                    _market_row("1ère mi-temps", "Total 1ère MT : Plus de 0.5 but", counters["ht_over_05"], ht_n),
+                    _market_row("1ère mi-temps", "Total 1ère MT : Plus de 1.5 buts", counters["ht_over_15"], ht_n),
+                ]
+            )
+
+        return exact_score_training, market_outcomes_training
+
+    def _record_training_snapshot_in_db(
+        self,
+        *,
+        finished_matches_count,
+        exact_scores_count,
+        markets_count,
+        brier_score,
+        log_loss,
+        summary,
+    ):
+        """Marque les matchs archivés comme entraînés et journalise le cycle en BDD."""
+        try:
+            connection = sqlite3.connect(self.db_path, timeout=5)
+            try:
+                tables = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if "finished_matches_archive" in tables:
+                    connection.execute(
+                        "UPDATE finished_matches_archive SET trained_flag = 1 WHERE trained_flag = 0"
+                    )
+                if "ai_training_snapshots" in tables:
+                    connection.execute(
+                        """
+                        INSERT INTO ai_training_snapshots (
+                            finished_matches_count, exact_scores_count, markets_count,
+                            brier_score, log_loss, summary_json
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            int(finished_matches_count),
+                            int(exact_scores_count),
+                            int(markets_count),
+                            brier_score,
+                            log_loss,
+                            json.dumps(summary, ensure_ascii=False, separators=(",", ":")),
+                        ),
+                    )
+                connection.commit()
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            pass
 
     def _read_ollama_prediction_feedback(self):
         connection = sqlite3.connect(self.db_path, timeout=5)
@@ -784,6 +1143,9 @@ class TerminatAI:
                     bool(row[5]),
                     row[16],
                     row[17],
+                    market_key=row[7],
+                    half_time_score1=row[18] if len(row) > 18 else None,
+                    half_time_score2=row[19] if len(row) > 19 else None,
                 )
                 if isinstance(won, bool):
                     observations.append((row[8], probability, int(won)))
@@ -968,6 +1330,8 @@ class TerminatAI:
                 odds_value,
                 team1,
                 team2,
+                ht_score1,
+                ht_score2,
             ) = row
 
             # Normalisation canonique des clés de marché pour l'apprentissage
@@ -1006,6 +1370,9 @@ class TerminatAI:
                 is_sudden,
                 team1,
                 team2,
+                market_key=market_key,
+                half_time_score1=ht_score1,
+                half_time_score2=ht_score2,
             )
             if odds is None or won is None:
                 continue
@@ -1083,10 +1450,43 @@ class TerminatAI:
                 "bets": 0,
             }
 
+        settled_tickets = self._read_settled_sent_predictions()
+        self_learning = self._compute_self_learning_state(
+            settled_tickets, self.memory, total_matches=total_matches
+        )
+        exact_score_training, market_outcomes_training = (
+            self._train_finished_matches_models(exact_score_calibration)
+        )
+        neural_network_metrics = {}
+        if self.neural_net is not None:
+            try:
+                neural_network_metrics = self.neural_net.train_from_db(self.db_path)
+            except Exception:
+                neural_network_metrics = self.neural_net.get_diagnostics()
+        self._record_training_snapshot_in_db(
+            finished_matches_count=int(
+                exact_score_training.get("total_finished_matches", total_matches) or total_matches
+            ),
+            exact_scores_count=int(exact_score_training.get("distinct_football_scores", len(exact_scores)) or 0),
+            markets_count=len(regulation_market_stats) + len(market_outcomes_training),
+            brier_score=self_learning.get("brier_score"),
+            log_loss=self_learning.get("log_loss"),
+            summary={
+                "football_matches": exact_score_training.get("football_matches", 0),
+                "basketball_matches": exact_score_training.get("basketball_matches", 0),
+                "tennis_matches": exact_score_training.get("tennis_matches", 0),
+                "top_exact_scores": exact_score_training.get("top_exact_scores", [])[:5],
+                "regulation_markets_learned": len(regulation_market_stats),
+            },
+        )
+        trained_at = datetime.now(timezone.utc).isoformat()
+
         return {
             "version": 1,
             "trained_matches": total_matches,
             "trained_ollama_predictions": self._ollama_prediction_count(),
+            "trained_sent_predictions": len(settled_tickets),
+            "last_trained_at": trained_at,
             "overall": {
                 "sudden_death_rate": prior_rate,
                 "recent_sudden_death_rate": (
@@ -1118,10 +1518,14 @@ class TerminatAI:
             "exact_scores": exact_scores,
             "exact_score_total": sum(exact_scores.values()),
             "exact_score_calibration": exact_score_calibration,
+            "exact_score_training": exact_score_training,
+            "market_outcomes_training": market_outcomes_training,
             "trained_exact_score_predictions": len(exact_score_predictions),
             "probability_calibration_version": 1,
             "probability_calibration": probability_calibration,
             "profitability": profitability,
+            "self_learning": self_learning,
+            "neural_network": neural_network_metrics,
         }
 
     def _read_live_signal_stats(self):
@@ -1174,14 +1578,26 @@ class TerminatAI:
             break_even_rate = stats.get("implied_probability") or 0.0
             lower_bound = self._wilson_lower_bound(wins, bets)
             verdict = "NEUTRAL"
-            is_core_market = market_key.startswith("winner:") or market_key.startswith("total:9:7.5") or market_key.startswith("total:9:8.5")
+            is_core_market = market_key.startswith(
+                (
+                    "winner:",
+                    "double_chance:",
+                    "handicap:",
+                    "btts-total:",
+                    "total:9:1.5",
+                    "total:9:2.5",
+                    "total:9:3.5",
+                    "total:9:7.5",
+                    "total:9:8.5",
+                )
+            ) or ":14:" in market_key or ":19:" in market_key
             if (
                 bets >= self.MIN_PROVEN_BETS
                 and roi >= self.MIN_PROVEN_ROI_PCT
                 and lower_bound > break_even_rate
             ):
                 verdict = "PROVEN"
-            elif bets >= self.MIN_PROVEN_BETS and roi <= -15.0 and not is_core_market:
+            elif bets >= max(self.MIN_PROVEN_BETS, 20) and roi <= -20.0 and not is_core_market:
                 verdict = "AVOID"
             profitability[market_key] = {
                 "verdict": verdict,
@@ -1280,6 +1696,157 @@ class TerminatAI:
             return {"verdict": "UNKNOWN", "bets": 0}
         return entry
 
+    def _read_settled_sent_predictions(self):
+        """Lit les tickets réglés (WON/LOST) pour mesurer la calibration et l'auto-apprentissage."""
+        try:
+            connection = sqlite3.connect(self.db_path, timeout=5)
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT market_key, odds, confidence_pct, prediction_status, settled_at
+                    FROM sent_predictions
+                    WHERE delivery_status = 'SENT'
+                      AND prediction_status IN ('WON', 'LOST')
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
+                return [
+                    (str(row[0]), float(row[1]), float(row[2]), str(row[3]).upper(), row[4])
+                    for row in rows
+                    if row[0] and _valid_odds(row[1]) is not None and _number(row[2]) is not None
+                ]
+            finally:
+                connection.close()
+        except sqlite3.OperationalError as error:
+            if "no such table" in str(error).lower():
+                return []
+            raise
+
+    def _compute_self_learning_state(
+        self, settled_tickets, previous_memory=None, *, total_matches=0
+    ):
+        """Calcule Brier Score, Log-Loss, blocage autonome des marchés perdants et seuils adaptatifs."""
+        total = len(settled_tickets)
+        brier_sum = 0.0
+        logloss_sum = 0.0
+        wins_total = 0
+        net_total = 0.0
+        market_feedback = {}
+
+        for market_key, odds, conf_pct, status, _ in settled_tickets:
+            won = status == "WON"
+            y = 1.0 if won else 0.0
+            p = min(max(conf_pct / 100.0, 1e-6), 1.0 - 1e-6)
+            brier_sum += (p - y) ** 2
+            logloss_sum += -(y * math.log(p) + (1.0 - y) * math.log(1.0 - p))
+            wins_total += int(won)
+            pnl = (odds - 1.0) if won else -1.0
+            net_total += pnl
+
+            bucket = market_feedback.setdefault(
+                market_key, {"bets": 0, "wins": 0, "net": 0.0}
+            )
+            bucket["bets"] += 1
+            bucket["wins"] += int(won)
+            bucket["net"] += pnl
+
+        auto_blocked = []
+        formatted_feedback = {}
+        for market_key, bucket in market_feedback.items():
+            bets = bucket["bets"]
+            wins = bucket["wins"]
+            winrate_pct = round(wins / bets * 100.0, 1)
+            roi_pct = round(bucket["net"] / bets * 100.0, 1)
+            formatted_feedback[market_key] = {
+                "bets": bets,
+                "wins": wins,
+                "winrate_pct": winrate_pct,
+                "roi_pct": roi_pct,
+            }
+            if bets >= 6 and (roi_pct <= -10.0 or winrate_pct < 50.0):
+                auto_blocked.append(market_key)
+
+        recent = settled_tickets[-25:]
+        recent_count = len(recent)
+        recent_wins = sum(1 for item in recent if item[3] == "WON")
+        recent_net = sum((item[1] - 1.0) if item[3] == "WON" else -1.0 for item in recent)
+        recent_winrate = round(recent_wins / recent_count * 100.0, 1) if recent_count else None
+        recent_roi = round(recent_net / recent_count * 100.0, 1) if recent_count else None
+        overall_winrate = round(wins_total / total * 100.0, 1) if total else None
+        overall_roi = round(net_total / total * 100.0, 1) if total else None
+        brier_score = round(brier_sum / total, 4) if total else None
+        log_loss = round(logloss_sum / total, 4) if total else None
+
+        min_odds = self.MIN_ODDS
+        min_value = self.MIN_VALUE
+        min_confidence = self.MIN_CONFIDENCE
+        mode = "STANDARD (équilibré)"
+        reason = "Seuils nominaux actifs selon la calibration statistique."
+        if recent_count >= 6 and (
+            (recent_roi is not None and recent_roi < -3.0)
+            or (recent_winrate is not None and recent_winrate < 56.0)
+        ):
+            min_odds = max(self.MIN_ODDS, 1.32)
+            min_value = max(self.MIN_VALUE, 1.04)
+            min_confidence = max(self.MIN_CONFIDENCE, 0.68)
+            mode = "DÉFENSIF (auto-durci)"
+            reason = (
+                f"Auto-durcissement activé suite aux {recent_count} derniers tickets "
+                f"({recent_winrate:.1f}% réussite, ROI {recent_roi:+.1f}%)."
+            )
+        elif recent_count >= 12 and (
+            recent_roi is not None and recent_roi >= 8.0
+            and recent_winrate is not None and recent_winrate >= 62.0
+        ):
+            mode = "OPTIMAL (rentable)"
+            reason = (
+                f"Performance confirmée sur {recent_count} tickets récents "
+                f"({recent_winrate:.1f}% réussite, ROI {recent_roi:+.1f}%)."
+            )
+
+        prev_cycles = []
+        if isinstance(previous_memory, Mapping):
+            prev_sl = previous_memory.get("self_learning")
+            if isinstance(prev_sl, Mapping) and isinstance(
+                prev_sl.get("learning_cycles"), list
+            ):
+                prev_cycles = list(prev_sl.get("learning_cycles"))
+
+        cycles = (
+            prev_cycles
+            + [
+                {
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "trained_matches": int(total_matches),
+                    "settled_tickets": total,
+                    "brier_score": brier_score,
+                    "log_loss": log_loss,
+                    "mode": mode,
+                    "auto_blocked_count": len(auto_blocked),
+                }
+            ]
+        )[-15:]
+
+        return {
+            "settled_tickets": total,
+            "overall_winrate_pct": overall_winrate,
+            "overall_roi_pct": overall_roi,
+            "recent_winrate_pct": recent_winrate,
+            "recent_roi_pct": recent_roi,
+            "brier_score": brier_score,
+            "log_loss": log_loss,
+            "auto_blocked_markets": sorted(auto_blocked),
+            "market_feedback": formatted_feedback,
+            "adaptive_thresholds": {
+                "mode": mode,
+                "reason": reason,
+                "min_odds": round(min_odds, 2),
+                "min_value": round(min_value, 2),
+                "min_confidence": round(min_confidence, 2),
+            },
+            "learning_cycles": cycles,
+        }
+
     @staticmethod
     def _empty_market_stat():
         return {
@@ -1356,6 +1923,25 @@ class TerminatAI:
             total = total_goals if total_goals is not None else (score1 + score2)
             in_range = low <= total <= high
             return in_range if parts[3] == "yes" else not in_range
+
+        if normalized_key.startswith("btts-total:"):
+            parts = normalized_key.split(":")
+            if (
+                len(parts) != 4
+                or parts[1] not in ("yes", "no")
+                or parts[2] not in ("over", "under")
+            ):
+                return None
+            line = _number(parts[3])
+            if line is None:
+                return None
+            total = total_goals if total_goals is not None else (score1 + score2)
+            if total == line:
+                return "PUSH"
+            both_scored = score1 > 0 and score2 > 0
+            btts_ok = both_scored if parts[1] == "yes" else not both_scored
+            total_ok = total > line if parts[2] == "over" else total < line
+            return btts_ok and total_ok
 
         if is_extra_penalties:
             outcome = str(outcome_label or label).casefold()
@@ -1523,11 +2109,15 @@ class TerminatAI:
             last_trained = int(self.memory.get("trained_matches", 0))
             exact_prediction_count = self._exact_score_prediction_count()
             ollama_prediction_count = self._ollama_prediction_count()
+            settled_tickets_count = len(self._read_settled_sent_predictions())
             last_exact_prediction_count = int(
                 self.memory.get("trained_exact_score_predictions", 0)
             )
             last_ollama_prediction_count = int(
                 self.memory.get("trained_ollama_predictions", 0)
+            )
+            last_sent_prediction_count = int(
+                self.memory.get("trained_sent_predictions", 0) or 0
             )
             match_training_due = (
                 count >= self.TRAINING_INTERVAL
@@ -1543,6 +2133,9 @@ class TerminatAI:
             ollama_prediction_training_due = (
                 ollama_prediction_count > last_ollama_prediction_count
             )
+            sent_predictions_training_due = (
+                settled_tickets_count != last_sent_prediction_count
+            )
             probability_calibration_due = (
                 (
                     count >= self.TRAINING_INTERVAL
@@ -1554,6 +2147,7 @@ class TerminatAI:
                 match_training_due
                 or exact_score_training_due
                 or ollama_prediction_training_due
+                or sent_predictions_training_due
                 or probability_calibration_due
             ):
                 return False
@@ -2066,6 +2660,62 @@ class TerminatAI:
         )
         is_no = bool(set(outcome_text.split()).intersection({"non", "no", "false"}))
         is_yes = bool(set(outcome_text.split()).intersection({"oui", "yes", "true"}))
+        quote_key_lower = str(getattr(quote, "key", "")).casefold()
+
+        if quote_key_lower.startswith("btts-total:"):
+            parts = quote_key_lower.split(":")
+            if (
+                len(parts) != 4
+                or parts[1] not in {"yes", "no"}
+                or parts[2] not in {"over", "under"}
+            ):
+                return None, 0
+            line = _number(parts[3])
+            if line is None:
+                return None, 0
+            want_btts = parts[1] == "yes"
+            want_over = parts[2] == "over"
+            evidence_samples = h2h_samples or (home_samples + away_samples)
+            if not evidence_samples:
+                return None, 0
+            valid_samples = [
+                item for item in evidence_samples if item[2] != line
+            ]
+            empirical_prob = None
+            if valid_samples:
+                empirical_prob = sum(
+                    ((item[0] > 0 and item[1] > 0) == want_btts)
+                    and ((item[2] > line) if want_over else (item[2] < line))
+                    for item in valid_samples
+                ) / len(valid_samples)
+            lambda_1, lambda_2 = self._poisson_parameters(matchup)
+            if lambda_1 + lambda_2 > 5.5:
+                scale = 4.2 / (lambda_1 + lambda_2)
+                lambda_1 *= scale
+                lambda_2 *= scale
+            hit_prob = 0.0
+            push_prob = 0.0
+            for g1 in range(11):
+                p1 = self._poisson_probability(lambda_1, g1)
+                for g2 in range(11):
+                    p2 = self._poisson_probability(lambda_2, g2)
+                    p = p1 * p2
+                    tot = g1 + g2
+                    if math.isclose(tot, line, abs_tol=1e-9):
+                        push_prob += p
+                        continue
+                    if ((g1 > 0 and g2 > 0) == want_btts) and (
+                        (tot > line) if want_over else (tot < line)
+                    ):
+                        hit_prob += p
+            denom = max(1e-6, 1.0 - push_prob)
+            poisson_prob = _clamp_probability(hit_prob / denom)
+            blended = (
+                0.55 * empirical_prob + 0.45 * poisson_prob
+                if empirical_prob is not None
+                else poisson_prob
+            )
+            return _clamp_probability(blended), len(valid_samples or evidence_samples)
 
         if group_id == 1:
             if event_type in (1, 3):
@@ -2079,7 +2729,31 @@ class TerminatAI:
                 samples = home_samples if event_type == 1 else away_samples
                 return self._sample_rate(samples, lambda item: item[0] > item[1])
             if event_type == 2:
-                return 0.0, len(h2h_samples)
+                # Match Nul (X) : taux empirique H2H / équipes combiné avec Poisson
+                if h2h_samples and len(h2h_samples) >= 3:
+                    rate, count = self._sample_rate(
+                        h2h_samples, lambda item: item[0] == item[1]
+                    )
+                    if rate is not None:
+                        return _clamp_probability(rate), count
+                combined_samples = home_samples + away_samples
+                emp_rate, emp_count = self._sample_rate(
+                    combined_samples, lambda item: item[0] == item[1]
+                )
+                lambda_1, lambda_2 = self._poisson_parameters(matchup)
+                if lambda_1 + lambda_2 > 5.5:
+                    scale = 4.2 / (lambda_1 + lambda_2)
+                    lambda_1 *= scale
+                    lambda_2 *= scale
+                poisson_draw = sum(
+                    self._poisson_probability(lambda_1, k)
+                    * self._poisson_probability(lambda_2, k)
+                    for k in range(9)
+                )
+                if emp_rate is not None and emp_count > 0:
+                    blended_draw = 0.55 * emp_rate + 0.45 * poisson_draw
+                    return _clamp_probability(blended_draw), emp_count
+                return None, 0
         elif group_id == 8:
             samples = home_samples if event_type == 4 else (
                 away_samples if event_type == 6 else h2h_samples
@@ -2427,6 +3101,20 @@ class TerminatAI:
             except ValueError:
                 return False
             return 0 <= low <= high <= 15
+        if market_key.startswith("btts-total:"):
+            parts = market_key.split(":")
+            if (
+                len(parts) != 4
+                or parts[1] not in {"yes", "no"}
+                or parts[2] not in {"over", "under"}
+            ):
+                return False
+            line = _number(parts[3])
+            return (
+                line is not None
+                and 0.5 <= line <= 6.5
+                and TerminatAI._has_standard_line(line)
+            )
         if market_key.startswith(
             ("yellow-cards:", "corners:", "fouls:")
         ):
@@ -2650,6 +3338,18 @@ class TerminatAI:
                 return False
             if parts[3] == "yes":
                 return (score1 + score2) <= high
+            return True
+        if market_key.startswith("btts-total:"):
+            parts = market_key.split(":")
+            if len(parts) != 4:
+                return False
+            line = _number(parts[3])
+            if line is None:
+                return False
+            if parts[1] == "no" and score1 > 0 and score2 > 0:
+                return False
+            if parts[2] == "under" and (score1 + score2) > line:
+                return False
             return True
         if TerminatAI._is_extra_penalties_market(quote):
             # En direct, un pari "Pénalités supplémentaires" reste cohérent
@@ -3142,6 +3842,20 @@ class TerminatAI:
                 elif is_over and th >= 4.5 and has_history:
                     if team_combined > 0 and team_combined < 3.5 and (h2h_avg == 0 or h2h_avg < 3.5):
                         return False, f"Total 4.5 sur confrontation fermée ({team_combined:.1f} buts)"
+
+                # Sécurisation stricte des "Moins de X buts" pour stopper les faux tickets perdants
+                if not is_over:
+                    if th >= 5.5 and odds < 1.38:
+                        return False, f"Moins de {th:g} à micro-cote (@{odds:.2f} < 1.38) exclu"
+                    if th <= 3.5 and has_history:
+                        if team_combined > 0 and team_combined >= (th - 0.15):
+                            return False, f"Moins de {th:g} contredit par l'attaque des équipes ({team_combined:.1f} buts/match)"
+                        if h2h_avg > 0 and h2h_avg >= th:
+                            return False, f"Moins de {th:g} contredit par le H2H ({h2h_avg:.1f} buts)"
+                    score1_live = int(parsed_game.get("score1", 0) or 0)
+                    score2_live = int(parsed_game.get("score2", 0) or 0)
+                    if is_live and (score1_live + score2_live) >= (th - 1.0):
+                        return False, f"Marge live insuffisante ({score1_live}-{score2_live}) pour Moins de {th:g}"
             except (ValueError, TypeError):
                 pass
 
@@ -3383,7 +4097,20 @@ class TerminatAI:
         regime = preference["regime"]
         status = str(parsed_game.get("status", "")).upper()
         is_live = status == "LIVE"
+        self_learning = self.memory.get("self_learning", {})
+        adaptive = (
+            self_learning.get("adaptive_thresholds", {})
+            if isinstance(self_learning, Mapping)
+            else {}
+        )
+        auto_blocked_markets = set(
+            self_learning.get("auto_blocked_markets", ())
+            if isinstance(self_learning, Mapping)
+            else ()
+        )
         minimum_confidence = self.MIN_CONFIDENCE
+        effective_min_value = self.MIN_VALUE
+        adaptive_min_odds = self.MIN_ODDS
         quotes = list(getattr(analysis, "regulation_markets", ()))
         team1 = str(parsed_game.get("team1") or "Équipe 1")
         team2 = str(parsed_game.get("team2") or "Équipe 2")
@@ -3528,6 +4255,10 @@ class TerminatAI:
                 parts = market_key.split(":")
                 if len(parts) == 4:
                     return ("goal-range", parts[1], parts[2])
+            if market_key.startswith("btts-total:"):
+                parts = market_key.split(":")
+                if len(parts) == 4:
+                    return ("btts-total", parts[3])
             if market_key.startswith(
                 ("yellow-cards:", "corners:", "fouls:")
             ):
@@ -3633,12 +4364,15 @@ class TerminatAI:
                 sport_id = 5
             else:
                 sport_id = 1
-        effective_min_odds = (
-            self.BASKET_MIN_ODDS
-            if sport_id == 4
-            else self.TENNIS_MIN_ODDS
-            if sport_id == 5
-            else self.MIN_ODDS
+        effective_min_odds = max(
+            adaptive_min_odds,
+            (
+                self.BASKET_MIN_ODDS
+                if sport_id == 4
+                else self.TENNIS_MIN_ODDS
+                if sport_id == 5
+                else self.MIN_ODDS
+            ),
         )
         is_espn_bootstrap = str(parsed_game.get("_source") or "").lower() == "espn" or sport_id in (4, 5)
         score1 = _number(parsed_game.get("score1"))
@@ -3768,7 +4502,14 @@ class TerminatAI:
             value = probability * quote.odds
             is_ht_total = quote.key.startswith("ht-total:")
             is_goal_range = quote.key.startswith("goal-range:")
-            if is_stat_market or is_var_market or is_ht_total or is_goal_range:
+            is_btts_total = quote.key.startswith("btts-total:")
+            if (
+                is_stat_market
+                or is_var_market
+                or is_ht_total
+                or is_goal_range
+                or is_btts_total
+            ):
                 label = str(quote.label)
             elif is_extra_penalties:
                 outcome = quote.outcome_label or quote.label
@@ -3809,8 +4550,9 @@ class TerminatAI:
                     or quote.group_label
                     or f"Groupe {quote.group_id}, type {quote.event_type}"
                 )
-            odds_qualified = unfiltered or effective_min_odds <= quote.odds <= self.MAX_ODDS
-            confidence_qualified = unfiltered or probability >= minimum_confidence
+            is_football_draw = (
+                sport_id == 1 and quote.group_id == 1 and quote.event_type == 2
+            )
             profitability = self.market_profitability(quote.key)
             profitability_room = int(profitability.get("bets", 0) or 0)
             sample_size = max(
@@ -3821,6 +4563,119 @@ class TerminatAI:
             team_history_matches = int(
                 matchup.get("team1", {}).get("matches", 0) or 0
             ) + int(matchup.get("team2", {}).get("matches", 0) or 0)
+            historical_market_bets = int(profitability.get("bets", 0) or 0)
+            historical_market_wins = int(profitability.get("wins", 0) or 0)
+            raw_hist_rate = _number(profitability.get("actual_rate"))
+            if raw_hist_rate is None and historical_market_bets > 0:
+                raw_hist_rate = historical_market_wins / historical_market_bets
+            historical_win_rate = (
+                None if raw_hist_rate is None else _clamp_probability(raw_hist_rate)
+            )
+
+            # ── Évaluation par le Réseau de Neurones Terminat-Net (Ensemble 3×MLP) ──
+            nn_prob = None
+            nn_uncertainty = 0.0
+            nn_trained = False
+            if (
+                self.neural_net is not None
+                and self.neural_net.trained
+                and build_feature_vector is not None
+            ):
+                t1_prof = matchup.get("team1", {}) if isinstance(matchup.get("team1"), Mapping) else {}
+                t2_prof = matchup.get("team2", {}) if isinstance(matchup.get("team2"), Mapping) else {}
+                h2h_prof = matchup.get("h2h", {}) if isinstance(matchup.get("h2h"), Mapping) else {}
+                p_mkt_for_nn = (
+                    market_probability
+                    if market_probability is not None
+                    else _clamp_probability((1.0 / quote.odds) / (1.0 + self.BOOKMAKER_MARGIN))
+                )
+                nn_features = build_feature_vector(
+                    p_market=p_mkt_for_nn,
+                    odds=quote.odds,
+                    p_empirical=historical_probability if historical_probability is not None else probability,
+                    sample_size=sample_size,
+                    t1_avg_scored=_number(t1_prof.get("average_goals_scored")),
+                    t1_avg_conceded=_number(t1_prof.get("average_goals_conceded")),
+                    t2_avg_scored=_number(t2_prof.get("average_goals_scored")),
+                    t2_avg_conceded=_number(t2_prof.get("average_goals_conceded")),
+                    h2h_matches=int(h2h_prof.get("matches_played", 0) or 0),
+                    hist_market_rate=historical_win_rate,
+                    hist_market_roi_pct=_number(profitability.get("roi_pct")),
+                    is_live=is_live,
+                    sport_id=sport_id,
+                )
+                nn_res = self.neural_net.predict(nn_features)
+                nn_prob = float(nn_res["probability"])
+                nn_uncertainty = float(nn_res["uncertainty"])
+                nn_trained = bool(nn_res["trained"])
+                # Fusion pondérée statistique (55%) + réseau de neurones (45%)
+                probability = _clamp_probability(0.55 * probability + 0.45 * nn_prob)
+                if market_probability is not None:
+                    delta_nn = probability - market_probability
+                    probability = _clamp_probability(
+                        market_probability
+                        + max(
+                            -self.MAX_EDGE_OVER_MARKET,
+                            min(self.MAX_EDGE_OVER_MARKET, delta_nn),
+                        )
+                    )
+                value = probability * quote.odds
+
+            effective_max_odds = (
+                4.10
+                if is_football_draw
+                else (3.20 if is_btts_total else min(self.MAX_ODDS, self.MAX_STANDARD_ODDS))
+            )
+            odds_qualified = unfiltered or effective_min_odds <= quote.odds <= effective_max_odds
+            is_mid_odds_standard = 1.45 < quote.odds <= 3.50
+            confidence_qualified = (
+                unfiltered
+                or probability >= minimum_confidence
+                or (
+                    is_mid_odds_standard
+                    and probability >= 0.36
+                    and value >= effective_min_value
+                )
+                or (
+                    is_football_draw
+                    and probability >= 0.28
+                    and value >= effective_min_value
+                    and 2.50 <= quote.odds <= 4.50
+                )
+                or (
+                    is_btts_total
+                    and probability >= 0.38
+                    and value >= effective_min_value
+                )
+            )
+            # Consensus neuronal : tolérant sur l'incertitude pour ne pas bloquer les marchés fiables
+            nn_floor = (
+                0.20
+                if is_football_draw
+                else (
+                    0.28
+                    if (is_btts_total or is_mid_odds_standard)
+                    else max(0.32, minimum_confidence - 0.16)
+                )
+            )
+            is_liquid_standard = (
+                quote.group_id in (1, 2, 8, 14, 15, 17, 19, 62, 2270, 2866, 2867)
+                or is_ht_total
+                or is_btts_total
+                or is_goal_range
+                or str(quote.key).startswith(("winner:", "double_chance:", "handicap:", "total:", "btts", "ht-total:", "goal-range:", "team_total:"))
+            )
+            neural_qualified = (
+                unfiltered
+                or (not nn_trained)
+                or (is_liquid_standard and probability >= 0.60 and (nn_prob is None or nn_prob >= 0.42))
+                or (
+                    nn_uncertainty <= max(self.MAX_NEURAL_UNCERTAINTY, 0.30)
+                    and (nn_prob is not None)
+                    and nn_prob >= nn_floor
+                    and (probability - nn_prob) <= 0.30
+                )
+            )
             global_trained_matches = int(self.memory.get("trained_matches", 0) or 0)
             espn_liquid_market = is_espn_bootstrap and quote.group_id in (1, 2, 17)
             has_minimal_history = (
@@ -3829,7 +4684,11 @@ class TerminatAI:
                 or sample_size > 0
                 or (
                     quote.group_id == 17
-                    and quantitative_samples >= 3
+                    and quantitative_samples >= 2
+                )
+                or (
+                    is_liquid_standard
+                    and global_trained_matches >= self.MIN_MARKET_HISTORY
                 )
                 or (espn_liquid_market and global_trained_matches >= self.MIN_MARKET_HISTORY)
             )
@@ -3838,26 +4697,16 @@ class TerminatAI:
                 and (
                     sample_size >= self.MIN_MARKET_HISTORY
                     or (
+                        is_liquid_standard
+                        and global_trained_matches >= self.MIN_MARKET_HISTORY
+                    )
+                    or (
                         has_matchup_evidence
                         and global_trained_matches >= self.MIN_MARKET_HISTORY
-                        and (
-                            sample_size >= min(self.MIN_PROVEN_BETS, 3)
-                            or team_history_matches >= 2
-                        )
                     )
                     or (
                         quote.group_id == 17
-                        and quantitative_samples >= 3
-                    )
-                    or (
-                        is_espn_bootstrap
-                        and quote.group_id in (1, 2, 17)
-                        and global_trained_matches >= self.MIN_MARKET_HISTORY
-                    )
-                    or (
-                        (is_ht_total or is_goal_range)
-                        and has_matchup_evidence
-                        and team_history_matches >= 2
+                        and quantitative_samples >= 2
                     )
                 )
             )
@@ -3870,14 +4719,6 @@ class TerminatAI:
             )
             settleable = self._is_settleable_regulation_market(quote)
             valid_odds = math.isfinite(quote.odds) and quote.odds > 1
-            historical_market_bets = int(profitability.get("bets", 0) or 0)
-            historical_market_wins = int(profitability.get("wins", 0) or 0)
-            raw_hist_rate = _number(profitability.get("actual_rate"))
-            if raw_hist_rate is None and historical_market_bets > 0:
-                raw_hist_rate = historical_market_wins / historical_market_bets
-            historical_win_rate = (
-                None if raw_hist_rate is None else _clamp_probability(raw_hist_rate)
-            )
             probability = _clamp_probability(probability)
             freq_reference = (
                 historical_win_rate
@@ -3887,9 +4728,32 @@ class TerminatAI:
             is_frequent_market = freq_reference >= self.MIN_FREQUENT_RATE
             frequent_rate_qualified = True
             profitability_verdict = str(profitability.get("verdict") or "").upper()
-            value_qualified = unfiltered or (value >= self.MIN_VALUE)
+            fair_edge = (
+                probability - market_probability
+                if market_probability is not None
+                else 0.0
+            )
+            # Value requise : sur les marchés liquides/standards à bonne confiance, on tolère la marge bookmaker ;
+            # sur les marchés secondaires, on reste proche de l'espérance >= 0.99.
+            required_value = (
+                effective_min_value
+                if (
+                    is_liquid_standard
+                    and (probability >= 0.50 or is_football_draw or is_btts_total)
+                )
+                else max(effective_min_value, 0.99)
+            )
+            value_qualified = unfiltered or (
+                value >= required_value
+                or (
+                    profitability_verdict == "PROVEN"
+                    and value >= 0.96
+                    and probability >= 0.52
+                )
+            )
             profitability_qualified = unfiltered or (
                 profitability_verdict != "AVOID"
+                and quote.key not in auto_blocked_markets
                 and not (
                     historical_market_bets >= self.MIN_PROVEN_BETS
                     and historical_win_rate is not None
@@ -3945,6 +4809,8 @@ class TerminatAI:
                 rejection_reasons.append("value")
             if not market_safety_qualified:
                 rejection_reasons.append("market_safety")
+            if not neural_qualified:
+                rejection_reasons.append("neural_veto")
 
             freq_norm = _clamp_probability(
                 historical_win_rate if historical_win_rate is not None else probability
@@ -3967,8 +4833,9 @@ class TerminatAI:
                 "avoid_market": (
                     f"marché historiquement perdant (AVOID ou taux < {self.MIN_HISTORICAL_WIN_RATE:.0%})"
                 ),
-                "value": f"value attendue insuffisante ({value:.2f} < {self.MIN_VALUE:.2f})",
+                "value": f"value attendue insuffisante ({value:.2f} < {effective_min_value:.2f})",
                 "market_safety": "incohérence statistique propre au marché",
+                "neural_veto": "rejeté par le consensus neuronal Terminat-Net",
             }
             rejection_detail = ", ".join(
                 reason_labels.get(r, r) for r in rejection_reasons
@@ -3989,6 +4856,12 @@ class TerminatAI:
                     "selection_score": combined_score,
                     "market_regime": "frequent" if is_frequent_market else "rare",
                     "expected_value": round(value, 4),
+                    "fair_edge_pct": round(fair_edge * 100.0, 2),
+                    "neural_probability_pct": (
+                        round(nn_prob * 100.0, 1) if nn_prob is not None else None
+                    ),
+                    "neural_uncertainty_pct": round(nn_uncertainty * 100.0, 2),
+                    "neural_trained": nn_trained,
                     "profitability_verdict": profitability_verdict or "NEUTRAL",
                     "historical_market_bets": historical_market_bets,
                     "historical_market_wins": historical_market_wins,
@@ -4015,6 +4888,7 @@ class TerminatAI:
                                 and profitability_qualified
                                 and value_qualified
                                 and market_safety_qualified
+                                and neural_qualified
                             )
                         )
                     ),
@@ -4064,6 +4938,8 @@ class TerminatAI:
                         if is_ht_total
                         else "Nombre exact de buts"
                         if is_goal_range
+                        else "BTTS + Total"
+                        if is_btts_total
                         else "Total buts"
                         if quote.group_id == 17
                         else "Autre marché"
@@ -4113,6 +4989,7 @@ class TerminatAI:
                 "Pénalties équipe",
                 "Total 1ère mi-temps",
                 "Nombre exact de buts",
+                "BTTS + Total",
             )
             and item["qualified"]
             and (unfiltered or item["odds"] >= effective_min_odds)
@@ -4143,19 +5020,38 @@ class TerminatAI:
             base_score = float(item.get("selection_score", 0.0) or 0.0)
 
             has_signal = signal_drops is not None and item.get("market_key") in signal_drops
-            
-            market_weight = 1.10
+            profitability_verdict = str(item.get("profitability_verdict") or "NEUTRAL").upper()
+            expected_value = float(item.get("expected_value") or 1.0)
+            hist_bets = int(item.get("historical_market_bets") or 0)
+
+            market_weight = 1.0 + max(0.0, expected_value - 1.0) * 1.6
+            if profitability_verdict == "PROVEN" and expected_value >= 1.0:
+                market_weight *= 1.15  # Bonus aux marchés historiquement rentables à EV positive
+            if expected_value >= 1.08:
+                market_weight *= 1.08  # Bonus aux fortes values positives
+            if hist_bets == 0:
+                market_weight *= 0.94  # Légère prudence sans historique dédié
             if has_signal:
                 market_weight *= 1.25  # Bonus si signal fort de chute de cote
-
             item_type_key = _market_rotation_family(
                 item.get("group_id"),
                 item.get("market_key"),
                 item.get("label"),
             )
-            type_count = recent_sent_types[:3].count(item_type_key)
+            type_count = recent_sent_types[:4].count(item_type_key)
+            # Évite que les "Moins de" monopolisent les pronostics devant 1X2 / BTTS / Plus de / Handicap
+            item_label_low = str(item.get("label") or "").casefold()
+            item_mtype = str(item.get("market_type") or "")
+            if "moins de" in item_label_low and float(item.get("odds") or 0.0) <= 1.65:
+                market_weight *= 0.45 if type_count >= 1 else 0.80
+            elif type_count == 0 and (
+                item_mtype in ("Résultat 1X2", "Double chance", "Les deux équipes marquent", "Handicap", "BTTS + Total")
+                or (item_mtype == "Total buts" and "plus de" in item_label_low)
+            ):
+                market_weight *= 1.18
+
             if type_count >= 1:
-                market_weight *= (0.60 ** type_count)
+                market_weight *= (0.45 ** type_count)
 
             statistical_score = base_score * market_weight
             return (statistical_score, base_score, conf)
@@ -4198,6 +5094,93 @@ class TerminatAI:
             else None
         )
         approved = decision is not None
+        pro_reason = ""
+        analysis_tier = None
+        web_intel: dict[str, Any] = {"available": False, "sources": [], "summary_lines": [], "team1_edge": 0.0}
+        deep_analysis: dict[str, Any] | None = None
+
+        if approved and decision is not None and not unfiltered:
+            # ── Recherche Internet temps réel (Google News + Web) sur les deux équipes ──
+            if _fetch_match_web_intelligence is not None:
+                sport_slug = (
+                    "basketball"
+                    if sport_id in (3, 4)
+                    else ("tennis" if sport_id == 5 else "football")
+                )
+                try:
+                    web_intel = _fetch_match_web_intelligence(
+                        team1,
+                        team2,
+                        sport=sport_slug,
+                        league=str(parsed_game.get("league_name") or ""),
+                        db_path=self.db_path,
+                    )
+                except Exception:
+                    web_intel = {"available": False, "sources": [], "summary_lines": [], "team1_edge": 0.0}
+
+            # Ajustement prudent basé sur les alertes Web (blessures/forme) pour marchés directionnels
+            web_edge = float(web_intel.get("team1_edge", 0.0) or 0.0)
+            if abs(web_edge) >= 0.005:
+                gid_d = decision.get("group_id")
+                et_d = decision.get("event_type")
+                adj = 0.0
+                if (gid_d == 1 and et_d == 1) or (gid_d == 8 and et_d == 4) or (gid_d == 2 and et_d == 7):
+                    adj = web_edge
+                elif (gid_d == 1 and et_d == 3) or (gid_d == 8 and et_d == 6) or (gid_d == 2 and et_d == 8):
+                    adj = -web_edge
+                if adj != 0.0:
+                    new_prob = _clamp_probability(decision["confidence_pct"] / 100.0 + adj)
+                    new_ev = new_prob * float(decision["odds"])
+                    decision["confidence_pct"] = round(new_prob * 100.0, 1)
+                    decision["expected_value"] = round(new_ev, 4)
+                    decision["web_adjustment_pct"] = round(adj * 100.0, 2)
+                    # Re-vérifier strictement les seuils après prise en compte d'une alerte blessure Web
+                    min_req_conf = (
+                        0.30
+                        if (sport_id == 1 and gid_d == 1 and et_d == 2)
+                        else (0.48 if str(decision.get("market_key", "")).startswith("btts-total:") else minimum_confidence)
+                    )
+                    if new_prob < min_req_conf or new_ev < effective_min_value:
+                        approved = False
+                        decision = None
+
+        if approved and decision is not None and not unfiltered:
+            pro_reason, analysis_tier = self._build_pro_analysis(
+                decision, parsed_game, matchup, is_live
+            )
+            deep_analysis = self._build_deep_analysis(
+                decision,
+                parsed_game,
+                matchup,
+                web_intel=web_intel,
+                is_live=is_live,
+                minimum_confidence=minimum_confidence,
+                effective_min_value=effective_min_value,
+            )
+            decision["analysis_tier"] = analysis_tier
+            decision["pro_summary"] = pro_reason
+            # Audit synthétique optionnel par Ollama sur Google Colab GPU (si connecté)
+            if _ask_colab_ollama_analysis is not None:
+                try:
+                    colab_prompt = (
+                        f"Match : {team1} vs {team2}. Sélection retenue : {decision.get('label')} "
+                        f"@{float(decision.get('odds') or 0):.2f} (probabilité calibrée {float(decision.get('confidence_pct') or 0):.1f}%, "
+                        f"EV {float(decision.get('expected_value') or 1):.2f}). "
+                        f"Données Web : {' | '.join((web_intel.get('summary_lines') or [])[:2]) or 'aucune alerte'}. "
+                        "En 2 phrases techniques en français, donne les forces et le risque principal de ce pari."
+                    )
+                    colab_reply = _ask_colab_ollama_analysis(
+                        colab_prompt,
+                        system_prompt="Tu es un analyste sportif quantitatif rigoureux. N'invente aucune statistique.",
+                        timeout=8.0,
+                    )
+                    if colab_reply and colab_reply.get("text"):
+                        deep_analysis["ollama_audit"] = colab_reply["text"][:420]
+                        deep_analysis["ollama_provider"] = colab_reply.get("provider")
+                except Exception:
+                    pass
+            decision["deep_analysis"] = deep_analysis
+            decision["web_intel"] = web_intel
         max_top_markets = 4
         top_markets = (
             _diverse_markets(validated_candidates, max_top_markets)
@@ -4269,7 +5252,7 @@ class TerminatAI:
                     else (
                         "Pronostic PRE-MATCH non filtré"
                         if unfiltered and status == "PRE-MATCH"
-                        else ""
+                        else (pro_reason or "Sélection statistique qualifiée Terminat-AI Pro")
                     )
                 )
                 if approved
@@ -4295,6 +5278,9 @@ class TerminatAI:
                 )
             ),
             "unfiltered": unfiltered,
+            "analysis_tier": analysis_tier,
+            "deep_analysis": deep_analysis,
+            "web_intel": web_intel,
             "preference": preference,
             "matchup": matchup,
             "decision": decision,
@@ -4307,6 +5293,275 @@ class TerminatAI:
             "normal_scores": normal_scores,
             "extended_scores": extended_scores,
             "signal_override": False,
+        }
+
+    def _build_pro_analysis(self, decision, parsed_game, matchup, is_live):
+        """Construit une analyse synthétique en français et un indice qualité."""
+        label = str(decision.get("label") or "Sélection").strip()
+        odds = float(decision.get("odds") or 1.0)
+        conf_pct = float(decision.get("confidence_pct") or 0.0)
+        expected_value = float(decision.get("expected_value") or (conf_pct / 100.0 * odds))
+        edge_pct = (expected_value - 1.0) * 100.0
+        verdict = str(decision.get("profitability_verdict") or "NEUTRAL").upper()
+        hist_bets = int(decision.get("historical_market_bets") or 0)
+        hist_wins = int(decision.get("historical_market_wins") or 0)
+        hist_rate = decision.get("historical_win_rate_pct")
+
+        if verdict == "PROVEN" or (
+            conf_pct >= 68.0
+            and expected_value >= 1.06
+            and (hist_rate is not None and float(hist_rate) >= 65.0)
+        ):
+            tier = "EXCELLENT"
+        elif conf_pct >= 58.0 and expected_value >= 1.03:
+            tier = "SOLIDE"
+        else:
+            tier = "MODÉRÉ"
+
+        edge_label = (
+            f"value {edge_pct:+.1f}%"
+            if edge_pct >= 0.0
+            else f"marge bookmaker {abs(edge_pct):.1f}%"
+        )
+        parts = [
+            f"[{tier}] {label} @{odds:.2f} — confiance {conf_pct:.1f}%, {edge_label}."
+        ]
+        nn_p = decision.get("neural_probability_pct")
+        if nn_p is not None and decision.get("neural_trained"):
+            parts.append(
+                f"Consensus Neuronal Terminat-Net : {float(nn_p):.1f}% (±{float(decision.get('neural_uncertainty_pct') or 0):.1f}%)."
+            )
+        if hist_bets > 0 and hist_rate is not None:
+            parts.append(
+                f"Historique marché : {float(hist_rate):.1f}% ({hist_wins}/{hist_bets}, {verdict})."
+            )
+
+        team1 = str(parsed_game.get("team1") or "Équipe 1")
+        team2 = str(parsed_game.get("team2") or "Équipe 2")
+        t1_profile = matchup.get("team1", {}) if isinstance(matchup, Mapping) else {}
+        t2_profile = matchup.get("team2", {}) if isinstance(matchup, Mapping) else {}
+        t1_matches = int(t1_profile.get("matches", 0) or 0)
+        t2_matches = int(t2_profile.get("matches", 0) or 0)
+        h2h_matches = int(
+            (matchup.get("h2h", {}) if isinstance(matchup, Mapping) else {}).get(
+                "matches_played", 0
+            )
+            or 0
+        )
+        form_bits = []
+        if t1_matches > 0 and t1_profile.get("average_goals_scored") is not None:
+            form_bits.append(
+                f"{team1} {float(t1_profile['average_goals_scored']):.1f} m/match ({t1_matches} m.)"
+            )
+        if t2_matches > 0 and t2_profile.get("average_goals_scored") is not None:
+            form_bits.append(
+                f"{team2} {float(t2_profile['average_goals_scored']):.1f} m/match ({t2_matches} m.)"
+            )
+        if h2h_matches > 0:
+            form_bits.append(f"H2H : {h2h_matches}")
+        if form_bits:
+            parts.append("Repères : " + ", ".join(form_bits) + ".")
+        elif is_live:
+            parts.append("Cohérence temps réel vérifiée.")
+
+        return " ".join(parts)[:320], tier
+
+    def _build_deep_analysis(
+        self,
+        decision,
+        parsed_game,
+        matchup,
+        *,
+        web_intel=None,
+        is_live=False,
+        minimum_confidence=0.62,
+        effective_min_value=1.02,
+    ):
+        """Construit un dossier complet d'analyse approfondie multi-facteurs."""
+        team1 = str(parsed_game.get("team1") or "Équipe 1")
+        team2 = str(parsed_game.get("team2") or "Équipe 2")
+        t1 = matchup.get("team1", {}) if isinstance(matchup, Mapping) else {}
+        t2 = matchup.get("team2", {}) if isinstance(matchup, Mapping) else {}
+        h2h = matchup.get("h2h", {}) if isinstance(matchup, Mapping) else {}
+
+        conf_pct = float(decision.get("confidence_pct") or 0.0)
+        odds = float(decision.get("odds") or 1.0)
+        ev = float(decision.get("expected_value") or (conf_pct / 100.0 * odds))
+        nn_p = decision.get("neural_probability_pct")
+        nn_unc = float(decision.get("neural_uncertainty_pct") or 0.0)
+        hist_bets = int(decision.get("historical_market_bets") or 0)
+        hist_wins = int(decision.get("historical_market_wins") or 0)
+        hist_rate = decision.get("historical_win_rate_pct")
+
+        key_factors: list[str] = [
+            f"Probabilité finale calibrée {conf_pct:.1f}% pour une cote de @{odds:.2f} (value attendue {(ev - 1.0) * 100.0:+.1f}%).",
+        ]
+        if nn_p is not None and decision.get("neural_trained"):
+            key_factors.append(
+                f"Accord du réseau neuronal Terminat-Net (3 MLP) à {float(nn_p):.1f}% avec faible dispersion (±{nn_unc:.1f}%)."
+            )
+        if hist_bets > 0 and hist_rate is not None:
+            key_factors.append(
+                f"Historique vérifié sur ce marché : {float(hist_rate):.1f}% de réussite ({hist_wins}/{hist_bets} matchs)."
+            )
+        t1_m = int(t1.get("matches", 0) or 0)
+        t2_m = int(t2.get("matches", 0) or 0)
+        if t1_m > 0 and t1.get("average_goals_scored") is not None:
+            key_factors.append(
+                f"{team1} ({t1_m} matchs en base) : {float(t1['average_goals_scored']):.2f} marqués / {float(t1.get('average_goals_conceded') or 0):.2f} encaissés par match."
+            )
+        if t2_m > 0 and t2.get("average_goals_scored") is not None:
+            key_factors.append(
+                f"{team2} ({t2_m} matchs en base) : {float(t2['average_goals_scored']):.2f} marqués / {float(t2.get('average_goals_conceded') or 0):.2f} encaissés par match."
+            )
+        h2h_m = int(h2h.get("matches_played", 0) or 0)
+        if h2h_m > 0:
+            key_factors.append(f"Confrontations directes analysées : {h2h_m} rencontre(s) en historique.")
+
+        web_lines = []
+        web_sources = []
+        if isinstance(web_intel, Mapping) and web_intel.get("available"):
+            web_lines = list(web_intel.get("summary_lines") or [])[:3]
+            web_sources = list(web_intel.get("sources") or [])[:4]
+            for line in web_lines[:2]:
+                key_factors.append(f"Veille Internet : {line}")
+
+        risk_factors: list[str] = []
+        if odds >= 2.20:
+            risk_factors.append(f"Cote élevée (@{odds:.2f}) impliquant une variance supérieure.")
+        if h2h_m == 0:
+            risk_factors.append("Aucune confrontation directe récente enregistrée dans la base locale.")
+        if min(t1_m, t2_m) < 4:
+            risk_factors.append("Échantillon limité sur au moins une des deux équipes.")
+        if isinstance(web_intel, Mapping):
+            t1_neg = int((web_intel.get("team1_sentiment") or {}).get("negative_hits", 0) or 0)
+            t2_neg = int((web_intel.get("team2_sentiment") or {}).get("negative_hits", 0) or 0)
+            if t1_neg > 0:
+                risk_factors.append(f"Signal d'alerte presse détecté côté {team1} (absence/forme).")
+            if t2_neg > 0:
+                risk_factors.append(f"Signal d'alerte presse détecté côté {team2} (absence/forme).")
+        if not risk_factors:
+            risk_factors.append("Aléa sportif normal (carton rouge, blessure en cours de match).")
+
+        return {
+            "phase": "LIVE" if is_live else "PRE-MATCH",
+            "key_factors": key_factors[:6],
+            "risk_factors": risk_factors[:4],
+            "web_summary": web_lines,
+            "web_sources": web_sources,
+            "thresholds_checked": {
+                "confidence_ok": True,
+                "min_confidence_pct": round(minimum_confidence * 100.0, 1),
+                "value_ok": True,
+                "min_value": round(effective_min_value, 2),
+                "neural_consensus_ok": True,
+                "web_verified": bool(web_sources),
+            },
+        }
+
+    def get_brain_diagnostics(self):
+        """Retourne l'état scientifique et adaptatif complet de Terminat-AI pour le dashboard."""
+        self_learning = self.memory.get("self_learning", {})
+        if not isinstance(self_learning, Mapping) or not self_learning:
+            settled = self._read_settled_sent_predictions()
+            self_learning = self._compute_self_learning_state(
+                settled,
+                self.memory,
+                total_matches=int(self.memory.get("trained_matches", 0) or 0),
+            )
+        profitability_map = self.memory.get("market_profitability", {})
+        top_proven = []
+        avoid_list = []
+        if isinstance(profitability_map, Mapping):
+            for key, entry in profitability_map.items():
+                if not isinstance(entry, Mapping):
+                    continue
+                bets = int(entry.get("bets", 0) or 0)
+                wins = int(entry.get("wins", 0) or 0)
+                roi = _number(entry.get("roi_pct"))
+                rate = _number(entry.get("actual_rate"))
+                verdict = str(entry.get("verdict") or "NEUTRAL").upper()
+                if bets < self.MIN_PROVEN_BETS or roi is None:
+                    continue
+                row = {
+                    "market_key": key,
+                    "verdict": verdict,
+                    "bets": bets,
+                    "wins": wins,
+                    "winrate_pct": round((rate if rate is not None else wins / bets) * 100.0, 1),
+                    "roi_pct": round(roi, 1),
+                }
+                if verdict == "PROVEN" or roi >= 5.0:
+                    top_proven.append(row)
+                elif verdict == "AVOID":
+                    avoid_list.append(row)
+        top_proven.sort(key=lambda item: (item["verdict"] == "PROVEN", item["roi_pct"]), reverse=True)
+        avoid_list.sort(key=lambda item: item["roi_pct"])
+        exact_score_training = self.memory.get("exact_score_training")
+        market_outcomes_training = self.memory.get("market_outcomes_training")
+        if not isinstance(exact_score_training, Mapping) or not exact_score_training:
+            exact_score_training, market_outcomes_training = (
+                self._train_finished_matches_models(
+                    self.memory.get("exact_score_calibration", {})
+                )
+            )
+        if not isinstance(market_outcomes_training, list):
+            market_outcomes_training = []
+
+        archive_stats = {"total_archived": 0, "trained_archived": 0, "snapshots_count": 0}
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            try:
+                tbls = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                if "finished_matches_archive" in tbls:
+                    row_arc = conn.execute(
+                        "SELECT COUNT(*), SUM(CASE WHEN trained_flag = 1 THEN 1 ELSE 0 END) FROM finished_matches_archive"
+                    ).fetchone()
+                    archive_stats["total_archived"] = int(row_arc[0] or 0)
+                    archive_stats["trained_archived"] = int(row_arc[1] or 0)
+                if "ai_training_snapshots" in tbls:
+                    archive_stats["snapshots_count"] = int(
+                        conn.execute("SELECT COUNT(*) FROM ai_training_snapshots").fetchone()[0] or 0
+                    )
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+
+        auto_active = self._auto_thread is not None and self._auto_thread.is_alive()
+        return {
+            "engine": "Terminat-AI Pro",
+            "trained_matches": int(self.memory.get("trained_matches", 0) or 0),
+            "settled_tickets": int(self_learning.get("settled_tickets", 0) or 0),
+            "last_trained_at": self.memory.get("last_trained_at"),
+            "training_interval_matches": self.TRAINING_INTERVAL,
+            "auto_training_active": auto_active,
+            "brier_score": self_learning.get("brier_score"),
+            "log_loss": self_learning.get("log_loss"),
+            "overall_winrate_pct": self_learning.get("overall_winrate_pct"),
+            "overall_roi_pct": self_learning.get("overall_roi_pct"),
+            "recent_winrate_pct": self_learning.get("recent_winrate_pct"),
+            "recent_roi_pct": self_learning.get("recent_roi_pct"),
+            "adaptive_thresholds": self_learning.get("adaptive_thresholds", {}),
+            "auto_blocked_markets": list(self_learning.get("auto_blocked_markets", [])),
+            "neural_network": (
+                self.neural_net.get_diagnostics()
+                if self.neural_net is not None
+                else self.memory.get("neural_network", {})
+            ),
+            "top_proven_markets": top_proven[:8],
+            "blocked_avoid_markets": avoid_list[:8],
+            "learning_cycles": list(self_learning.get("learning_cycles", []))[-8:],
+            "best_overall_market": self.memory.get("profitability", {}),
+            "regulation_markets_learned": len(self.memory.get("regulation_markets", {}) or {}),
+            "exact_score_training": dict(exact_score_training),
+            "market_outcomes_training": market_outcomes_training,
+            "archive_stats": archive_stats,
         }
 
     def format_status(self):

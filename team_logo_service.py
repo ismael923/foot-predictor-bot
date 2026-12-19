@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 _MEMORY_CACHE_TTL_SEC = 3600.0
 _SQLITE_HIT_TTL_SEC = 14 * 24 * 3600.0
-_SQLITE_MISS_TTL_SEC = 6 * 3600.0
+_SQLITE_MISS_TTL_SEC = 300.0
 _DISK_CACHE_TTL_SEC = 7 * 24 * 3600.0
 _MAX_IMAGE_BYTES = 1_048_576
 _MAX_MEMORY_IMAGES = 256
@@ -52,18 +52,27 @@ _STOP_WORDS = {
     "ac",
     "afc",
     "as",
+    "bk",
+    "cd",
     "cf",
     "club",
     "de",
     "del",
     "fc",
     "fk",
+    "hc",
+    "hk",
+    "if",
+    "nk",
     "rc",
     "sc",
     "sk",
     "sv",
     "team",
+    "ud",
+    "ue",
     "united",
+    "us",
 }
 _EXT_BY_CONTENT_TYPE = {
     "image/png": "png",
@@ -85,6 +94,8 @@ _CONTENT_TYPE_BY_EXT = {
 
 def _normalize_sport(sport: Any) -> str:
     raw = str(sport or "").strip().casefold()
+    if "hockey" in raw or "glace" in raw or raw == "2":
+        return "hockey"
     if "basket" in raw or raw in {"3", "4"}:
         return "basketball"
     if "tennis" in raw or raw == "5":
@@ -193,6 +204,8 @@ def _espn_sport_matches(item: Mapping[str, Any], sport_slug: str) -> bool:
     sport_text = " ".join(
         str(item.get(key) or "") for key in ("sport", "league", "uid")
     ).casefold()
+    if sport_slug == "hockey":
+        return "hockey" in sport_text or "nhl" in sport_text or "s:70" in sport_text
     if sport_slug == "basketball":
         return "basketball" in sport_text or "nba" in sport_text or "s:40" in sport_text
     if sport_slug == "tennis":
@@ -203,6 +216,45 @@ def _espn_sport_matches(item: Mapping[str, Any], sport_slug: str) -> bool:
         or "s:600" in sport_text
         or not sport_text.strip()
     )
+
+
+def _espn_logo_from_item(item: Mapping[str, Any], sport_slug: str) -> str | None:
+    """Extrait ou reconstruit l'URL officielle a.espncdn.com depuis un résultat ESPN search."""
+    # 1. Champs directs éventuels (logo, logos[], images[])
+    direct = item.get("logo")
+    if is_allowed_logo_url(direct):
+        return str(direct).strip()
+    for list_key in ("logos", "images"):
+        arr = item.get(list_key)
+        if isinstance(arr, list):
+            for entry in arr:
+                if isinstance(entry, Mapping):
+                    href = entry.get("href") or entry.get("url")
+                    if is_allowed_logo_url(href):
+                        return str(href).strip()
+    # 2. Reconstruction officielle depuis id / league / abbreviation (schéma ESPN v3 courant)
+    team_id = str(item.get("id") or "").strip()
+    league = str(item.get("league") or item.get("defaultLeagueSlug") or "").strip().casefold()
+    sport = str(item.get("sport") or "").strip().casefold()
+    abbr = str(item.get("abbreviation") or "").strip().lower()
+    if sport == "soccer" or sport_slug == "football":
+        if team_id.isdigit():
+            return f"https://a.espncdn.com/i/teamlogos/soccer/500/{team_id}.png"
+    if sport == "basketball" or sport_slug == "basketball":
+        if "nba" in league and abbr.isalpha():
+            return f"https://a.espncdn.com/i/teamlogos/nba/500/{abbr}.png"
+        if "wnba" in league and abbr.isalpha():
+            return f"https://a.espncdn.com/i/teamlogos/wnba/500/{abbr}.png"
+        if team_id.isdigit():
+            if "nba" in league:
+                return f"https://a.espncdn.com/i/teamlogos/nba/500/{team_id}.png"
+            return f"https://a.espncdn.com/i/teamlogos/ncaa/500/{team_id}.png"
+    if sport == "hockey" or sport_slug == "hockey":
+        if "nhl" in league and abbr.isalpha():
+            return f"https://a.espncdn.com/i/teamlogos/nhl/500/{abbr}.png"
+        if team_id.isdigit():
+            return f"https://a.espncdn.com/i/teamlogos/nhl/500/{team_id}.png"
+    return None
 
 
 def _fetch_logo_from_espn(
@@ -233,14 +285,7 @@ def _fetch_logo_from_espn(
             continue
         if not _espn_sport_matches(item, sport_slug):
             continue
-        candidate_url = item.get("logo")
-        if not is_allowed_logo_url(candidate_url):
-            images = item.get("images")
-            if isinstance(images, list):
-                for img in images:
-                    if isinstance(img, Mapping) and is_allowed_logo_url(img.get("href")):
-                        candidate_url = img.get("href")
-                        break
+        candidate_url = _espn_logo_from_item(item, sport_slug)
         if not is_allowed_logo_url(candidate_url):
             continue
         score = max(
@@ -248,7 +293,7 @@ def _fetch_logo_from_espn(
             _name_similarity(team_name, str(item.get("name") or "")),
             _name_similarity(team_name, str(item.get("shortDisplayName") or "")),
         )
-        if score >= 0.72 and score > best_score:
+        if score >= 0.62 and score > best_score:
             best_score = score
             best_url = str(candidate_url).strip()
     return best_url
@@ -256,6 +301,8 @@ def _fetch_logo_from_espn(
 
 def _sportsdb_sport_matches(team: Mapping[str, Any], sport_slug: str) -> bool:
     sport_raw = str(team.get("strSport") or "").strip().casefold()
+    if sport_slug == "hockey":
+        return "hockey" in sport_raw
     if sport_slug == "basketball":
         return "basket" in sport_raw
     if sport_slug == "tennis":
@@ -309,21 +356,332 @@ def _fetch_logo_from_thesportsdb(
             _name_similarity(team_name, str(team.get("strTeamAlternate") or "")),
             _name_similarity(team_name, str(team.get("strTeamShort") or "")),
         )
-        if score >= 0.72 and score > best_score:
+        if score >= 0.62 and score > best_score:
             best_score = score
             best_url = str(candidate_url).strip()
     return best_url
 
 
+_FR_TO_EN_TEAM_ALIASES: dict[str, str] = {
+    # NBA (noms français 1xBet -> noms officiels ESPN/NBA)
+    "magic d orlando": "Orlando Magic",
+    "cavaliers de cleveland": "Cleveland Cavaliers",
+    "kings de sacramento": "Sacramento Kings",
+    "nuggets de denver": "Denver Nuggets",
+    "warriors de golden state": "Golden State Warriors",
+    "lakers de los angeles": "Los Angeles Lakers",
+    "clippers de los angeles": "LA Clippers",
+    "celtics de boston": "Boston Celtics",
+    "bulls de chicago": "Chicago Bulls",
+    "heat de miami": "Miami Heat",
+    "nets de brooklyn": "Brooklyn Nets",
+    "knicks de new york": "New York Knicks",
+    "raptors de toronto": "Toronto Raptors",
+    "pistons de detroit": "Detroit Pistons",
+    "pacers de l indiana": "Indiana Pacers",
+    "pacers d indiana": "Indiana Pacers",
+    "bucks de milwaukee": "Milwaukee Bucks",
+    "hawks d atlanta": "Atlanta Hawks",
+    "hornets de charlotte": "Charlotte Hornets",
+    "wizards de washington": "Washington Wizards",
+    "76ers de philadelphie": "Philadelphia 76ers",
+    "sixers de philadelphie": "Philadelphia 76ers",
+    "rockets de houston": "Houston Rockets",
+    "mavericks de dallas": "Dallas Mavericks",
+    "spurs de san antonio": "San Antonio Spurs",
+    "grizzlies de memphis": "Memphis Grizzlies",
+    "pelicans de la nouvelle orleans": "New Orleans Pelicans",
+    "suns de phoenix": "Phoenix Suns",
+    "jazz de l utah": "Utah Jazz",
+    "timberwolves du minnesota": "Minnesota Timberwolves",
+    "trail blazers de portland": "Portland Trail Blazers",
+    "thunder d oklahoma city": "Oklahoma City Thunder",
+    # Football (noms français -> noms officiels)
+    "barcelone": "Barcelona",
+    "fc barcelone": "Barcelona",
+    "gerone": "Girona",
+    "seville": "Sevilla",
+    "fc seville": "Sevilla",
+    "valence": "Valencia",
+    "betis seville": "Real Betis",
+    "real betis balompie": "Real Betis",
+    "deportivo de a coruna": "Deportivo La Coruna",
+    "deportivo alaves": "Alaves",
+    "athletic bilbao": "Athletic Club",
+    "bayern munich": "Bayern Munich",
+    "etoile rouge": "Crvena Zvezda",
+    "etoile rouge de belgrade": "Crvena Zvezda",
+    "inter milan": "Inter",
+    "naples": "Napoli",
+    "milan ac": "AC Milan",
+    "rome": "AS Roma",
+    "as rome": "AS Roma",
+    "florentine": "Fiorentina",
+    "turin": "Torino",
+    "genes": "Genoa",
+    "bologne": "Bologna",
+    "bruges": "Club Brugge",
+    "gand": "Gent",
+    "anvers": "Royal Antwerp",
+    "psg": "Paris Saint-Germain",
+    "om": "Marseille",
+    "ol": "Lyon",
+    # Hockey sur glace (NHL noms français 1xBet -> noms officiels ESPN/NHL)
+    "canadiens de montreal": "Montreal Canadiens",
+    "bruins de boston": "Boston Bruins",
+    "maple leafs de toronto": "Toronto Maple Leafs",
+    "senateurs d ottawa": "Ottawa Senators",
+    "sabres de buffalo": "Buffalo Sabres",
+    "red wings de detroit": "Detroit Red Wings",
+    "panthers de la floride": "Florida Panthers",
+    "lightning de tampa bay": "Tampa Bay Lightning",
+    "rangers de new york": "New York Rangers",
+    "islanders de new york": "New York Islanders",
+    "devils du new jersey": "New Jersey Devils",
+    "flyers de philadelphie": "Philadelphia Flyers",
+    "penguins de pittsburgh": "Pittsburgh Penguins",
+    "capitals de washington": "Washington Capitals",
+    "hurricanes de la caroline": "Carolina Hurricanes",
+    "blue jackets de columbus": "Columbus Blue Jackets",
+    "blackhawks de chicago": "Chicago Blackhawks",
+    "avalanche du colorado": "Colorado Avalanche",
+    "stars de dallas": "Dallas Stars",
+    "wild du minnesota": "Minnesota Wild",
+    "predators de nashville": "Nashville Predators",
+    "blues de saint louis": "St. Louis Blues",
+    "jets de winnipeg": "Winnipeg Jets",
+    "ducks d anaheim": "Anaheim Ducks",
+    "flames de calgary": "Calgary Flames",
+    "oilers d edmonton": "Edmonton Oilers",
+    "kings de los angeles": "Los Angeles Kings",
+    "sharks de san jose": "San Jose Sharks",
+    "kraken de seattle": "Seattle Kraken",
+    "canucks de vancouver": "Vancouver Canucks",
+    "golden knights de vegas": "Vegas Golden Knights",
+    "utah hockey club": "Utah Hockey Club",
+}
+
+
+def _candidate_search_queries(team_name: str, sport_slug: str) -> list[str]:
+    """Génère les variantes de recherche (nom original + traduction FR -> EN)."""
+    cleaned = str(team_name or "").strip()
+    if not cleaned:
+        return []
+    queries: list[str] = []
+    norm = _normalize_name(cleaned)
+    if norm in _FR_TO_EN_TEAM_ALIASES:
+        queries.append(_FR_TO_EN_TEAM_ALIASES[norm])
+
+    # Motif français « Nom de Ville » / « Nom d'Ville » -> « Ville Nom »
+    m = re.match(
+        r"^(.+?)\s+(?:d'|d’|de\s+la\s+|de\s+l'|de\s+l’|du\s+|des\s+|de\s+)(.+)$",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        swapped = f"{m.group(2).strip()} {m.group(1).strip()}"
+        if swapped and swapped.casefold() != cleaned.casefold():
+            queries.append(swapped)
+
+    # Retirer les suffixes "(Femmes)", "(Women)", "U21", "U20" ou années de fondation (ex. "Monza 1912" -> "Monza")
+    stripped_meta = re.sub(
+        r"\s*(?:\([^)]*\)|\b(?:women|femmes|u\d{2}|b|ii|reserves?|(?:18|19|20)\d{2})\b)\s*",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
+    if stripped_meta and stripped_meta.casefold() != cleaned.casefold():
+        queries.append(stripped_meta)
+
+    queries.append(cleaned)
+    dedup: list[str] = []
+    seen: set[str] = set()
+    for q in queries:
+        key = q.casefold()
+        if key not in seen:
+            seen.add(key)
+            dedup.append(q)
+    return dedup
+
+
+def _is_xbet_placeholder_bytes(url: str, payload: bytes) -> bool:
+    """Détecte l'icône grise générique ~928-960 octets renvoyée par v3.traincdn.com."""
+    host = (urlsplit(url).hostname or "").lower()
+    if host != "v3.traincdn.com":
+        return False
+    return len(payload) < 1200
+
+
+def _fetch_logo_from_api_football(
+    team_name: str, sport_slug: str, timeout: float = 4.0
+) -> str | None:
+    """Interroge API-Football v3 si API_FOOTBALL_KEY est configurée."""
+    if sport_slug != "football":
+        return None
+    api_key = os.getenv("API_FOOTBALL_KEY", "").strip()
+    if not api_key:
+        return None
+    base_url = (
+        os.getenv("API_FOOTBALL_BASE_URL", "https://v3.football.api-sports.io").strip()
+        or "https://v3.football.api-sports.io"
+    ).rstrip("/")
+    try:
+        resp = requests.get(
+            f"{base_url}/teams",
+            params={"search": team_name},
+            headers={"x-apisports-key": api_key, "Accept": "application/json"},
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            return None
+        payload = resp.json()
+    except (requests.RequestException, ValueError):
+        return None
+
+    items = payload.get("response") if isinstance(payload, Mapping) else None
+    if not isinstance(items, list):
+        return None
+
+    best_score = 0.0
+    best_url: str | None = None
+    for item in items:
+        team = item.get("team") if isinstance(item, Mapping) else None
+        if not isinstance(team, Mapping):
+            continue
+        logo_url = team.get("logo")
+        if not is_allowed_logo_url(logo_url):
+            continue
+        score = _name_similarity(team_name, str(team.get("name") or ""))
+        if score >= 0.70 and score > best_score:
+            best_score = score
+            best_url = str(logo_url).strip()
+    return best_url
+
+
+def _fetch_logo_from_wikipedia(
+    team_name: str, sport_slug: str, timeout: float = 3.5
+) -> str | None:
+    """Recherche le blason officiel d'un club sur Wikipédia (EN puis FR) via Wikimedia."""
+    sport_hint = {
+        "football": "football",
+        "basketball": "basketball",
+        "hockey": "ice hockey",
+    }.get(sport_slug, "")
+    wiki_headers = {
+        "User-Agent": "ORYXSportBot/2.0 (Educational Thesis; https://localhost)",
+        "Accept": "application/json",
+    }
+    for lang, hint in (("en", sport_hint), ("fr", "hockey sur glace" if sport_slug == "hockey" else sport_hint)):
+        try:
+            resp = requests.get(
+                f"https://{lang}.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": f"{team_name} {hint}".strip(),
+                    "gsrlimit": 4,
+                    "prop": "pageimages",
+                    "piprop": "thumbnail",
+                    "pithumbsize": 160,
+                    "format": "json",
+                },
+                headers=wiki_headers,
+                timeout=timeout,
+            )
+            if resp.status_code != 200:
+                continue
+            pages = (resp.json().get("query") or {}).get("pages") or {}
+            if not isinstance(pages, Mapping):
+                continue
+            best_score = 0.0
+            best_url: str | None = None
+            for page in pages.values():
+                if not isinstance(page, Mapping):
+                    continue
+                title = str(page.get("title") or "")
+                thumb = (page.get("thumbnail") or {}).get("source")
+                if not is_allowed_logo_url(thumb):
+                    continue
+                thumb_low = str(thumb).lower()
+                if any(bad in thumb_low for bad in ("stadium", "arena", "flag_of_", "kit_", "map_")):
+                    continue
+                score = _name_similarity(team_name, title)
+                if any(good in thumb_low for good in ("logo", "crest", "badge", "emblem", "ecusson", ".svg")):
+                    score += 0.12
+                if score >= 0.65 and score > best_score:
+                    best_score = score
+                    best_url = str(thumb).strip()
+            if best_url:
+                return best_url
+        except (requests.RequestException, ValueError):
+            continue
+    return None
+
+
+_DIRECT_ESPN_NBA_ABBR: dict[str, str] = {
+    "atlanta hawks": "atl", "boston celtics": "bos", "brooklyn nets": "bkn",
+    "charlotte hornets": "cha", "chicago bulls": "chi", "cleveland cavaliers": "cle",
+    "dallas mavericks": "dal", "denver nuggets": "den", "detroit pistons": "det",
+    "golden state warriors": "gs", "houston rockets": "hou", "indiana pacers": "ind",
+    "la clippers": "lac", "los angeles clippers": "lac", "los angeles lakers": "lal",
+    "memphis grizzlies": "mem", "miami heat": "mia", "milwaukee bucks": "mil",
+    "minnesota timberwolves": "min", "new orleans pelicans": "no", "new york knicks": "ny",
+    "oklahoma city thunder": "okc", "orlando magic": "orl", "philadelphia 76ers": "phi",
+    "phoenix suns": "phx", "portland trail blazers": "por", "sacramento kings": "sac",
+    "san antonio spurs": "sa", "toronto raptors": "tor", "utah jazz": "utah",
+    "washington wizards": "wsh",
+}
+
+_DIRECT_ESPN_NHL_ABBR: dict[str, str] = {
+    "anaheim ducks": "ana", "boston bruins": "bos", "buffalo sabres": "buf",
+    "calgary flames": "cgy", "carolina hurricanes": "car", "chicago blackhawks": "chi",
+    "colorado avalanche": "col", "columbus blue jackets": "cbj", "dallas stars": "dal",
+    "detroit red wings": "det", "edmonton oilers": "edm", "florida panthers": "fla",
+    "los angeles kings": "la", "minnesota wild": "min", "montreal canadiens": "mtl",
+    "nashville predators": "nsh", "new jersey devils": "nj", "new york islanders": "nyi",
+    "new york rangers": "nyr", "ottawa senators": "ott", "philadelphia flyers": "phi",
+    "pittsburgh penguins": "pit", "san jose sharks": "sj", "seattle kraken": "sea",
+    "st louis blues": "stl", "tampa bay lightning": "tb", "toronto maple leafs": "tor",
+    "utah hockey club": "utah", "vancouver canucks": "van", "vegas golden knights": "vgk",
+    "washington capitals": "wsh", "winnipeg jets": "wpg",
+}
+
+
+def _direct_static_espn_logo(team_name: str, sport_slug: str) -> str | None:
+    """Résolution instantanée (0 requête API) des franchises NBA et NHL officielles."""
+    for candidate in _candidate_search_queries(team_name, sport_slug):
+        norm = _normalize_name(candidate)
+        if sport_slug == "basketball" and norm in _DIRECT_ESPN_NBA_ABBR:
+            return f"https://a.espncdn.com/i/teamlogos/nba/500/{_DIRECT_ESPN_NBA_ABBR[norm]}.png"
+        if sport_slug == "hockey" and norm in _DIRECT_ESPN_NHL_ABBR:
+            return f"https://a.espncdn.com/i/teamlogos/nhl/500/{_DIRECT_ESPN_NHL_ABBR[norm]}.png"
+    return None
+
+
 def _resolve_from_remote_apis(
     team_name: str, sport_slug: str
 ) -> tuple[str | None, str]:
-    espn_url = _fetch_logo_from_espn(team_name, sport_slug)
-    if espn_url:
-        return espn_url, "espn"
-    sportsdb_url = _fetch_logo_from_thesportsdb(team_name, sport_slug)
-    if sportsdb_url:
-        return sportsdb_url, "thesportsdb"
+    direct = _direct_static_espn_logo(team_name, sport_slug)
+    if direct:
+        return direct, "espn-direct"
+    queries = _candidate_search_queries(team_name, sport_slug)
+    for query in queries[:3]:
+        espn_url = _fetch_logo_from_espn(query, sport_slug)
+        if espn_url:
+            return espn_url, "espn"
+    for query in queries[:3]:
+        sportsdb_url = _fetch_logo_from_thesportsdb(query, sport_slug)
+        if sportsdb_url:
+            return sportsdb_url, "thesportsdb"
+    if sport_slug == "football" and os.getenv("API_FOOTBALL_KEY", "").strip():
+        for query in queries[:1]:
+            apifb_url = _fetch_logo_from_api_football(query, sport_slug)
+            if apifb_url:
+                return apifb_url, "api-football"
+    for query in queries[:2]:
+        wiki_url = _fetch_logo_from_wikipedia(query, sport_slug)
+        if wiki_url:
+            return wiki_url, "wikipedia"
     return None, "none"
 
 
@@ -347,7 +705,7 @@ def resolve_team_logo(
         logo_url=existing_url if is_allowed_logo_url(existing_url) else None,
     )
 
-    if is_allowed_logo_url(existing_url):
+    if is_allowed_logo_url(existing_url) and "v3.traincdn.com" not in str(existing_url).lower():
         return {
             "team": cleaned_name,
             "sport": sport_slug,
@@ -356,14 +714,18 @@ def resolve_team_logo(
             "image_url": api_path,
         }
 
-    if normalized_id is not None:
+    direct_url = _direct_static_espn_logo(cleaned_name, sport_slug)
+    if direct_url:
         return {
             "team": cleaned_name,
             "sport": sport_slug,
-            "logo_url": build_xbet_logo_url(normalized_id),
-            "source": "1xbet",
+            "logo_url": direct_url,
+            "source": "espn-direct",
             "image_url": api_path,
         }
+
+    # Ne tape plus sur v3.traincdn.com (CDN 1xBet) pour éviter tout blocage IP 1xBet/Melbet
+    # et passe directement par le cache SQLite + ESPN / TheSportsDB / Wikipédia.
 
     cache_key = normalize_logo_cache_key(cleaned_name, sport_slug)
     if not cache_key:
@@ -395,20 +757,20 @@ def resolve_team_logo(
                 if cached_row is not None:
                     updated_ts = _parse_sqlite_timestamp(cached_row.get("updated_at"))
                     cached_url = cached_row.get("logo_url")
-                    ttl = _SQLITE_HIT_TTL_SEC if cached_url else _SQLITE_MISS_TTL_SEC
-                    if updated_ts is None or (time.time() - updated_ts) < ttl:
-                        source = str(cached_row.get("source") or "cache")
+                    cached_source = str(cached_row.get("source") or "cache")
+                    # Ne bloque plus sur les anciens échecs fallback (force la résolution Wikipédia/ESPN)
+                    if cached_url and (updated_ts is None or (time.time() - updated_ts) < _SQLITE_HIT_TTL_SEC):
                         with _CACHE_LOCK:
                             _URL_MEMORY_CACHE[cache_key] = (
                                 now + _MEMORY_CACHE_TTL_SEC,
                                 cached_url,
-                                source,
+                                cached_source,
                             )
                         return {
                             "team": cleaned_name,
                             "sport": sport_slug,
                             "logo_url": cached_url,
-                            "source": source,
+                            "source": cached_source,
                             "image_url": api_path,
                         }
     except sqlite3.Error:
@@ -515,7 +877,7 @@ def _download_image_bytes(url: str, timeout: float = 5.0) -> tuple[bytes, str] |
                 return None
             chunks.append(chunk)
         payload = b"".join(chunks)
-        if not payload:
+        if not payload or _is_xbet_placeholder_bytes(url, payload):
             return None
         if not content_type:
             if payload.lstrip().startswith(b"<svg"):
@@ -534,7 +896,7 @@ def _download_image_bytes(url: str, timeout: float = 5.0) -> tuple[bytes, str] |
 def _disk_cache_key(
     team_name: str, sport_slug: str, logo_id: str | None, existing_url: str | None
 ) -> str:
-    raw = f"{sport_slug}|{normalize_logo_cache_key(team_name, sport_slug)}|{logo_id or ''}|{existing_url or ''}"
+    raw = f"v4|{sport_slug}|{normalize_logo_cache_key(team_name, sport_slug)}|{logo_id or ''}|{existing_url or ''}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
@@ -604,12 +966,8 @@ def get_team_logo_image(
         allow_remote=True,
     )
     candidate_urls: list[tuple[str, str]] = []
-    if resolved.get("logo_url"):
+    if resolved.get("logo_url") and "v3.traincdn.com" not in str(resolved["logo_url"]).lower():
         candidate_urls.append((str(resolved["logo_url"]), str(resolved.get("source") or "api")))
-    if normalized_id:
-        webp_url = build_xbet_logo_url(normalized_id, ext="webp")
-        if webp_url:
-            candidate_urls.append((webp_url, "1xbet-webp"))
 
     downloaded: tuple[bytes, str, str] | None = None
     for url, src in candidate_urls:

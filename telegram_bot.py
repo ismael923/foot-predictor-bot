@@ -110,16 +110,16 @@ LOG_SECONDARY_REJECTED_MARKETS = (
 )
 try:
     MAX_CONSECUTIVE_SAME_MARKET_FAMILY = max(
-        1, int(os.getenv("MAX_CONSECUTIVE_SAME_MARKET_FAMILY", "3").strip() or "3")
+        1, int(os.getenv("MAX_CONSECUTIVE_SAME_MARKET_FAMILY", "10").strip() or "10")
     )
 except ValueError:
-    MAX_CONSECUTIVE_SAME_MARKET_FAMILY = 3
+    MAX_CONSECUTIVE_SAME_MARKET_FAMILY = 10
 try:
     MAX_PREDICTIONS_PER_MATCH = max(
-        1, int(os.getenv("MAX_PREDICTIONS_PER_MATCH", "1").strip() or "1")
+        1, int(os.getenv("MAX_PREDICTIONS_PER_MATCH", "3").strip() or "3")
     )
 except ValueError:
-    MAX_PREDICTIONS_PER_MATCH = 1
+    MAX_PREDICTIONS_PER_MATCH = 3
 logger = logging.getLogger(__name__)
 
 
@@ -934,6 +934,110 @@ def _extract_goal_range_quote(
     )
 
 
+def _extract_btts_total_quote(
+    match: Mapping[str, Any],
+    group_id: int | None,
+    event_type: int | None,
+    threshold: float | None,
+    odds: float,
+    is_center: bool,
+    group_label: str,
+    event_label: str,
+) -> MarketQuote | None:
+    """Extrait les marchés combinés Football « Les deux équipes marquent + Total »."""
+    if _detect_match_sport(match) != "football" or group_id == 136:
+        return None
+    norm_group = _normalize_market_text(group_label)
+    norm_event = _normalize_market_text(event_label)
+    combined = f"{norm_group} {norm_event}".strip()
+    if not combined:
+        return None
+    has_btts = any(
+        marker in combined
+        for marker in (
+            "les deux equipes marquent",
+            "chacune marquera",
+            "chaque equipe va marquer",
+            "both teams to score",
+            "both teams score",
+            "btts",
+        )
+    )
+    has_total = any(
+        marker in combined
+        for marker in ("total", "plus de", "moins de", "over", "under")
+    )
+    if not (has_btts and has_total):
+        return None
+
+    # Déterminer Oui / Non pour BTTS
+    btts_no = bool(
+        re.search(
+            r"(?:chacune\s+marquera|marquent|btts|score|equipe)\s*[-:]?\s*(?:non|no)\b",
+            combined,
+        )
+    )
+    btts_yes = bool(
+        re.search(
+            r"(?:chacune\s+marquera|marquent|btts|score|equipe)\s*[-:]?\s*(?:oui|yes)\b",
+            combined,
+        )
+    )
+    if not btts_yes and not btts_no:
+        event_words = set(re.findall(r"[a-z]+", norm_event))
+        if event_words.intersection({"non", "no"}):
+            btts_no = True
+        elif event_words.intersection({"oui", "yes"}):
+            btts_yes = True
+        else:
+            return None
+    btts_slug = "no" if (btts_no and not btts_yes) else "yes"
+
+    # Déterminer Plus de / Moins de
+    is_over = any(m in combined for m in ("plus de", "over", "au dessus", "superieur"))
+    is_under = any(m in combined for m in ("moins de", "under", "en dessous", "inferieur"))
+    if is_over == is_under:
+        return None
+    side_slug = "over" if is_over else "under"
+
+    line: float | None = threshold
+    if line is None:
+        line_match = re.search(
+            r"(?:plus\s+de|moins\s+de|over|under|total)\s*\(?(\d+(?:[.,]\d+)?)\)?",
+            combined,
+        )
+        if line_match is None:
+            line_match = re.search(r"\((\d+(?:[.,]\d+)?)\)", combined)
+        if line_match is not None:
+            try:
+                line = float(line_match.group(1).replace(",", "."))
+            except ValueError:
+                line = None
+    if line is None or not math.isfinite(line) or not (0.5 <= line <= 6.5):
+        return None
+    # Accepter les lignes standards par pas de 0.5
+    if not math.isclose(line * 2.0, round(line * 2.0), abs_tol=1e-6):
+        return None
+
+    btts_fr = "Oui" if btts_slug == "yes" else "Non"
+    side_fr = "Plus de" if side_slug == "over" else "Moins de"
+    return MarketQuote(
+        key=f"btts-total:{btts_slug}:{side_slug}:{line:g}",
+        label=(
+            f"Les deux équipes marquent + Total. "
+            f"Chacune Marquera - {btts_fr} + Total {side_fr} ({line:g})"
+        ),
+        group_id=group_id or 0,
+        event_type=event_type or 0,
+        odds=odds,
+        threshold=float(line),
+        is_center=is_center,
+        group_label="Les deux équipes marquent + Total",
+        outcome_label=f"{btts_fr} + {side_fr} {line:g}",
+        sport_id=1,
+    )
+
+
 def _is_blocked_or_unreadable(event: Mapping[str, Any]) -> bool:
     if event.get("blocked") is True:
         return True
@@ -1187,6 +1291,20 @@ def _extract_markets(
             )
             if goal_range_quote is not None:
                 markets.append(goal_range_quote)
+                continue
+
+            btts_total_quote = _extract_btts_total_quote(
+                match,
+                group_id,
+                event_type,
+                threshold,
+                odds,
+                is_center,
+                group_label,
+                event_label,
+            )
+            if btts_total_quote is not None:
+                markets.append(btts_total_quote)
                 continue
 
             if is_labeled_extra_penalties or numeric_extra_penalties_outcome:
@@ -2835,9 +2953,18 @@ async def _send_telegram_text(
 async def _register_telegram_commands(
     session: aiohttp.ClientSession, token: str
 ) -> None:
+    commands = list(TELEGRAM_COMMANDS)
+    if not any(isinstance(c, Mapping) and c.get("command") == "coupons" for c in commands):
+        commands.append(
+            {"command": "coupons", "description": "Coupons combinés actifs du jour"}
+        )
+    if not any(isinstance(c, Mapping) and c.get("command") == "live" for c in commands):
+        commands.append(
+            {"command": "live", "description": "Matchs en direct (scores & pronos LIVE)"}
+        )
     async with session.post(
         f"{TELEGRAM_API}/bot{token}/setMyCommands",
-        json={"commands": TELEGRAM_COMMANDS},
+        json={"commands": commands},
     ) as response:
         payload = await response.json(content_type=None)
     if response.status >= 400 or not isinstance(payload, Mapping) or not payload.get("ok"):
@@ -2869,6 +2996,311 @@ async def _poll_telegram_updates(
     if not isinstance(updates, list):
         raise ValueError("Réponse getUpdates invalide")
     return updates
+
+
+def _format_coupon_telegram_html(coupon: Mapping[str, Any]) -> str:
+    """Formate un coupon combiné ORYX Sport en HTML Telegram."""
+    icone = escape(str(coupon.get("icone") or "🎫"))
+    nom = escape(str(coupon.get("nom") or "Coupon combiné"))
+    desc = escape(str(coupon.get("desc") or ""))
+    cote_tot = float(coupon.get("cote_totale") or coupon.get("cote") or 1.0)
+    proba_tot = float(coupon.get("proba_estimee") or coupon.get("proba") or 0.0)
+    if 0.0 < proba_tot <= 1.0:
+        proba_tot *= 100.0
+    proba_tot = min(max(proba_tot, 0.0), 100.0)
+    statut_lbl = escape(str(coupon.get("statut_label") or "⏳ EN ATTENTE"))
+    lines = [
+        f"{icone} <b>{nom}</b>",
+        f"<i>{desc}</i>" if desc else "",
+        f"📊 Statut : <b>{statut_lbl}</b>",
+        "",
+    ]
+    selections = coupon.get("selections") or ()
+    for idx, sel in enumerate(selections, start=1):
+        if not isinstance(sel, Mapping):
+            continue
+        titre = escape(str(sel.get("titre") or "Match"))
+        choix = escape(str(sel.get("choix") or ""))
+        cote = float(sel.get("cote") or 1.0)
+        proba = float(sel.get("proba") or 0.0) * 100.0
+        comp = escape(str(sel.get("competition") or sel.get("sport") or ""))
+        badge = escape(str(sel.get("statut_badge") or "⏳"))
+        comp_txt = f" ({comp})" if comp else ""
+        lines.append(f"{idx}. <b>{titre}</b>{comp_txt}")
+        lines.append(f"   ➤ {choix} · <b>@{cote:.2f}</b> · {proba:.0f}% · {badge}")
+    lines.extend(
+        [
+            "",
+            f"💰 <b>Cote totale : {cote_tot:.2f}</b> · Chance estimée : <b>{proba_tot:.0f}%</b>",
+            "⚠️ <i>Analyse statistique ORYX Sport — gérez votre mise avec prudence.</i>",
+        ]
+    )
+    return "\n".join(line for line in lines if line != "" or lines.count("") < 4)
+
+
+def sync_and_notify_coupons_telegram(
+    db_path: Path | str | None = None,
+    *,
+    force_send_all: bool = False,
+) -> int:
+    """Construit les coupons du jour et envoie les nouveaux coupons actifs sur Telegram."""
+    target_db = Path(_CFG_HISTORY_DB_PATH if db_path is None else db_path)
+    if not target_db.is_file():
+        return 0
+    if not (os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip()):
+        return 0
+
+    import coupons as _coupons_mod
+    from contextlib import closing
+    from dashboard_data import get_predictions_history
+
+    history = get_predictions_history(200, db_path=target_db)
+    all_coupons = _coupons_mod.construire_avec_suivi(history, db_path=target_db)
+    active_coupons = [
+        c
+        for c in all_coupons
+        if isinstance(c, Mapping)
+        and c.get("is_active") is True
+        and str(c.get("statut") or "PENDING").upper() == "PENDING"
+        and len(c.get("selections") or ()) >= (1 if force_send_all else 2)
+    ]
+    if not active_coupons:
+        return 0
+
+    sent_count = 0
+    seen_signatures: set[tuple[tuple[str, str], ...]] = set()
+    with closing(sqlite3.connect(str(target_db), timeout=15)) as conn, conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sent_coupons_telegram (
+                coupon_key TEXT PRIMARY KEY,
+                coupon_name TEXT,
+                sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        already_sent = {
+            str(r[0])
+            for r in conn.execute("SELECT coupon_key FROM sent_coupons_telegram").fetchall()
+        }
+        for coupon in active_coupons:
+            ckey = str(coupon.get("coupon_key") or "").strip()
+            if not ckey:
+                continue
+            if not force_send_all and ckey in already_sent:
+                continue
+            sig = tuple(
+                sorted(
+                    (str(s.get("game_id") or s.get("titre") or ""), str(s.get("choix") or ""))
+                    for s in (coupon.get("selections") or ())
+                    if isinstance(s, Mapping)
+                )
+            )
+            if not force_send_all and sig in seen_signatures:
+                continue
+            msg = _format_coupon_telegram_html(coupon)
+            if send_message(msg):
+                seen_signatures.add(sig)
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO sent_coupons_telegram (coupon_key, coupon_name)
+                    VALUES (?, ?)
+                    """,
+                    (ckey, str(coupon.get("nom") or "")),
+                )
+                sent_count += 1
+    return sent_count
+
+
+def _fetch_live_matches_snapshot(
+    db_path: Path | str | None = None,
+    *,
+    limit: int = 20,
+) -> tuple[list[dict[str, Any]], str]:
+    """Retourne uniquement les matchs LIVE sur lesquels un pronostic a été envoyé."""
+    from contextlib import closing
+
+    target_db = Path(_CFG_HISTORY_DB_PATH if db_path is None else db_path)
+    if not target_db.is_file():
+        return [], ""
+
+    with closing(sqlite3.connect(str(target_db), timeout=15)) as conn:
+        conn.row_factory = sqlite3.Row
+        mh_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(matches_history)").fetchall()
+        }
+        has_time = "current_time_sec" in mh_cols
+        has_line = "current_status_line" in mh_cols
+        has_league = "league_name" in mh_cols
+        has_sport_id = "sport_id" in mh_cols
+        has_sport_name = "sport_name" in mh_cols
+
+        extra_cols = []
+        if has_time:
+            extra_cols.append("mh.current_time_sec")
+        if has_line:
+            extra_cols.append("mh.current_status_line")
+        if has_league:
+            extra_cols.append("mh.league_name")
+        if has_sport_id:
+            extra_cols.append("mh.sport_id")
+        if has_sport_name:
+            extra_cols.append("mh.sport_name")
+        extra_sql = (", " + ", ".join(extra_cols)) if extra_cols else ""
+
+        rows = conn.execute(
+            f"""
+            SELECT mh.game_id, mh.team1, mh.team2,
+                   mh.current_score1, mh.current_score2{extra_sql}
+            FROM matches_history mh
+            WHERE UPPER(COALESCE(mh.status, '')) = 'LIVE'
+              AND mh.updated_at >= datetime('now', '-3 hours')
+              AND EXISTS (
+                  SELECT 1
+                  FROM sent_predictions sp
+                  WHERE sp.game_id = mh.game_id
+                    AND sp.delivery_status = 'SENT'
+              )
+            ORDER BY mh.updated_at DESC
+            LIMIT ?
+            """,
+            (max(1, min(int(limit), 30)),),
+        ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        sig_parts: list[str] = []
+        for row in rows:
+            item = dict(row)
+            gid = str(item.get("game_id") or "")
+            if not gid:
+                continue
+            sp_rows = conn.execute(
+                """
+                SELECT market_label, odds, prediction_status
+                FROM sent_predictions
+                WHERE game_id = ? AND delivery_status = 'SENT'
+                ORDER BY id DESC
+                """,
+                (gid,),
+            ).fetchall()
+            if not sp_rows:
+                continue
+            item["tickets"] = [
+                {
+                    "label": r["market_label"],
+                    "odds": r["odds"],
+                    "status": r["prediction_status"],
+                }
+                for r in sp_rows
+            ]
+            item["ticket_label"] = sp_rows[0]["market_label"]
+            item["ticket_odds"] = sp_rows[0]["odds"]
+            item["ticket_status"] = sp_rows[0]["prediction_status"]
+            items.append(item)
+            sig_parts.append(
+                f"{gid}:{item.get('current_score1')}-{item.get('current_score2')}"
+            )
+    return items, "|".join(sorted(sig_parts))
+
+
+def _format_live_matches_telegram_html(items: Sequence[Mapping[str, Any]]) -> str:
+    """Formate les matchs LIVE pronostiqués par sport pour Telegram (HTML)."""
+    if not items:
+        return "🔴 Aucun de vos pronostics envoyés n'est en match LIVE actuellement."
+
+    sport_groups: dict[str, list[Mapping[str, Any]]] = {}
+    for item in items:
+        sport_slug = _detect_match_sport(item)
+        sport_groups.setdefault(sport_slug, []).append(item)
+
+    sport_titles = {
+        "football": "⚽ FOOTBALL EN DIRECT",
+        "basketball": "🏀 BASKETBALL EN DIRECT",
+        "hockey": "🏒 HOCKEY SUR GLACE EN DIRECT",
+        "tennis": "🎾 TENNIS EN DIRECT",
+    }
+    lines = [f"🔴 <b>VOS PRONOSTICS EN DIRECT ({len(items)})</b>", ""]
+    for slug in ("football", "basketball", "hockey", "tennis"):
+        group = sport_groups.get(slug)
+        if not group:
+            continue
+        lines.append(f"<b>{sport_titles.get(slug, slug.upper())}</b>")
+        for item in group[:8]:
+            t1 = escape(str(item.get("team1") or "Équipe 1"))
+            t2 = escape(str(item.get("team2") or "Équipe 2"))
+            s1 = item.get("current_score1")
+            s2 = item.get("current_score2")
+            score_txt = f"<b>{s1} - {s2}</b>" if (s1 is not None and s2 is not None) else "<b>vs</b>"
+            time_sec = item.get("current_time_sec")
+            status_line = str(item.get("current_status_line") or "").strip()
+            chrono = ""
+            if isinstance(time_sec, (int, float)) and not isinstance(time_sec, bool) and time_sec > 0:
+                chrono = f" · ⏱ {int(time_sec // 60)}'"
+            elif status_line:
+                chrono = f" · {escape(status_line)}"
+            league = str(item.get("league_name") or "").strip()
+            league_txt = f" <i>({escape(league)})</i>" if league else ""
+            lines.append(f"• {t1} {score_txt} {t2}{chrono}{league_txt}")
+            tickets = item.get("tickets") or []
+            if not tickets and item.get("ticket_label"):
+                tickets = [
+                    {
+                        "label": item["ticket_label"],
+                        "odds": item.get("ticket_odds"),
+                        "status": item.get("ticket_status"),
+                    }
+                ]
+            for tk in tickets[:3]:
+                t_lbl = escape(str(tk.get("label") or ""))
+                t_odds = float(tk.get("odds") or 1.0)
+                t_st = str(tk.get("status") or "PENDING").upper()
+                st_icon = "✅" if t_st == "WON" else ("❌" if t_st == "LOST" else "⏳")
+                lines.append(f"   {st_icon} Ticket : <b>{t_lbl}</b> @{t_odds:.2f}")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+async def _run_live_matches_telegram_notifier(history_repository: Any) -> None:
+    """Publie un bulletin LIVE sur Telegram uniquement quand les matchs/scores évoluent."""
+    db_path = getattr(history_repository, "db_path", None)
+    try:
+        interval_sec = max(
+            60, int(os.getenv("LIVE_TELEGRAM_INTERVAL_SEC", "300").strip() or "300")
+        )
+    except ValueError:
+        interval_sec = 300
+
+    last_sig = ""
+    await asyncio.sleep(40)
+    while True:
+        try:
+            items, sig = await asyncio.to_thread(_fetch_live_matches_snapshot, db_path, limit=18)
+            if items and sig and sig != last_sig:
+                msg = _format_live_matches_telegram_html(items)
+                if await asyncio.to_thread(send_message, msg):
+                    last_sig = sig
+                    logger.info("Bulletin LIVE (%d match(s)) envoyé sur Telegram", len(items))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Échec ponctuel de l'envoi du bulletin LIVE Telegram")
+        await asyncio.sleep(interval_sec)
+
+
+async def _run_coupons_telegram_notifier(history_repository: Any) -> None:
+    """Vérifie périodiquement s'il y a de nouveaux coupons actifs à publier sur Telegram."""
+    db_path = getattr(history_repository, "db_path", None)
+    await asyncio.sleep(25)
+    while True:
+        try:
+            sent = await asyncio.to_thread(sync_and_notify_coupons_telegram, db_path)
+            if sent > 0:
+                logger.info("%d nouveau(x) coupon(s) combiné(s) envoyé(s) sur Telegram", sent)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Échec ponctuel de l'envoi automatique des coupons Telegram")
+        await asyncio.sleep(180)
 
 
 async def _handle_telegram_update(
@@ -2903,7 +3335,9 @@ async def _handle_telegram_update(
             "🎯 Vous recevrez automatiquement les alertes de paris dès qu'une opportunité est détectée.\n\n"
             "Commandes disponibles :\n"
             "/status - État du bot et matchs analysés\n"
+            "/live - Matchs en direct (scores & tickets)\n"
             "/stats - Statistiques de réussite et historique\n"
+            "/coupons - Coupons combinés actifs du jour\n"
             "/ai - État du cerveau IA Terminat-AI\n"
             "/pause - Mettre en pause les alertes\n"
             "/resume - Réactiver les alertes"
@@ -2922,8 +3356,37 @@ async def _handle_telegram_update(
             f"Seuil SIGNAL_DROP_PCT : {SIGNAL_DROP_PCT:g}%\n"
             f"Fenêtre SIGNAL_WINDOW_SEC : {SIGNAL_WINDOW_SEC:g} s"
         )
+    elif command == "/live":
+        def _build_live_reply() -> str:
+            items, _ = _fetch_live_matches_snapshot(limit=20)
+            return _format_live_matches_telegram_html(items)
+
+        reply_html = await asyncio.to_thread(_build_live_reply)
+        await asyncio.to_thread(send_message, reply_html)
+        return
     elif command == "/stats":
         reply = await asyncio.to_thread(_format_stats_message)
+    elif command == "/coupons":
+        def _build_coupons_reply() -> str:
+            import coupons as _coupons_mod
+            from dashboard_data import get_predictions_history
+
+            history = get_predictions_history(200)
+            all_c = _coupons_mod.construire_avec_suivi(history)
+            actifs = [
+                c
+                for c in all_c
+                if isinstance(c, Mapping) and c.get("is_active") is True and c.get("selections")
+            ]
+            if not actifs:
+                return "🎫 Aucun coupon combiné actif disponible pour le moment. De nouveaux coupons se forment automatiquement dès que des sélections pré-match sont validées."
+            return "\n\n━━━━━━━━━━━━━━\n\n".join(
+                _format_coupon_telegram_html(c) for c in actifs[:3]
+            )
+
+        reply_html = await asyncio.to_thread(_build_coupons_reply)
+        await asyncio.to_thread(send_message, reply_html)
+        return
     elif command == "/ai":
         if processor.ai_brain is None:
             reply = "🧠 TerminatAI n'est pas initialisé."
@@ -3347,7 +3810,15 @@ def format_prediction_message(
         if history_summary:
             lines.append(f"📈 Historique : <b>{history_summary}</b>")
         if ollama_reason:
-            lines.append(f"📝 {escape(ollama_reason[:220])}")
+            lines.append(f"📝 {escape(ollama_reason[:280])}")
+        else:
+            pro_note = str(
+                ai_review.get("reason")
+                or decision.get("pro_summary")
+                or ""
+            ).strip()
+            if pro_note:
+                lines.append(f"📝 {escape(pro_note[:280])}")
         return "\n".join(lines)
 
     _match_sport_id: int | None = None
@@ -3775,6 +4246,36 @@ class GameEventProcessor:
         self._source_dedupe_lock = threading.Lock()
         self.is_paused = False
         self._processed_match_ids: set[str] = set()
+        self._terminat_api: Any | None = None
+
+    def get_terminat_ai_api(self) -> Any:
+        """Retourne l'instance de l'API spéciale Terminat-AI v1 liée au bot."""
+        if self._terminat_api is None:
+            from terminat_ai_api import TerminatAIAPIService
+
+            db_path = (
+                getattr(self._history_repository, "db_path", None)
+                or _CFG_HISTORY_DB_PATH
+            )
+            self._terminat_api = TerminatAIAPIService(
+                db_path=db_path,
+                brain=self.ai_brain,
+            )
+        return self._terminat_api
+
+    def query_terminat_ai_api(
+        self,
+        question: str,
+        *,
+        use_web: bool = True,
+        mode: str = "auto",
+    ) -> dict[str, Any]:
+        """Appelle directement l'API spéciale Terminat-AI depuis le bot."""
+        return self.get_terminat_ai_api().chat(
+            question,
+            web_search=use_web,
+            mode=mode,
+        )
 
     def _predict_football_ou(
         self,
@@ -4037,32 +4538,35 @@ class GameEventProcessor:
                 and local_decision.get("qualified") is True
             ):
                 review["odds_source"] = odds_source
-                review["selection_source"] = "Terminat-AI"
+                review["selection_source"] = "Terminat-AI Pro"
                 review["motif_abstention"] = None
+                pro_reason = str(
+                    review.get("reason")
+                    or local_decision.get("pro_summary")
+                    or "Mode léger sans Ollama : sélection statistique qualifiée Terminat-AI Pro retenue."
+                ).strip()
+                review["reason"] = pro_reason
                 review["ai_diagnostics"].append(
                     {
-                        "provider": "Terminat-AI",
+                        "provider": "Terminat-AI Pro",
                         "status": "sélection",
                         "market": str(local_decision.get("label") or local_key),
-                        "reason": (
-                            "Mode léger sans Ollama : sélection statistique "
-                            "qualifiée Terminat-AI retenue."
-                        ),
+                        "reason": pro_reason,
                     }
                 )
                 return
-            self._fallback_to_local_approval(
-                review,
-                candidates,
-                "Aucun arbitre IA externe configuré",
-                all_reviewers_unavailable=True,
-            )
+            review["approved"] = False
+            review["decision"] = None
+            review["selection_source"] = "Terminat-AI Pro"
+            if not str(review.get("reason") or "").strip():
+                review["reason"] = "Aucun marché ne satisfait les seuils Terminat-AI Pro."
+            review["motif_abstention"] = self._classify_abstention(review)
             review["ai_diagnostics"].append(
                 {
-                    "provider": "Ollama",
-                    "status": "indisponible",
+                    "provider": "Terminat-AI Pro",
+                    "status": "abstention",
                     "market": "aucun",
-                    "reason": "Ollama n'est pas configuré",
+                    "reason": str(review["reason"]),
                 }
             )
             return
@@ -5165,6 +5669,78 @@ class GameEventProcessor:
                 )
                 if isinstance(duplicate, tuple) and len(duplicate) == 2:
                     duplicate_id, duplicate_source = duplicate
+                    match_status_upper = str(match.get("status") or "").upper()
+                    raw_s1 = match.get("score1")
+                    raw_s2 = match.get("score2")
+                    ext_s1 = (
+                        raw_s1
+                        if isinstance(raw_s1, int) and not isinstance(raw_s1, bool)
+                        else (int(raw_s1) if isinstance(raw_s1, str) and raw_s1.strip().isdigit() else None)
+                    )
+                    ext_s2 = (
+                        raw_s2
+                        if isinstance(raw_s2, int) and not isinstance(raw_s2, bool)
+                        else (int(raw_s2) if isinstance(raw_s2, str) and raw_s2.strip().isdigit() else None)
+                    )
+                    if (
+                        match_status_upper == "FINISHED"
+                        and ext_s1 is not None
+                        and ext_s2 is not None
+                        and self._history_repository is not None
+                        and hasattr(
+                            self._history_repository, "apply_external_final_score"
+                        )
+                    ):
+                        try:
+                            raw_ht1 = match.get("half_time_score1")
+                            raw_ht2 = match.get("half_time_score2")
+                            ext_ht1 = (
+                                raw_ht1
+                                if isinstance(raw_ht1, int) and not isinstance(raw_ht1, bool)
+                                else None
+                            )
+                            ext_ht2 = (
+                                raw_ht2
+                                if isinstance(raw_ht2, int) and not isinstance(raw_ht2, bool)
+                                else None
+                            )
+                            settled = self._history_repository.apply_external_final_score(
+                                str(duplicate_id),
+                                ext_s1,
+                                ext_s2,
+                                half_time_score1=ext_ht1,
+                                half_time_score2=ext_ht2,
+                                external_team1=str(match.get("team1") or "") or None,
+                                external_team2=str(match.get("team2") or "") or None,
+                                source=str(match.get("_source") or "espn"),
+                            )
+                            if settled:
+                                settled_match = {
+                                    "game_id": str(duplicate_id),
+                                    "team1": settled[0].get("team1") or match.get("team1"),
+                                    "team2": settled[0].get("team2") or match.get("team2"),
+                                    "status": "FINISHED",
+                                    "score1": settled[0].get("final_score1", ext_s1),
+                                    "score2": settled[0].get("final_score2", ext_s2),
+                                }
+                                self._notify_settled_predictions(
+                                    settled_match, settled
+                                )
+                                logger.info(
+                                    "Match doublon %s (%s) a réglé automatiquement %d pronostic(s) du match %s",
+                                    game_id,
+                                    match.get("_source") or "externe",
+                                    len(settled),
+                                    duplicate_id,
+                                )
+                                return True
+                        except Exception:
+                            logger.exception(
+                                "Règlement via doublon %s -> %s échoué",
+                                game_id,
+                                duplicate_id,
+                            )
+
                     is_espn_fallback = (
                         str(match.get("_source") or "").lower() == "espn"
                         and str(duplicate_source or "").lower() == "1xbet"
@@ -5487,20 +6063,11 @@ class GameEventProcessor:
                     else:
                         eligible_candidates = []
                 if not eligible_candidates and consecutive_same_family >= MAX_CONSECUTIVE_SAME_MARKET_FAMILY:
-                    logger.info(
-                        "Pronostic abstenu pour %s: le marché %s vient d'être "
-                        "retenu %d fois de suite et aucune autre famille admissible n'est disponible",
+                    logger.debug(
+                        "Rotation stricte ignorée pour %s (%s consécutif %d fois) afin de ne pas bloquer un pronostic qualifié",
                         game_id,
                         previous_family,
                         consecutive_same_family,
-                    )
-                    review["approved"] = False
-                    review["decision"] = None
-                    review["indicative_markets"] = []
-                    diversity_blocked = True
-                    review["reason"] = (
-                        "Aucun marché différent du dernier ticket ne remplit "
-                        "les critères de fiabilité."
                     )
             # Si la décision est d'une famille DIFFÉRENTE → on laisse passer même si
             # eligible_candidates est vide (le marché courant est déjà diversifié).
@@ -5666,7 +6233,7 @@ class GameEventProcessor:
         prediction_limit = (
             MAX_PREDICTIONS_PER_MATCH
             if phase == "PRE-MATCH"
-            else 1
+            else min(2, MAX_PREDICTIONS_PER_MATCH)
         )
         for candidate in prediction_candidates:
             market_key = candidate.get("market_key")
@@ -5856,10 +6423,33 @@ async def _reconcile_pending_predictions_in_background(
             "Rattrapage des pronostics échoué; les collecteurs continuent"
         )
         return
-    settled_predictions = reconciled.pop("settled_predictions", [])
+    settled_predictions = list(reconciled.pop("settled_predictions", []) or [])
+    try:
+        from auto_result_settler import auto_reconcile_pending_results
+
+        db_path = getattr(repository, "db_path", None)
+        auto_res = await asyncio.to_thread(
+            auto_reconcile_pending_results,
+            db_path if db_path else "football_history.db",
+            force=True,
+        )
+        auto_settled = auto_res.get("newly_settled_predictions") or []
+        if auto_settled:
+            settled_predictions.extend(auto_settled)
+            reconciled["auto_settled_count"] = len(auto_settled)
+            reconciled["auto_by_source"] = auto_res.get("by_source") or {}
+    except Exception:
+        logger.exception(
+            "Rattrapage externe automatique échoué; poursuite avec les données locales"
+        )
+
     grouped_predictions: dict[str, dict[str, Any]] = {}
     for prediction in settled_predictions:
-        game_id = str(prediction["game_id"])
+        if not isinstance(prediction, Mapping):
+            continue
+        game_id = str(prediction.get("game_id") or "")
+        if not game_id:
+            continue
         batch = grouped_predictions.setdefault(
             game_id,
             {
@@ -6139,6 +6729,8 @@ async def _run_collector() -> None:
             await asyncio.gather(
                 *(item.run() for item in collectors),
                 _run_command_listener(processor),
+                _run_coupons_telegram_notifier(history_repository),
+                _run_live_matches_telegram_notifier(history_repository),
             )
         finally:
             for task in startup_tasks:

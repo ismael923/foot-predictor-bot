@@ -1333,6 +1333,32 @@ def format_telegram_context_lines(
                 if y1 is not None and y2 is not None:
                     items.append(f"• Cartons jaunes/match : {y1} vs {y2}")
 
+    xbet_intel = match.get("xbet_intelligence")
+    if isinstance(xbet_intel, Mapping):
+        meta_bits: list[str] = []
+        if xbet_intel.get("is_top_league"):
+            meta_bits.append("Compétition majeure (Top 1xBet)")
+        ev_cnt = int(xbet_intel.get("events_count") or 0)
+        if ev_cnt > 0:
+            meta_bits.append(f"{ev_cnt} marchés ouverts")
+        if xbet_intel.get("has_lineups"):
+            meta_bits.append("compositions confirmées")
+        if meta_bits:
+            items.append("• Liquidité 1xBet : " + escape(" · ".join(meta_bits)))
+
+        period_str = str(xbet_intel.get("period_scores_str") or "").strip()
+        period_name = str(xbet_intel.get("current_period_name") or "").strip()
+        if period_str:
+            p_label = f"{period_name} ({period_str})" if period_name else period_str
+            items.append(f"• Périodes LIVE : {escape(p_label)}")
+
+        tablo_lines = xbet_intel.get("tablo_summary_lines")
+        if isinstance(tablo_lines, list) and tablo_lines:
+            items.append(
+                "• Stats LIVE 1xBet : "
+                + escape(" | ".join(str(x) for x in tablo_lines[:4]))
+            )
+
     if not items:
         return []
     return ["📌 <b>Contexte &amp; Facteurs clés</b>", *items]

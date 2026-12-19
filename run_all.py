@@ -102,6 +102,20 @@ class BotApplication:
             )
         self.start_web_server_thread()
 
+        overnight_enabled = (
+            os.environ.get("OVERNIGHT_TRAINING_MODE", "true").strip().lower()
+            not in {"0", "false", "no", "off"}
+        )
+        overnight_trainer = None
+        if overnight_enabled:
+            try:
+                from overnight_trainer import OvernightXBetTrainer
+
+                overnight_trainer = OvernightXBetTrainer()
+                overnight_trainer.start()
+            except Exception:
+                logger.exception("Impossible de démarrer l'entraîneur autonome 1xBet")
+
         web_only = (
             os.environ.get("WEB_ONLY", "false").strip().lower()
             in {"1", "true", "yes", "on"}
@@ -158,4 +172,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Arrêt propre demandé par l'utilisateur (Ctrl+C).")

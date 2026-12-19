@@ -14,9 +14,13 @@ import requests
 
 logger = logging.getLogger(__name__)
 
+LIVE_SCORE_SPORT_DATE_URL = (
+    "https://prod-cdn-mev-api.lsmedia1.com/api/v2/date/{sport}/{date}/0"
+)
 LIVE_SCORE_DATE_URL = (
     "https://prod-cdn-mev-api.lsmedia1.com/api/v2/date/soccer/{date}/0"
 )
+LIVE_SCORE_SPORTS = ("soccer", "basketball", "hockey", "tennis")
 LIVE_SCORE_HEADERS = {
     "Accept": "application/json",
     "Origin": "https://www.livescore.com",
@@ -29,41 +33,126 @@ LIVE_SCORE_HEADERS = {
 }
 FINISHED_STATUSES = {
     "AET",
+    "AOT",
     "AP",
     "FINAL",
+    "FINAL OT",
+    "FINAL SO",
     "FINISHED",
     "FT",
     "FT AET",
+    "FT AOT",
     "FT PEN",
+    "OT",
     "PEN",
+    "SO",
 }
 PRE_MATCH_STATUSES = {"NS", "NOT STARTED", "PRE-MATCH", "SCHEDULED", "TBD"}
 _NAME_ALIASES: dict[str, str] = {
+    "athletic bilbao": "athletic club",
+    "atletico de madrid": "atletico madrid",
     "barcelone": "barcelona",
-    "brighton hove albion": "brighton",
+    "bayern munich": "bayern munchen",
+    "benfica lisbonne": "benfica",
+    "betis seville": "real betis",
     "bodoe glimt": "bodo glimt",
+    "brighton hove albion": "brighton",
+    "cologne": "koln",
+    "crvena zvezda": "crvena zvezda",
+    "deportivo de a coruna": "deportivo la coruna",
+    "etoile rouge de belgrade": "crvena zvezda",
+    "fenerbahce beko": "fenerbahce",
+    "francfort": "eintracht frankfurt",
     "fribourg": "freiburg",
     "inter": "internazionale",
+    "inter milan": "internazionale",
+    "internazionale milano": "internazionale",
+    "la clippers": "los angeles clippers",
+    "la lakers": "los angeles lakers",
+    "la corogne": "deportivo la coruna",
     "man city": "manchester city",
     "man united": "manchester united",
     "man utd": "manchester united",
-    "inter milan": "internazionale",
-    "internazionale milano": "internazionale",
+    "mayence": "mainz",
     "naples": "napoli",
+    "okc thunder": "oklahoma city thunder",
+    "olimpiacos": "olympiacos",
+    "olympiakos": "olympiacos",
     "olympique de marseille": "marseille",
     "olympique marseille": "marseille",
     "paris sg": "paris saint germain",
     "psg": "paris saint germain",
     "rasenballsport leipzig": "rb leipzig",
     "sassuolo calcio": "sassuolo",
-    "ssc naples": "napoli",
+    "seville": "sevilla",
     "sporting clube portugal": "sporting cp",
     "sporting lisbon": "sporting cp",
+    "ssc naples": "napoli",
+    "utah mammoth": "utah hockey club",
+    "virtus bologne": "virtus bologna",
     "wolverhampton": "wolverhampton wanderers",
     "wolves": "wolverhampton wanderers",
 }
-_TOKEN_ALIASES: dict[str, str] = {"bodoe": "bodo"}
+_TOKEN_ALIASES: dict[str, str] = {"bodoe": "bodo", "munchen": "munich"}
 _NON_NAME_TOKENS = {"afc", "as", "cf", "club", "fc", "fk", "sc", "sk"}
+_FR_US_CITY_ALIASES: dict[str, str] = {
+    "anaheim": "anaheim",
+    "atlanta": "atlanta",
+    "boston": "boston",
+    "brooklyn": "brooklyn",
+    "buffalo": "buffalo",
+    "calgary": "calgary",
+    "caroline": "carolina",
+    "carolina": "carolina",
+    "charlotte": "charlotte",
+    "chicago": "chicago",
+    "cleveland": "cleveland",
+    "colorado": "colorado",
+    "columbus": "columbus",
+    "dallas": "dallas",
+    "denver": "denver",
+    "detroit": "detroit",
+    "edmonton": "edmonton",
+    "floride": "florida",
+    "florida": "florida",
+    "golden state": "golden state",
+    "houston": "houston",
+    "indiana": "indiana",
+    "las vegas": "vegas",
+    "los angeles": "los angeles",
+    "memphis": "memphis",
+    "miami": "miami",
+    "milwaukee": "milwaukee",
+    "minnesota": "minnesota",
+    "montreal": "montreal",
+    "nashville": "nashville",
+    "new jersey": "new jersey",
+    "new york": "new york",
+    "nouvelle orleans": "new orleans",
+    "new orleans": "new orleans",
+    "oklahoma city": "oklahoma city",
+    "orlando": "orlando",
+    "ottawa": "ottawa",
+    "philadelphie": "philadelphia",
+    "philadelphia": "philadelphia",
+    "phoenix": "phoenix",
+    "pittsburgh": "pittsburgh",
+    "portland": "portland",
+    "sacramento": "sacramento",
+    "saint louis": "st louis",
+    "st louis": "st louis",
+    "san antonio": "san antonio",
+    "san jose": "san jose",
+    "seattle": "seattle",
+    "tampa bay": "tampa bay",
+    "toronto": "toronto",
+    "utah": "utah",
+    "vancouver": "vancouver",
+    "vegas": "vegas",
+    "washington": "washington",
+    "winnipeg": "winnipeg",
+}
+_FR_CONNECTORS = ("de la", "de l", "du", "des", "de", "d")
 
 
 def _score(value: Any) -> int | None:
@@ -93,7 +182,9 @@ def _event_status(value: Any, score1: int | None, score2: int | None) -> str:
     return "LIVE"
 
 
-def parse_livescore_events(payload: Any) -> list[dict[str, Any]]:
+def parse_livescore_events(
+    payload: Any, *, sport: str = "soccer"
+) -> list[dict[str, Any]]:
     """Extract normalized events from the endpoint's Sctns[].Ts.Evs[] shape."""
     if not isinstance(payload, Mapping):
         raise ValueError("La réponse LiveScore doit être un objet JSON")
@@ -161,6 +252,7 @@ def parse_livescore_events(payload: Any) -> list[dict[str, Any]]:
                 events.append(
                     {
                         "event_id": event_id,
+                        "sport": sport,
                         "competition": competition,
                         "team1": team1,
                         "team2": team2,
@@ -175,6 +267,26 @@ def parse_livescore_events(payload: Any) -> list[dict[str, Any]]:
                     }
                 )
     return events
+
+
+def _reorder_french_us_franchise(tokens: list[str]) -> str | None:
+    """Convertit 'cavaliers de cleveland' ou '76ers de philadelphie' en 'cleveland cavaliers'."""
+    if len(tokens) < 3:
+        return None
+    for idx in range(1, len(tokens)):
+        for conn in _FR_CONNECTORS:
+            conn_tokens = conn.split()
+            conn_len = len(conn_tokens)
+            if idx + conn_len >= len(tokens):
+                continue
+            if tokens[idx : idx + conn_len] != conn_tokens:
+                continue
+            city_raw = " ".join(tokens[idx + conn_len :])
+            mapped_city = _FR_US_CITY_ALIASES.get(city_raw)
+            if mapped_city:
+                nick = " ".join(tokens[:idx])
+                return f"{mapped_city} {nick}".strip()
+    return None
 
 
 def normalize_team_name(name: str) -> str:
@@ -201,6 +313,9 @@ def normalize_team_name(name: str) -> str:
         if token not in _NON_NAME_TOKENS
     ]
     normalized = " ".join(tokens)
+    reordered = _reorder_french_us_franchise(tokens)
+    if reordered is not None:
+        normalized = reordered
     alias = _NAME_ALIASES.get(normalized)
     return normalized if alias is None else alias
 
@@ -225,11 +340,14 @@ class LiveScoreResultsClient:
     def __init__(self, timeout_seconds: float = 15.0) -> None:
         self._timeout_seconds = timeout_seconds
 
-    def fetch_date(self, date: str) -> list[dict[str, Any]]:
+    def fetch_date(self, date: str, *, sport: str = "soccer") -> list[dict[str, Any]]:
+        sport_slug = str(sport or "soccer").strip().lower()
+        if sport_slug not in LIVE_SCORE_SPORTS:
+            sport_slug = "soccer"
         response = requests.get(
-            LIVE_SCORE_DATE_URL.format(date=date),
+            LIVE_SCORE_SPORT_DATE_URL.format(sport=sport_slug, date=date),
             params={
-                "paging": "true",
+                "paging": "false",
                 "direction": "down",
                 "locale": "en",
             },
@@ -237,25 +355,41 @@ class LiveScoreResultsClient:
             timeout=self._timeout_seconds,
         )
         response.raise_for_status()
-        return parse_livescore_events(response.json())
+        return parse_livescore_events(response.json(), sport=sport_slug)
 
-    def fetch_dates(self, dates: list[str]) -> list[dict[str, Any]]:
-        events_by_id: dict[str, dict[str, Any]] = {}
-        with ThreadPoolExecutor(max_workers=min(5, max(1, len(dates)))) as executor:
+    def fetch_dates(
+        self,
+        dates: list[str],
+        *,
+        sports: tuple[str, ...] | list[str] = ("soccer",),
+    ) -> list[dict[str, Any]]:
+        events_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        sport_list = [
+            str(s).strip().lower()
+            for s in sports
+            if str(s).strip().lower() in LIVE_SCORE_SPORTS
+        ] or ["soccer"]
+        tasks = [(sport_slug, date) for sport_slug in sport_list for date in dates]
+        with ThreadPoolExecutor(max_workers=min(6, max(1, len(tasks)))) as executor:
             pending = {
-                executor.submit(self.fetch_date, date): date for date in dates
+                executor.submit(self.fetch_date, date, sport=sport_slug): (
+                    sport_slug,
+                    date,
+                )
+                for sport_slug, date in tasks
             }
             for future in as_completed(pending):
-                date = pending[future]
+                sport_slug, date = pending[future]
                 try:
                     events = future.result()
                 except (requests.RequestException, ValueError) as exc:
                     logger.warning(
-                        "Résultats LiveScore indisponibles pour %s : %s",
+                        "Résultats LiveScore (%s) indisponibles pour %s : %s",
+                        sport_slug,
                         date,
                         exc,
                     )
                     continue
                 for event in events:
-                    events_by_id[event["event_id"]] = event
-        return list(events_by_id.values())
+                    events_by_key[(sport_slug, event["event_id"])] = event
+        return list(events_by_key.values())

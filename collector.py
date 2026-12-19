@@ -45,38 +45,62 @@ def _history_logo_url(value: Any) -> str | None:
 
 
 def _match_start_timestamp(match: Mapping[str, Any]) -> int | None:
-    for key in ("startTs", "start_ts", "kickoff", "startTime"):
-        value = match.get(key)
-        if value is None or isinstance(value, bool):
-            continue
-        try:
-            timestamp = float(value)
-        except (OverflowError, TypeError, ValueError):
-            if not isinstance(value, str):
+    candidate_sources: list[Mapping[str, Any]] = [match]
+    for nested_key in ("game", "info", "match", "event"):
+        nested = match.get(nested_key)
+        if isinstance(nested, Mapping):
+            candidate_sources.append(nested)
+    time_keys = (
+        "startTs",
+        "start_ts",
+        "startTime",
+        "start_time",
+        "startTimestamp",
+        "startDate",
+        "dateStart",
+        "S",
+        "kickoff",
+        "commence_time",
+        "date",
+    )
+    for source in candidate_sources:
+        for key in time_keys:
+            value = source.get(key)
+            if value is None or isinstance(value, bool):
                 continue
             try:
-                start = datetime.fromisoformat(
-                    value.strip().replace("Z", "+00:00")
-                )
-            except ValueError:
-                if value.strip():
+                timestamp = float(value)
+            except (OverflowError, TypeError, ValueError):
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                cleaned = value.strip()
+                if cleaned.endswith("Z"):
+                    cleaned = cleaned[:-1] + "+00:00"
+                elif " " in cleaned and "T" not in cleaned:
+                    cleaned = cleaned.replace(" ", "T", 1)
+                try:
+                    start = datetime.fromisoformat(cleaned)
+                except ValueError:
                     logger.debug("Horaire de match invalide ignoré: %r", value)
+                    continue
+                if start.tzinfo is None:
+                    start = start.replace(tzinfo=timezone.utc)
+                try:
+                    timestamp = start.timestamp()
+                except (OSError, OverflowError, ValueError):
+                    logger.debug("Horaire de match hors limites ignoré: %r", value)
+                    continue
+            if not math.isfinite(timestamp) or timestamp <= 0:
                 continue
-            if start.tzinfo is None:
-                start = start.replace(tzinfo=timezone.utc)
+            if timestamp > 1_000_000_000_000:
+                timestamp /= 1000
+            # Filtre basique : éviter des valeurs comme 1, 2, 90 (minutes) prises pour epoch
+            if timestamp < 1_000_000_000:
+                continue
             try:
-                timestamp = start.timestamp()
-            except (OSError, OverflowError, ValueError):
+                return int(timestamp)
+            except (OverflowError, ValueError):
                 logger.debug("Horaire de match hors limites ignoré: %r", value)
-                continue
-        if not math.isfinite(timestamp) or timestamp <= 0:
-            continue
-        if timestamp > 1_000_000_000_000:
-            timestamp /= 1000
-        try:
-            return int(timestamp)
-        except (OverflowError, ValueError):
-            logger.debug("Horaire de match hors limites ignoré: %r", value)
     return None
 
 
@@ -131,9 +155,13 @@ class MatchHistoryRepository:
             self._initialize()
 
     def _connect(self, *args: Any, **kwargs: Any) -> "MatchHistoryRepository._TrackedConnection":
-        kwargs.setdefault("timeout", 10.0)
+        existing_timeout = kwargs.get("timeout")
+        kwargs["timeout"] = max(
+            float(existing_timeout) if isinstance(existing_timeout, (int, float)) else 0.0,
+            30.0,
+        )
         connection = sqlite3.connect(*args, **kwargs)
-        connection.execute("PRAGMA busy_timeout = 10000")
+        connection.execute("PRAGMA busy_timeout = 30000")
         connection.execute(f"PRAGMA journal_mode = {SQLITE_JOURNAL_MODE}")
         self._open_connections.add(connection)
         return self._TrackedConnection(connection, self._open_connections)
@@ -623,6 +651,99 @@ class MatchHistoryRepository:
                     SET game_id = COALESCE(game_id, linked_game_id)
                     """
                 )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS prediction_results_db (
+                    prediction_id INTEGER PRIMARY KEY,
+                    game_id TEXT NOT NULL,
+                    sport_id INTEGER NOT NULL DEFAULT 1,
+                    sport_name TEXT,
+                    league_name TEXT,
+                    team1 TEXT,
+                    team2 TEXT,
+                    phase TEXT NOT NULL DEFAULT 'PRE-MATCH',
+                    market_key TEXT NOT NULL,
+                    market_label TEXT NOT NULL,
+                    odds REAL NOT NULL,
+                    confidence_pct REAL NOT NULL,
+                    raw_status TEXT NOT NULL CHECK (raw_status IN ('WON', 'LOST', 'VOID')),
+                    result_label TEXT NOT NULL CHECK (result_label IN ('VALIDÉ', 'PERDU', 'ANNULÉ')),
+                    final_score1 INTEGER,
+                    final_score2 INTEGER,
+                    unit_profit REAL NOT NULL DEFAULT 0.0,
+                    settlement_source TEXT NOT NULL DEFAULT 'AUTO',
+                    sent_at TEXT,
+                    settled_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_prediction_results_db_status
+                ON prediction_results_db(raw_status, settled_at DESC)
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_prediction_results_db_game
+                ON prediction_results_db(game_id)
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS finished_matches_archive (
+                    game_id TEXT PRIMARY KEY,
+                    sport_id INTEGER NOT NULL DEFAULT 1,
+                    sport_name TEXT,
+                    source TEXT,
+                    league_name TEXT,
+                    team1 TEXT,
+                    team2 TEXT,
+                    start_ts INTEGER,
+                    half_time_score1 INTEGER,
+                    half_time_score2 INTEGER,
+                    final_score1 INTEGER NOT NULL,
+                    final_score2 INTEGER NOT NULL,
+                    total_goals INTEGER NOT NULL,
+                    exact_score TEXT NOT NULL,
+                    outcome_1x2 TEXT NOT NULL,
+                    btts INTEGER NOT NULL DEFAULT 0,
+                    over_15 INTEGER NOT NULL DEFAULT 0,
+                    over_25 INTEGER NOT NULL DEFAULT 0,
+                    over_35 INTEGER NOT NULL DEFAULT 0,
+                    goal_range_2_4 INTEGER NOT NULL DEFAULT 0,
+                    goal_range_3_5 INTEGER NOT NULL DEFAULT 0,
+                    trained_flag INTEGER NOT NULL DEFAULT 0,
+                    archived_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_finished_archive_sport
+                ON finished_matches_archive(sport_id, archived_at DESC)
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_finished_archive_exact
+                ON finished_matches_archive(sport_id, exact_score)
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ai_training_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trained_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    finished_matches_count INTEGER NOT NULL DEFAULT 0,
+                    exact_scores_count INTEGER NOT NULL DEFAULT 0,
+                    markets_count INTEGER NOT NULL DEFAULT 0,
+                    brier_score REAL,
+                    log_loss REAL,
+                    summary_json TEXT NOT NULL
+                )
+                """
+            )
 
     def find_duplicate_source_match(
         self, match: Mapping[str, Any]
@@ -981,8 +1102,303 @@ class MatchHistoryRepository:
                 """,
                 (str(match.get("status", "UNKNOWN")), str(game_id)),
             )
+            if is_finished and score1 is not None and score2 is not None:
+                self._upsert_finished_archive_row(
+                    connection,
+                    game_id=str(game_id),
+                    sport_id=sport_id,
+                    sport_name=sport_name,
+                    source=source,
+                    league_name=league_name,
+                    team1=match.get("team1"),
+                    team2=match.get("team2"),
+                    start_ts=start_ts,
+                    half_time_score1=half_time_score1,
+                    half_time_score2=half_time_score2,
+                    final_score1=score1,
+                    final_score2=score2,
+                )
         if is_finished:
             self.settle_live_signal_snapshots(match)
+
+    @staticmethod
+    def _canonical_sport_id(
+        game_id: str,
+        sport_id: int | None,
+        sport_name: str | None,
+    ) -> tuple[int, str]:
+        sname = str(sport_name or "").strip().casefold()
+        if sport_id == 5 or game_id.startswith("espn_5_") or "tennis" in sname:
+            return 5, "Tennis"
+        if sport_id in (3, 4) or game_id.startswith("espn_4_") or "basket" in sname:
+            return 4, "Basketball"
+        return 1, "Football"
+
+    @classmethod
+    def _upsert_finished_archive_row(
+        cls,
+        connection: Any,
+        *,
+        game_id: str,
+        sport_id: int | None,
+        sport_name: str | None,
+        source: str | None,
+        league_name: str | None,
+        team1: Any,
+        team2: Any,
+        start_ts: int | None,
+        half_time_score1: int | None,
+        half_time_score2: int | None,
+        final_score1: int,
+        final_score2: int,
+    ) -> None:
+        sid, sname = cls._canonical_sport_id(game_id, sport_id, sport_name)
+        total = int(final_score1) + int(final_score2)
+        exact_score = f"{int(final_score1)}-{int(final_score2)}"
+        outcome_1x2 = (
+            "1" if final_score1 > final_score2 else ("2" if final_score2 > final_score1 else "X")
+        )
+        btts = int(final_score1 > 0 and final_score2 > 0)
+        over_15 = int(total >= 2)
+        over_25 = int(total >= 3)
+        over_35 = int(total >= 4)
+        goal_range_2_4 = int(2 <= total <= 4)
+        goal_range_3_5 = int(3 <= total <= 5)
+        connection.execute(
+            """
+            INSERT INTO finished_matches_archive (
+                game_id, sport_id, sport_name, source, league_name,
+                team1, team2, start_ts,
+                half_time_score1, half_time_score2,
+                final_score1, final_score2, total_goals,
+                exact_score, outcome_1x2, btts,
+                over_15, over_25, over_35,
+                goal_range_2_4, goal_range_3_5,
+                archived_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(game_id) DO UPDATE SET
+                sport_id = excluded.sport_id,
+                sport_name = COALESCE(excluded.sport_name, finished_matches_archive.sport_name),
+                source = COALESCE(excluded.source, finished_matches_archive.source),
+                league_name = COALESCE(excluded.league_name, finished_matches_archive.league_name),
+                team1 = COALESCE(excluded.team1, finished_matches_archive.team1),
+                team2 = COALESCE(excluded.team2, finished_matches_archive.team2),
+                start_ts = COALESCE(excluded.start_ts, finished_matches_archive.start_ts),
+                half_time_score1 = COALESCE(excluded.half_time_score1, finished_matches_archive.half_time_score1),
+                half_time_score2 = COALESCE(excluded.half_time_score2, finished_matches_archive.half_time_score2),
+                final_score1 = excluded.final_score1,
+                final_score2 = excluded.final_score2,
+                total_goals = excluded.total_goals,
+                exact_score = excluded.exact_score,
+                outcome_1x2 = excluded.outcome_1x2,
+                btts = excluded.btts,
+                over_15 = excluded.over_15,
+                over_25 = excluded.over_25,
+                over_35 = excluded.over_35,
+                goal_range_2_4 = excluded.goal_range_2_4,
+                goal_range_3_5 = excluded.goal_range_3_5
+            """,
+            (
+                str(game_id),
+                sid,
+                sname,
+                source,
+                league_name,
+                str(team1) if team1 is not None else None,
+                str(team2) if team2 is not None else None,
+                start_ts,
+                half_time_score1,
+                half_time_score2,
+                int(final_score1),
+                int(final_score2),
+                total,
+                exact_score,
+                outcome_1x2,
+                btts,
+                over_15,
+                over_25,
+                over_35,
+                goal_range_2_4,
+                goal_range_3_5,
+            ),
+        )
+
+    def archive_finished_matches(self) -> dict[str, Any]:
+        """Archive tous les matchs terminés en BDD et règle les tickets/scores exacts en attente."""
+        newly_finalized = 0
+        newly_archived = 0
+        settled_tickets = 0
+        settled_exact_scores = 0
+
+        with closing(self._connect(self.db_path, timeout=10)) as connection, connection:
+            mh_cols = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(matches_history)")
+            }
+            if not {"game_id", "status", "final_score1", "final_score2"}.issubset(mh_cols):
+                return {
+                    "total_archived": 0,
+                    "newly_archived": 0,
+                    "newly_finalized": 0,
+                    "settled_tickets": 0,
+                    "settled_exact_scores": 0,
+                    "by_sport": {"football": 0, "basketball": 0, "tennis": 0},
+                }
+
+            # 1. Compléter total_goals sur les matchs FINISHED ayant déjà un score final
+            if "total_goals" in mh_cols:
+                cur_fix = connection.execute(
+                    """
+                    UPDATE matches_history
+                    SET total_goals = final_score1 + final_score2
+                    WHERE UPPER(status) = 'FINISHED'
+                      AND final_score1 IS NOT NULL
+                      AND final_score2 IS NOT NULL
+                      AND total_goals IS NULL
+                    """
+                )
+                newly_finalized += max(0, int(cur_fix.rowcount or 0))
+
+            # 2. Clôturer proprement les anciens matchs LIVE expirés (> 4h) dont le score est présent
+            if {"current_score1", "current_score2", "updated_at"}.issubset(mh_cols):
+                cur_stale = connection.execute(
+                    """
+                    UPDATE matches_history
+                    SET status = 'FINISHED',
+                        final_score1 = COALESCE(final_score1, current_score1),
+                        final_score2 = COALESCE(final_score2, current_score2),
+                        total_goals = COALESCE(total_goals, COALESCE(final_score1, current_score1) + COALESCE(final_score2, current_score2))
+                    WHERE UPPER(status) = 'LIVE'
+                      AND updated_at < datetime('now', '-4 hours')
+                      AND current_score1 IS NOT NULL
+                      AND current_score2 IS NOT NULL
+                    """
+                )
+                newly_finalized += max(0, int(cur_stale.rowcount or 0))
+
+            # 3. Copier / synchroniser les matchs terminés dans finished_matches_archive
+            before_count = int(
+                connection.execute("SELECT COUNT(*) FROM finished_matches_archive").fetchone()[0]
+            )
+            opt_cols = (
+                "sport_id",
+                "sport_name",
+                "source",
+                "league_name",
+                "team1",
+                "team2",
+                "start_ts",
+                "half_time_score1",
+                "half_time_score2",
+            )
+            select_extra = ", ".join(
+                col if col in mh_cols else f"NULL AS {col}" for col in opt_cols
+            )
+            finished_rows = connection.execute(
+                f"""
+                SELECT game_id, final_score1, final_score2, {select_extra}
+                FROM matches_history
+                WHERE UPPER(status) = 'FINISHED'
+                  AND final_score1 IS NOT NULL
+                  AND final_score2 IS NOT NULL
+                """
+            ).fetchall()
+
+            for row in finished_rows:
+                gid = str(row[0])
+                s1 = _history_int(row[1])
+                s2 = _history_int(row[2])
+                if s1 is None or s2 is None:
+                    continue
+                self._upsert_finished_archive_row(
+                    connection,
+                    game_id=gid,
+                    sport_id=_history_int(row[3]),
+                    sport_name=row[4],
+                    source=row[5],
+                    league_name=row[6],
+                    team1=row[7],
+                    team2=row[8],
+                    start_ts=_history_int(row[9]),
+                    half_time_score1=_history_int(row[10]),
+                    half_time_score2=_history_int(row[11]),
+                    final_score1=s1,
+                    final_score2=s2,
+                )
+
+            after_count = int(
+                connection.execute("SELECT COUNT(*) FROM finished_matches_archive").fetchone()[0]
+            )
+            newly_archived = max(0, after_count - before_count)
+
+            by_sport_rows = connection.execute(
+                """
+                SELECT sport_id, COUNT(*)
+                FROM finished_matches_archive
+                GROUP BY sport_id
+                """
+            ).fetchall()
+            by_sport = {"football": 0, "basketball": 0, "tennis": 0}
+            for sid, cnt in by_sport_rows:
+                if sid == 1:
+                    by_sport["football"] = int(cnt)
+                elif sid == 4:
+                    by_sport["basketball"] = int(cnt)
+                elif sid == 5:
+                    by_sport["tennis"] = int(cnt)
+
+            # 4. Récupérer les matchs terminés qui ont encore des tickets/scores exacts PENDING
+            pending_matches = connection.execute(
+                """
+                SELECT DISTINCT a.game_id, a.team1, a.team2, a.league_name,
+                       a.final_score1, a.final_score2,
+                       a.half_time_score1, a.half_time_score2
+                FROM finished_matches_archive a
+                WHERE EXISTS (
+                    SELECT 1 FROM sent_predictions sp
+                    WHERE sp.game_id = a.game_id
+                      AND sp.delivery_status = 'SENT'
+                      AND sp.prediction_status = 'PENDING'
+                )
+                   OR EXISTS (
+                    SELECT 1 FROM exact_score_predictions esp
+                    WHERE esp.game_id = a.game_id
+                      AND esp.prediction_status = 'PENDING'
+                )
+                LIMIT 200
+                """
+            ).fetchall()
+
+        for row in pending_matches:
+            match_payload = {
+                "game_id": row[0],
+                "team1": row[1],
+                "team2": row[2],
+                "league_name": row[3],
+                "status": "FINISHED",
+                "score1": row[4],
+                "score2": row[5],
+                "half_time_score1": row[6],
+                "half_time_score2": row[7],
+            }
+            try:
+                settled_tickets += self.settle_sent_predictions(match_payload)
+            except Exception:
+                pass
+            try:
+                settled_exact_scores += self.settle_exact_score_predictions(match_payload)
+            except Exception:
+                pass
+
+        return {
+            "total_archived": after_count,
+            "newly_archived": newly_archived,
+            "newly_finalized": newly_finalized,
+            "settled_tickets": settled_tickets,
+            "settled_exact_scores": settled_exact_scores,
+            "by_sport": by_sport,
+        }
 
     def get_unsettled_matches(self, limit: int = 500) -> list[dict[str, Any]]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -994,7 +1410,14 @@ class MatchHistoryRepository:
                        current_score2, start_ts, sport_id, sport_name
                 FROM matches_history
                 WHERE UPPER(status) != 'FINISHED'
-                ORDER BY updated_at DESC, game_id DESC
+                ORDER BY EXISTS (
+                    SELECT 1
+                    FROM sent_predictions sp
+                    WHERE sp.game_id = matches_history.game_id
+                      AND sp.prediction_status = 'PENDING'
+                ) DESC,
+                updated_at DESC,
+                game_id DESC
                 LIMIT ?
                 """,
                 (limit,),
@@ -1013,6 +1436,174 @@ class MatchHistoryRepository:
             }
             for row in rows
         ]
+
+    def get_pending_prediction_matches(
+        self, limit: int = 600
+    ) -> list[dict[str, Any]]:
+        """Retourne les matchs ayant au moins un pronostic en attente (PENDING)."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("La limite des pronostics à régler doit être positive")
+        with closing(self._connect(self.db_path, timeout=5)) as connection:
+            rows = connection.execute(
+                """
+                SELECT mh.game_id, mh.team1, mh.team2, mh.status,
+                       COALESCE(mh.final_score1, mh.current_score1),
+                       COALESCE(mh.final_score2, mh.current_score2),
+                       mh.start_ts, mh.sport_id, mh.sport_name, mh.league_name
+                FROM matches_history mh
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM sent_predictions sp
+                    WHERE sp.game_id = mh.game_id
+                      AND sp.prediction_status = 'PENDING'
+                )
+                ORDER BY COALESCE(mh.start_ts, 0) DESC, mh.updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "game_id": row[0],
+                "team1": row[1],
+                "team2": row[2],
+                "status": row[3],
+                "score1": row[4],
+                "score2": row[5],
+                "start_ts": row[6],
+                "sport_id": row[7],
+                "sport_name": row[8],
+                "league_name": row[9],
+            }
+            for row in rows
+        ]
+
+    def apply_external_final_score(
+        self,
+        game_id: str,
+        score1: int,
+        score2: int,
+        *,
+        half_time_score1: int | None = None,
+        half_time_score2: int | None = None,
+        external_team1: str | None = None,
+        external_team2: str | None = None,
+        source: str = "external",
+    ) -> list[dict[str, Any]]:
+        """Enregistre un score final vérifié externement et règle tous les pronostics du match."""
+        normalized_game_id = str(game_id or "").strip()
+        if not normalized_game_id:
+            raise ValueError("game_id requis pour appliquer un score final")
+        if (
+            isinstance(score1, bool)
+            or isinstance(score2, bool)
+            or not isinstance(score1, int)
+            or not isinstance(score2, int)
+            or score1 < 0
+            or score2 < 0
+        ):
+            raise ValueError("Scores finaux invalides")
+
+        ht1 = (
+            half_time_score1
+            if not isinstance(half_time_score1, bool)
+            and isinstance(half_time_score1, int)
+            and half_time_score1 >= 0
+            else None
+        )
+        ht2 = (
+            half_time_score2
+            if not isinstance(half_time_score2, bool)
+            and isinstance(half_time_score2, int)
+            and half_time_score2 >= 0
+            else None
+        )
+        if ht1 is None or ht2 is None:
+            ht1 = None
+            ht2 = None
+
+        team1: str | None = None
+        team2: str | None = None
+        league_name: str | None = None
+        sport_id: int | None = None
+        sport_name: str | None = None
+
+        with closing(self._connect(self.db_path, timeout=5)) as connection, connection:
+            row = connection.execute(
+                """
+                SELECT team1, team2, league_name, sport_id, sport_name
+                FROM matches_history
+                WHERE game_id = ?
+                """,
+                (normalized_game_id,),
+            ).fetchone()
+            if row is not None:
+                team1, team2, league_name, sport_id, sport_name = row
+                if (
+                    external_team1
+                    and external_team2
+                    and team1
+                    and team2
+                ):
+                    from livescore_results import team_names_match
+
+                    if (
+                        not (
+                            team_names_match(str(team1), external_team1)
+                            and team_names_match(str(team2), external_team2)
+                        )
+                        and team_names_match(str(team1), external_team2)
+                        and team_names_match(str(team2), external_team1)
+                    ):
+                        score1, score2 = score2, score1
+                        ht1, ht2 = ht2, ht1
+                connection.execute(
+                    """
+                    UPDATE matches_history
+                    SET status = 'FINISHED',
+                        current_score1 = ?,
+                        current_score2 = ?,
+                        final_score1 = ?,
+                        final_score2 = ?,
+                        total_goals = ?,
+                        half_time_score1 = COALESCE(half_time_score1, ?),
+                        half_time_score2 = COALESCE(half_time_score2, ?),
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE game_id = ?
+                    """,
+                    (
+                        score1,
+                        score2,
+                        score1,
+                        score2,
+                        score1 + score2,
+                        ht1,
+                        ht2,
+                        normalized_game_id,
+                    ),
+                )
+
+        finished_match: dict[str, Any] = {
+            "game_id": normalized_game_id,
+            "status": "FINISHED",
+            "score1": score1,
+            "score2": score2,
+            "team1": team1,
+            "team2": team2,
+            "league_name": league_name,
+            "sport_id": sport_id,
+            "sport_name": sport_name,
+            "result_source": source,
+        }
+        if ht1 is not None and ht2 is not None:
+            finished_match["half_time_score1"] = ht1
+            finished_match["half_time_score2"] = ht2
+
+        settled = self.settle_sent_predictions_with_results(finished_match)
+        self.settle_exact_score_predictions(finished_match)
+        self.settle_half_time_exact_score_predictions(finished_match)
+        self.settle_live_signal_snapshots(finished_match)
+        return settled
 
     def get_pending_card_var_matches(
         self, limit: int = 100
@@ -2344,7 +2935,247 @@ class MatchHistoryRepository:
                 """,
                 ollama_updates,
             )
+        if settled_results:
+            try:
+                self.sync_settled_predictions_db()
+            except Exception as exc:
+                logger.debug("Synchronisation prediction_results_db différée : %s", exc)
         return settled_results
+
+    def sync_settled_predictions_db(self) -> dict[str, Any]:
+        """Règle les tickets en attente dont le score final existe en BDD puis archive tous les Validés/Perdus dans `prediction_results_db`."""
+        newly_settled = 0
+        with closing(self._connect(self.db_path, timeout=10)) as connection, connection:
+            mh_cols = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(matches_history)")
+            }
+            has_ht = {"half_time_score1", "half_time_score2"}.issubset(mh_cols)
+            has_sport = "sport_id" in mh_cols
+            has_sname = "sport_name" in mh_cols
+            has_league = "league_name" in mh_cols
+
+            # 1. Règlement automatique de tout ticket PENDING dont le match est déjà FINISHED (matches_history ou finished_matches_archive)
+            ht_sql = "mh.half_time_score1, mh.half_time_score2" if has_ht else "NULL, NULL"
+            pending_rows = connection.execute(
+                f"""
+                SELECT
+                    sp.id, sp.game_id, sp.market_key, sp.market_label,
+                    sp.group_id, sp.event_type, sp.threshold,
+                    COALESCE(mh.final_score1, fma.final_score1) AS s1,
+                    COALESCE(mh.final_score2, fma.final_score2) AS s2,
+                    {ht_sql}
+                FROM sent_predictions sp
+                LEFT JOIN matches_history mh ON sp.game_id = mh.game_id
+                LEFT JOIN finished_matches_archive fma ON sp.game_id = fma.game_id
+                WHERE sp.delivery_status = 'SENT'
+                  AND sp.prediction_status = 'PENDING'
+                  AND COALESCE(mh.final_score1, fma.final_score1) IS NOT NULL
+                  AND COALESCE(mh.final_score2, fma.final_score2) IS NOT NULL
+                  AND (UPPER(COALESCE(mh.status, '')) = 'FINISHED' OR fma.game_id IS NOT NULL)
+                """
+            ).fetchall()
+
+            pending_updates: list[tuple[str, int, int, int]] = []
+            for row in pending_rows:
+                pred_id, _gid, mkey, mlabel, grp, etype, thresh, s1, s2, ht1, ht2 = row
+                outcome = self._prediction_result(
+                    int(grp),
+                    int(etype),
+                    thresh,
+                    int(s1),
+                    int(s2),
+                    market_key=mkey,
+                    market_label=mlabel,
+                    half_time_score1=_history_int(ht1),
+                    half_time_score2=_history_int(ht2),
+                )
+                if outcome in ("WON", "LOST", "VOID"):
+                    pending_updates.append((outcome, int(s1), int(s2), int(pred_id)))
+            if pending_updates:
+                connection.executemany(
+                    """
+                    UPDATE sent_predictions
+                    SET prediction_status = ?, final_score1 = ?, final_score2 = ?,
+                        settled_at = COALESCE(settled_at, CURRENT_TIMESTAMP)
+                    WHERE id = ? AND prediction_status = 'PENDING'
+                    """,
+                    pending_updates,
+                )
+                newly_settled = len(pending_updates)
+
+            # 2. Copie / mise à jour de TOUS les pronostics réglés (WON / LOST / VOID) dans prediction_results_db
+            sport_sql = "COALESCE(mh.sport_id, fma.sport_id, 1)" if has_sport else "COALESCE(fma.sport_id, 1)"
+            sname_sql = "COALESCE(mh.sport_name, fma.sport_name, 'Football')" if has_sname else "COALESCE(fma.sport_name, 'Football')"
+            league_sql = "COALESCE(mh.league_name, fma.league_name, '')" if has_league else "COALESCE(fma.league_name, '')"
+
+            settled_rows = connection.execute(
+                f"""
+                SELECT
+                    sp.id, sp.game_id, {sport_sql}, {sname_sql}, {league_sql},
+                    COALESCE(mh.team1, fma.team1, ''), COALESCE(mh.team2, fma.team2, ''),
+                    sp.phase, sp.market_key, sp.market_label, sp.odds, sp.confidence_pct,
+                    sp.prediction_status,
+                    COALESCE(sp.final_score1, mh.final_score1, fma.final_score1),
+                    COALESCE(sp.final_score2, mh.final_score2, fma.final_score2),
+                    sp.sent_at, COALESCE(sp.settled_at, CURRENT_TIMESTAMP)
+                FROM sent_predictions sp
+                LEFT JOIN matches_history mh ON sp.game_id = mh.game_id
+                LEFT JOIN finished_matches_archive fma ON sp.game_id = fma.game_id
+                WHERE sp.delivery_status = 'SENT'
+                  AND sp.prediction_status IN ('WON', 'LOST', 'VOID')
+                  AND COALESCE(sp.market_key, '') NOT LIKE 'total:11273:%'
+                  AND COALESCE(sp.market_key, '') NOT LIKE 'total:11274:%'
+                """
+            ).fetchall()
+
+            upsert_params: list[tuple[Any, ...]] = []
+            for r in settled_rows:
+                raw_status = str(r[12]).upper()
+                odds_val = float(r[10] or 0.0)
+                if raw_status == "WON":
+                    res_label = "VALIDÉ"
+                    profit = round(max(0.0, odds_val - 1.0), 4)
+                elif raw_status == "LOST":
+                    res_label = "PERDU"
+                    profit = -1.0
+                else:
+                    res_label = "ANNULÉ"
+                    profit = 0.0
+                upsert_params.append(
+                    (
+                        int(r[0]),
+                        str(r[1]),
+                        int(r[2] or 1),
+                        str(r[3] or "Football"),
+                        str(r[4] or ""),
+                        str(r[5] or ""),
+                        str(r[6] or ""),
+                        str(r[7] or "PRE-MATCH"),
+                        str(r[8] or ""),
+                        str(r[9] or ""),
+                        odds_val,
+                        float(r[11] or 0.0),
+                        raw_status,
+                        res_label,
+                        _history_int(r[13]),
+                        _history_int(r[14]),
+                        profit,
+                        r[15],
+                        r[16],
+                    )
+                )
+
+            if upsert_params:
+                connection.executemany(
+                    """
+                    INSERT INTO prediction_results_db (
+                        prediction_id, game_id, sport_id, sport_name, league_name,
+                        team1, team2, phase, market_key, market_label, odds,
+                        confidence_pct, raw_status, result_label,
+                        final_score1, final_score2, unit_profit, sent_at, settled_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(prediction_id) DO UPDATE SET
+                        sport_id = excluded.sport_id,
+                        sport_name = excluded.sport_name,
+                        league_name = COALESCE(NULLIF(excluded.league_name, ''), prediction_results_db.league_name),
+                        team1 = COALESCE(NULLIF(excluded.team1, ''), prediction_results_db.team1),
+                        team2 = COALESCE(NULLIF(excluded.team2, ''), prediction_results_db.team2),
+                        raw_status = excluded.raw_status,
+                        result_label = excluded.result_label,
+                        final_score1 = COALESCE(excluded.final_score1, prediction_results_db.final_score1),
+                        final_score2 = COALESCE(excluded.final_score2, prediction_results_db.final_score2),
+                        unit_profit = excluded.unit_profit,
+                        settled_at = excluded.settled_at
+                    """,
+                    upsert_params,
+                )
+
+            counts = connection.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    SUM(CASE WHEN raw_status = 'WON' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN raw_status = 'LOST' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN raw_status = 'VOID' THEN 1 ELSE 0 END),
+                    ROUND(COALESCE(SUM(unit_profit), 0.0), 2)
+                FROM prediction_results_db
+                """
+            ).fetchone()
+
+        total_db = int(counts[0] or 0) if counts else 0
+        won_db = int(counts[1] or 0) if counts else 0
+        lost_db = int(counts[2] or 0) if counts else 0
+        void_db = int(counts[3] or 0) if counts else 0
+        net_profit = float(counts[4] or 0.0) if counts else 0.0
+        decided = won_db + lost_db
+        return {
+            "db_table": "prediction_results_db",
+            "newly_settled": newly_settled,
+            "total_saved": total_db,
+            "won": won_db,
+            "lost": lost_db,
+            "void": void_db,
+            "winrate_pct": round((won_db / decided) * 100.0, 1) if decided else 0.0,
+            "net_profit": net_profit,
+            "roi_pct": round((net_profit / decided) * 100.0, 1) if decided else 0.0,
+        }
+
+    def manual_settle_prediction(
+        self,
+        prediction_id: int,
+        outcome: str,
+        *,
+        score1: int | None = None,
+        score2: int | None = None,
+    ) -> dict[str, Any]:
+        """Marque un pronostic en VALIDÉ (WON), PERDU (LOST) ou ANNULÉ (VOID) et l'enregistre en BDD."""
+        norm = str(outcome or "").strip().upper()
+        alias_map = {
+            "VALIDE": "WON",
+            "VALIDÉ": "WON",
+            "GAGNE": "WON",
+            "GAGNÉ": "WON",
+            "WON": "WON",
+            "PERDU": "LOST",
+            "LOST": "LOST",
+            "ANNULE": "VOID",
+            "ANNULÉ": "VOID",
+            "VOID": "VOID",
+        }
+        raw_status = alias_map.get(norm)
+        if raw_status is None:
+            raise ValueError("Statut invalide : utilisez WON (VALIDÉ), LOST (PERDU) ou VOID.")
+        s1 = _history_int(score1)
+        s2 = _history_int(score2)
+        with closing(self._connect(self.db_path, timeout=8)) as connection, connection:
+            cur = connection.execute(
+                """
+                UPDATE sent_predictions
+                SET prediction_status = ?,
+                    final_score1 = COALESCE(?, final_score1),
+                    final_score2 = COALESCE(?, final_score2),
+                    settled_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (raw_status, s1, s2, int(prediction_id)),
+            )
+            if cur.rowcount < 1:
+                raise LookupError(f"Pronostic #{prediction_id} introuvable dans sent_predictions.")
+        summary = self.sync_settled_predictions_db()
+        with closing(self._connect(self.db_path, timeout=8)) as connection, connection:
+            connection.execute(
+                "UPDATE prediction_results_db SET settlement_source = 'MANUAL' WHERE prediction_id = ?",
+                (int(prediction_id),),
+            )
+        return {
+            "ok": True,
+            "prediction_id": int(prediction_id),
+            "raw_status": raw_status,
+            "result_label": "VALIDÉ" if raw_status == "WON" else ("PERDU" if raw_status == "LOST" else "ANNULÉ"),
+            "summary": summary,
+        }
 
     @staticmethod
     def _prediction_result(
@@ -2390,6 +3221,25 @@ class MatchHistoryRepository:
             in_range = low <= total <= high
             won = in_range if parts[3] == "yes" else not in_range
             return "WON" if won else "LOST"
+        if normalized_key.startswith("btts-total:"):
+            parts = normalized_key.split(":")
+            if (
+                len(parts) != 4
+                or parts[1] not in {"yes", "no"}
+                or parts[2] not in {"over", "under"}
+            ):
+                return "VOID"
+            try:
+                line = float(parts[3])
+            except ValueError:
+                return "VOID"
+            total = score1 + score2
+            if total == line:
+                return "VOID"
+            both_scored = score1 > 0 and score2 > 0
+            btts_ok = both_scored if parts[1] == "yes" else not both_scored
+            total_ok = total > line if parts[2] == "over" else total < line
+            return "WON" if (btts_ok and total_ok) else "LOST"
         if normalized_key.startswith("yellow-cards:"):
             if not isinstance(yellow_cards, Mapping):
                 return None

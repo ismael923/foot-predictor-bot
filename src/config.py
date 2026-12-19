@@ -121,11 +121,12 @@ BASKETBALL_FEED_URL: str = get(
     "https://1xbet.mobi/service-api/main-line-feed/v3/games1x2"
     "?cfView=3&count=40&fcountry=165&gr=448&grMode=4&lng=fr&ref=165&sportId=3",
 )
-TENNIS_FEED_URL: str = get(
-    "TENNIS_FEED_URL",
+ICE_HOCKEY_FEED_URL: str = get(
+    "ICE_HOCKEY_FEED_URL",
     "https://1xbet.mobi/service-api/main-line-feed/v3/games1x2"
-    "?cfView=3&count=40&fcountry=165&gr=448&grMode=4&lng=fr&ref=165&sportId=4",
+    "?cfView=3&count=40&fcountry=165&gr=448&grMode=4&lng=fr&ref=165&sportId=2",
 )
+TENNIS_FEED_URL: str = get("TENNIS_FEED_URL", ICE_HOCKEY_FEED_URL)
 GAME_EVENTS_PATH: str = get(
     "GAME_EVENTS_PATH",
     "/service-api/main-live-feed/v3/gameEvents",
@@ -142,7 +143,7 @@ FEED_MARKET_TYPE: str = get("FEED_MARKET_TYPE", "1")
 # =====================================================================
 # Seuils et paramètres métier
 # =====================================================================
-POLL_INTERVAL_SEC: float = get("POLL_INTERVAL_SEC", 5.0, cast=float)
+POLL_INTERVAL_SEC: float = max(get("POLL_INTERVAL_SEC", 45.0, cast=float), 25.0)
 SIGNAL_DROP_PCT: float = get("SIGNAL_DROP_PCT", 10.0, cast=float)
 SIGNAL_WINDOW_SEC: int = get("SIGNAL_WINDOW_SEC", 25, cast=int)
 MIN_VALUE: float = get("MIN_VALUE", 1.02, cast=float)
@@ -150,10 +151,10 @@ MIN_LIVE_CALIBRATION_SAMPLES: int = get("MIN_LIVE_CALIBRATION_SAMPLES", 40, cast
 MIN_MARKET_HISTORY: int = get("MIN_MARKET_HISTORY", 12, cast=int)
 MIN_PROVEN_BETS: int = get("MIN_PROVEN_BETS", 12, cast=int)
 MIN_PROVEN_ROI_PCT: float = get("MIN_PROVEN_ROI_PCT", 0.0, cast=float)
-MIN_CONFIDENCE: float = max(get("MIN_CONFIDENCE", 0.35, cast=float), 0.35)
-MIN_ODDS: float = get("MIN_ODDS", 1.35, cast=float)
-MAX_ODDS: float = get("MAX_ODDS", 4.50, cast=float)
-MIN_HISTORICAL_WIN_RATE: float = get("MIN_HISTORICAL_WIN_RATE", 0.50, cast=float)
+MIN_CONFIDENCE: float = max(get("MIN_CONFIDENCE", 0.62, cast=float), 0.58)
+MIN_ODDS: float = get("MIN_ODDS", 1.28, cast=float)
+MAX_ODDS: float = get("MAX_ODDS", 3.85, cast=float)
+MIN_HISTORICAL_WIN_RATE: float = max(get("MIN_HISTORICAL_WIN_RATE", 0.58, cast=float), 0.55)
 VIRTUAL_MODE: str = get("VIRTUAL_MODE", "REAL")
 BOOKMAKER_MARGIN: float = get("BOOKMAKER_MARGIN", 0.095, cast=float)
 DE_VIG_METHOD: str = get("DE_VIG_METHOD", "multiplicative")

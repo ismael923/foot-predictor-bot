@@ -1,4 +1,4 @@
-"""Collecteur HTTP pour le football, le basketball et le tennis réels (1xBet)."""
+"""Collecteur HTTP pour le football, le basketball et le hockey sur glace réels (1xBet)."""
 
 from __future__ import annotations
 
@@ -37,18 +37,24 @@ STATISTICS_CACHE_TTL_SEC = 900
 STATISTICS_FAILURE_CACHE_TTL_SEC = 300
 GAME_INFO_CACHE_TTL_SEC = 900
 GAME_INFO_FAILURE_CACHE_TTL_SEC = 60
-MAX_STATISTICS_FETCHES_PER_CYCLE = 3
-MAX_PENDING_RESULT_CHECKS_PER_CYCLE = 3
-PENDING_RESULT_CHECK_INTERVAL_SEC = 60
-MAX_LIVE_SCORE_CHECKS_PER_CYCLE = 20
-LIVE_SCORE_CHECK_INTERVAL_SEC = 10
+MAX_STATISTICS_FETCHES_PER_CYCLE = 6
+MAX_DETAIL_FETCHES_PER_CYCLE = max(1, int(os.getenv("XBET_MAX_DETAILS_PER_CYCLE", "18")))
+MATCH_DETAIL_PREMATCH_CACHE_TTL_SEC = 300.0
+MATCH_DETAIL_LIVE_CACHE_TTL_SEC = 45.0
+MATCH_DETAIL_FAILURE_CACHE_TTL_SEC = 180.0
+XBET_MIN_REQUEST_INTERVAL_SEC = max(0.8, float(os.getenv("XBET_MIN_INTERVAL_SEC", "1.35")))
+XBET_WAF_COOLDOWN_SEC = max(120.0, float(os.getenv("XBET_WAF_COOLDOWN_SEC", "300.0")))
+MAX_PENDING_RESULT_CHECKS_PER_CYCLE = 6
+PENDING_RESULT_CHECK_INTERVAL_SEC = 180
+MAX_LIVE_SCORE_CHECKS_PER_CYCLE = 12
+LIVE_SCORE_CHECK_INTERVAL_SEC = 45
 LIVE_SCORE_LOOKBACK_SEC = 6 * 60 * 60
 LIVESCORE_PENDING_LOOKBACK_SEC = 14 * 24 * 60 * 60
 LIVESCORE_PENDING_CHECK_INTERVAL_SEC = 5 * 60
 MAX_LIVESCORE_PENDING_DATES_PER_CYCLE = 7
-MIN_XBET_MARKET_GROUPS = 2
-MIN_XBET_MARKET_QUOTES = 6
-MIN_XBET_1X2_OUTCOMES = 3
+MIN_XBET_MARKET_GROUPS = 1
+MIN_XBET_MARKET_QUOTES = 3
+MIN_XBET_1X2_OUTCOMES = 2
 FOOTBALL_CHAMPIONSHIPS = {
     "118587": "Ligue des champions de l'UEFA",
     "88637": "Premier League",
@@ -60,21 +66,24 @@ FOOTBALL_CHAMPIONSHIPS = {
 DEFAULT_LEAGUE_IDS: frozenset[str] | None = None
 _XBET_MIRROR_HOSTS: tuple[str, ...] = ("1xbet.mobi", "1xbet.com", "1xbet.sn")
 
-# IDs 1xBet : 1=Football, 3=Basketball, 4=Tennis; 5 reste accepté en ancien format.
-SUPPORTED_SPORT_IDS: frozenset[str] = frozenset({"1", "3", "4", "5"})
+# IDs 1xBet : 1=Football, 2=Hockey sur glace, 3=Basketball (canonique 4).
+# Le Tennis (id 1xBet 4 / canonique 5) est remplacé par le Hockey sur glace (id 2).
+SUPPORTED_SPORT_IDS: frozenset[str] = frozenset({"1", "2", "3", "4"})
 ALLOWED_SPORT_IDS: frozenset[str] = frozenset(
-    os.getenv("ALLOWED_SPORT_IDS", "1,3,4,5").split(",")
-)
+    sid.strip()
+    for sid in os.getenv("ALLOWED_SPORT_IDS", "1,2,3").split(",")
+    if sid.strip() in {"1", "2", "3"}
+) or frozenset({"1", "2", "3"})
 
 SIMULATION_MARKERS = re.compile(
     r"\b(?:virtual|simulation|simulated|simulator|cyber|esoccer|e[\s-]?soccer|"
-    r"efootball|e[\s-]?football|ebasketball|e[\s-]?basketball|etennis|e[\s-]?tennis)\b",
+    r"efootball|e[\s-]?football|ebasketball|e[\s-]?basketball|ehockey|e[\s-]?hockey|etennis|e[\s-]?tennis)\b",
     re.IGNORECASE,
 )
 
 
-_SUBGAME_CACHE_TTL_SEC = 120.0
-_MAX_SUBGAME_FETCHES_PER_CYCLE = 3
+_SUBGAME_CACHE_TTL_SEC = 300.0
+_MAX_SUBGAME_FETCHES_PER_CYCLE = 6
 _FIRST_HALF_SUBGAME_PATTERN = re.compile(
     r"\b(?:1[eè]re?\s*mi[-\s]*temps|1st\s*half|first\s*half|1\s*half)\b",
     re.IGNORECASE,
@@ -173,13 +182,15 @@ def _canonical_sport_id(sport: Any) -> int | None:
         for key in ("name", "nameEng", "fullName", "fullNameEng")
     ).casefold()
     if "tennis" in name:
-        return 5
+        return None
+    if "hockey" in name or "glace" in name or "nhl" in name or "khl" in name:
+        return 2
     if "basket" in name:
         return 4
     if "football" in name or "soccer" in name:
         return 1
     sport_id = str(sport.get("id") or "")
-    return {"1": 1, "3": 4, "4": 5, "5": 5}.get(sport_id)
+    return {"1": 1, "2": 2, "3": 4}.get(sport_id)
 
 
 class RealFootballCollector:
@@ -213,6 +224,17 @@ class RealFootballCollector:
         self._feed_url = urlunsplit(
             (parsed.scheme, parsed.netloc, parsed.path, clean_query, "")
         )
+        if "main-line-feed" in self._feed_url:
+            self._live_feed_url: str | None = self._feed_url.replace(
+                "main-line-feed", "main-live-feed", 1
+            )
+        elif "main-live-feed" in self._feed_url:
+            self._live_feed_url = self._feed_url
+            self._feed_url = self._feed_url.replace(
+                "main-live-feed", "main-line-feed", 1
+            )
+        else:
+            self._live_feed_url = None
         self._base_url = f"{parsed.scheme}://{parsed.netloc}"
         self._preferred_host: str | None = None
         self._feed_params = {
@@ -225,7 +247,7 @@ class RealFootballCollector:
         self._expected_sport_id = (
             str(expected_sport_id) if expected_sport_id is not None else None
         )
-        self._football_features_enabled = self._expected_sport_id == "1"
+        self._football_features_enabled = self._expected_sport_id in (None, "1")
         self._league_ids = configured_league_ids()
         self._session = (
             curl_requests.Session(impersonate="chrome131")
@@ -278,13 +300,21 @@ class RealFootballCollector:
         self._statistics_cache: dict[
             str, tuple[float, dict[str, Any] | None]
         ] = {}
+        self._match_detail_cache: dict[
+            str, tuple[float, Mapping[str, Any] | None]
+        ] = {}
         self._game_info_cache: dict[
             str, tuple[float, dict[str, Any] | None]
         ] = {}
         self._subgame_cache: dict[
             str, tuple[float, list[Mapping[str, Any]] | None]
         ] = {}
+        self._last_xbet_request_at = 0.0
+        self._xbet_waf_blocked_until = 0.0
+        self._detail_fetches_this_cycle = 0
         self._statistics_fetches_this_cycle = 0
+        self._statistics_consecutive_failures = 0
+        self._statistics_circuit_open_until = 0.0
         self._subgame_fetches_this_cycle = 0
         self._pending_result_last_checked: dict[str, float] = {}
         self._card_var_last_checked: dict[str, float] = {}
@@ -295,7 +325,7 @@ class RealFootballCollector:
             FootballContextProvider() if self._football_features_enabled else None
         )
         self._context_enricher = None
-        if self._expected_sport_id in ("1", "3", "4", "5"):
+        if self._expected_sport_id in (None, "1", "2", "3", "4"):
             from context_enricher import MultiSportContextEnricher
 
             self._context_enricher = MultiSportContextEnricher()
@@ -318,121 +348,87 @@ class RealFootballCollector:
                 ordered_hosts.append(mirror)
         return [self._rewrite_mirror_url(url, h) for h in ordered_hosts]
 
+    def _pace_xbet_request(self, url: str) -> bool:
+        """Respecte une cadence douce (anti-ban 1xBet/Melbet) et coupe immédiatement si WAF actif."""
+        host = urlsplit(url).netloc.lower()
+        if host not in _XBET_MIRROR_HOSTS and "1xbet" not in host:
+            return True
+        now = time.monotonic()
+        if now < self._xbet_waf_blocked_until:
+            return False
+        wait_needed = (self._last_xbet_request_at + XBET_MIN_REQUEST_INTERVAL_SEC) - now
+        if wait_needed > 0:
+            time.sleep(wait_needed)
+        self._last_xbet_request_at = time.monotonic()
+        return True
+
     def _request_with_retry(self, url: str, **kwargs: Any):
-        """Effectue une requete HTTP avec retries limites, miroirs 1xBet et trace."""
-        retry_statuses = frozenset({429, 500, 502, 503, 504})
-        fallback_statuses = frozenset(
-            {400, 401, 403, 405, 406, 429, 500, 502, 503, 504}
-        )
+        """Effectue une requête HTTP douce (anti-ban WAF : 0 rafale, pause auto si 403/429)."""
+        if not self._pace_xbet_request(url):
+            remaining = int(max(1.0, self._xbet_waf_blocked_until - time.monotonic()))
+            raise requests.HTTPError(
+                f"Pause anti-ban 1xBet active ({remaining}s restantes) pour protéger votre IP."
+            )
+
+        waf_statuses = frozenset({403, 429})
         candidate_urls = self._candidate_request_urls(url)
         request_kwargs = dict(kwargs)
         request_headers = dict(request_kwargs.pop("headers", {}) or {})
-        base_timeout = request_kwargs.get("timeout", 12)
+        base_timeout = request_kwargs.get("timeout", 10)
         request_errors = (requests.RequestException,)
         if curl_requests is not None:
             request_errors += (curl_requests.RequestsError,)
 
-        for attempt in range(3):
-            headers = {**request_headers, "X-Request-ID": str(uuid.uuid4())}
-            last_response = None
-            last_error: Exception | None = None
-            retryable_response = False
+        last_response = None
+        last_error: Exception | None = None
+        # Au maximum 1 seul miroir actif + 1 secours uniquement si erreur réseau pure (jamais en rafale sur 403/429)
+        for index, target_url in enumerate(candidate_urls[:2]):
+            if index > 0 and not self._pace_xbet_request(target_url):
+                break
+            target_kwargs = dict(request_kwargs)
+            target_kwargs["timeout"] = min(float(base_timeout), 10.0) if isinstance(base_timeout, (int, float)) else 10.0
+            try:
+                response = self._session.get(
+                    target_url,
+                    headers=request_headers,
+                    **target_kwargs,
+                )
+            except request_errors as exc:
+                last_error = exc
+                continue
 
-            for index, target_url in enumerate(candidate_urls):
-                target_kwargs = dict(request_kwargs)
-                if index:
-                    try:
-                        target_kwargs["timeout"] = min(float(base_timeout), 8.0)
-                    except (TypeError, ValueError):
-                        target_kwargs["timeout"] = 8.0
+            raw_status = getattr(response, "status_code", 0)
+            try:
+                status = int(raw_status)
+            except (TypeError, ValueError, OverflowError):
                 status = 0
-                try:
-                    response = self._session.get(
-                        target_url,
-                        headers=headers,
-                        **target_kwargs,
-                    )
-                except request_errors as exc:
-                    last_error = exc
-                    response = None
 
-                if response is not None:
-                    raw_status = getattr(response, "status_code", 0)
-                    try:
-                        status = int(raw_status)
-                    except (TypeError, ValueError, OverflowError):
-                        status = 0
-                    if 200 <= status < 400:
-                        host = urlsplit(target_url).netloc.lower()
-                        if host in _XBET_MIRROR_HOSTS:
-                            self._preferred_host = host
-                        return response
-                    last_response = response
-                    if status in retry_statuses:
-                        retryable_response = True
-                    elif status not in fallback_statuses:
-                        return response
+            if 200 <= status < 400:
+                host = urlsplit(target_url).netloc.lower()
+                if host in _XBET_MIRROR_HOSTS:
+                    self._preferred_host = host
+                return response
 
-                if index == 0 and (
-                    response is None or status in fallback_statuses
-                ):
-                    try:
-                        fallback_response = self._fallback_session.get(
-                            target_url,
-                            headers=headers,
-                            **target_kwargs,
-                        )
-                    except request_errors as exc:
-                        last_error = exc
-                    else:
-                        try:
-                            fallback_status = int(
-                                getattr(fallback_response, "status_code", 0)
-                                or 0
-                            )
-                        except (TypeError, ValueError, OverflowError):
-                            fallback_status = 0
-                        if 200 <= fallback_status < 400:
-                            host = urlsplit(target_url).netloc.lower()
-                            if host in _XBET_MIRROR_HOSTS:
-                                self._preferred_host = host
-                            return fallback_response
-                        last_response = fallback_response
-                        if fallback_status in retry_statuses:
-                            retryable_response = True
+            if status in waf_statuses:
+                self._xbet_waf_blocked_until = time.monotonic() + XBET_WAF_COOLDOWN_SEC
+                logger.warning(
+                    "Protection anti-ban activée : 1xBet a répondu HTTP %d -> pause automatique %.0fs "
+                    "(pour éviter tout blocage de 1xBet/Melbet dans votre navigateur).",
+                    status,
+                    XBET_WAF_COOLDOWN_SEC,
+                )
+                return response
 
-            if not retryable_response and last_response is not None:
-                return last_response
-            if attempt == 2:
-                if last_response is not None:
-                    return last_response
-                if last_error is not None:
-                    raise last_error
-                raise RuntimeError("Nombre maximal de tentatives HTTP atteint")
+            # 400 / 404 / autre erreur applicative : inutile de bombarder d'autres miroirs
+            last_response = response
+            if status < 500:
+                return response
 
-            retry_after = None
-            if last_response is not None:
-                raw_retry_after = (
-                    getattr(last_response, "headers", {}) or {}
-                ).get("Retry-After")
-                if raw_retry_after is not None:
-                    try:
-                        retry_after = float(raw_retry_after)
-                    except (TypeError, ValueError):
-                        retry_after = None
-            delay = (
-                min(max(retry_after, 0.25), 30.0)
-                if retry_after is not None
-                else min(0.25 * (2**attempt), 4.0)
-            )
-            logger.warning(
-                "Flux 1xBet temporairement indisponible; nouvelle tentative "
-                "%d/3 dans %.2f s",
-                attempt + 2,
-                delay,
-            )
-            time.sleep(delay)
-        raise RuntimeError("Nombre maximal de tentatives HTTP atteint")
+        if last_response is not None:
+            return last_response
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Flux 1xBet temporairement indisponible")
 
     def _is_target_match(self, match: Mapping[str, Any]) -> bool:
         sport = match.get("sport")
@@ -440,12 +436,17 @@ class RealFootballCollector:
             return False
         sport_id = str(sport.get("id", ""))
         canonical_id = _canonical_sport_id(sport)
+        if canonical_id is None:
+            return False
         if self._expected_sport_id is not None and sport_id != self._expected_sport_id:
             return False
+        allowed_canonical = {
+            {"1": 1, "2": 2, "3": 4}.get(sid, -1) for sid in ALLOWED_SPORT_IDS
+        }
         if (
             self._expected_sport_id is None
             and sport_id not in ALLOWED_SPORT_IDS
-            and (canonical_id is None or str(canonical_id) not in ALLOWED_SPORT_IDS)
+            and canonical_id not in allowed_canonical
         ):
             return False
         league = match.get("liga")
@@ -469,8 +470,118 @@ class RealFootballCollector:
         )
         return not any(SIMULATION_MARKERS.search(label) for label in labels)
 
+    @staticmethod
+    def _merge_feed_event_groups(match: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+        """Fusionne eventGroups et centralBlockEventGroups déjà présents dans le flux 1xBet (0 requête en plus)."""
+        merged: list[Mapping[str, Any]] = []
+        seen_group_ids: set[int] = set()
+        for key in ("eventGroups", "centralBlockEventGroups"):
+            raw = match.get(key)
+            if not isinstance(raw, list):
+                continue
+            for grp in raw:
+                if not isinstance(grp, Mapping):
+                    continue
+                gid = grp.get("groupId")
+                try:
+                    gid_int = int(gid) if gid is not None and not isinstance(gid, bool) else None
+                except (TypeError, ValueError):
+                    gid_int = None
+                if gid_int is not None and gid_int in seen_group_ids:
+                    continue
+                if gid_int is not None:
+                    seen_group_ids.add(gid_int)
+                merged.append(grp)
+        return merged
+
+    @staticmethod
+    def _extract_xbet_intelligence(match: Mapping[str, Any]) -> dict[str, Any]:
+        """Extrait toute la télémétrie gratuite fournie par l'API 1xBet v3 (tabloStats, périodes, liquidité, ligue Top)."""
+        liga = match.get("liga") if isinstance(match.get("liga"), Mapping) else {}
+        stat_info = match.get("statisticInfo") if isinstance(match.get("statisticInfo"), Mapping) else {}
+        scores = match.get("scores") if isinstance(match.get("scores"), Mapping) else {}
+
+        try:
+            events_count = int(match.get("eventsCount") or 0)
+        except (TypeError, ValueError):
+            events_count = 0
+        try:
+            sub_games_count = int(match.get("subGamesCount") or 0)
+        except (TypeError, ValueError):
+            sub_games_count = 0
+
+        period_scores: list[dict[str, Any]] = []
+        raw_periods = scores.get("periodScores")
+        if isinstance(raw_periods, list):
+            for p in raw_periods:
+                if not isinstance(p, Mapping):
+                    continue
+                period_scores.append(
+                    {
+                        "period": p.get("period"),
+                        "name": str(p.get("periodNameFull") or p.get("periodName") or "").strip(),
+                        "s1": p.get("scoreOpp1"),
+                        "s2": p.get("scoreOpp2"),
+                    }
+                )
+
+        tablo_stats: dict[str, dict[str, Any]] = {}
+        tablo_lines: list[str] = []
+        raw_tablo = scores.get("tabloStats")
+        if isinstance(raw_tablo, Mapping):
+            # Priorité à la clé '0' (match entier), sinon toutes les périodes disponibles
+            buckets = [raw_tablo["0"]] if isinstance(raw_tablo.get("0"), list) else list(raw_tablo.values())
+            for bucket in buckets:
+                if not isinstance(bucket, list):
+                    continue
+                for entry in bucket:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    label = str(entry.get("name") or "").strip()
+                    s1 = str(entry.get("s1") if entry.get("s1") is not None else "").strip()
+                    s2 = str(entry.get("s2") if entry.get("s2") is not None else "").strip()
+                    if not label or (not s1 and not s2):
+                        continue
+                    if label not in tablo_stats:
+                        tablo_stats[label] = {"id": entry.get("id"), "s1": s1, "s2": s2}
+                        tablo_lines.append(f"{label} : {s1} - {s2}")
+
+        return {
+            "is_top_league": bool(liga.get("isTop")),
+            "country_name": str(liga.get("countryName") or "").strip(),
+            "league_id": liga.get("id"),
+            "events_count": events_count,
+            "sub_games_count": sub_games_count,
+            "has_lineups": bool(stat_info.get("hasLineUps")),
+            "has_head_to_head": bool(match.get("hasHeadToHead")),
+            "has_rating_tables": bool(stat_info.get("hasStatRatingTables")),
+            "has_stadium_info": bool(stat_info.get("hasStadiumInfo")),
+            "current_period_name": str(scores.get("currentPeriodName") or "").strip(),
+            "period_scores_str": str(scores.get("periodScoresStr") or "").strip(),
+            "status_line": str(scores.get("statusLineStr") or "").strip(),
+            "period_scores": period_scores,
+            "tablo_stats": tablo_stats,
+            "tablo_summary_lines": tablo_lines[:8],
+        }
+
     def _normalize_match(self, match: Mapping[str, Any]) -> dict[str, Any]:
         normalized = dict(match)
+        merged_groups = self._merge_feed_event_groups(normalized)
+        if merged_groups:
+            normalized["eventGroups"] = merged_groups
+        xbet_intel = self._extract_xbet_intelligence(normalized)
+        normalized["xbet_intelligence"] = xbet_intel
+        if xbet_intel.get("tablo_stats") or xbet_intel.get("period_scores"):
+            existing_stats = normalized.get("match_statistics")
+            stats_dict = dict(existing_stats) if isinstance(existing_stats, Mapping) else {}
+            if xbet_intel.get("tablo_stats"):
+                stats_dict["live_tablo"] = xbet_intel["tablo_stats"]
+                stats_dict["live_tablo_lines"] = xbet_intel["tablo_summary_lines"]
+            if xbet_intel.get("period_scores"):
+                stats_dict["period_scores"] = xbet_intel["period_scores"]
+                stats_dict["period_scores_str"] = xbet_intel["period_scores_str"]
+            stats_dict.setdefault("source", "1xBet Live Tablo")
+            normalized["match_statistics"] = stats_dict
         sport = normalized.get("sport")
         if isinstance(sport, Mapping):
             source_sport_id = sport.get("id")
@@ -481,8 +592,8 @@ class RealFootballCollector:
                 normalized["sport_id"] = canonical_sport_id
                 normalized["sport_name"] = {
                     1: "Football",
+                    2: "Hockey sur glace",
                     4: "Basketball",
-                    5: "Tennis",
                 }[canonical_sport_id]
             else:
                 normalized.setdefault("sport_id", source_sport_id)
@@ -566,16 +677,22 @@ class RealFootballCollector:
             "extra time",
             "penalty shootout",
         )
-        live = any(
-            source.get("nonStarted") is False
-            or source.get("timeRun") is True
-            or source.get("isLive") is True
-            or source.get("inProgress") is True
-            for source in sources
-        ) or any(
-            label in status
-            for status in status_values
-            for label in live_labels
+        live = (
+            bool(normalized.get("_from_live_feed"))
+            or any(
+                source.get("nonStarted") is False
+                or source.get("timeRun") is True
+                or source.get("isLive") is True
+                or source.get("inProgress") is True
+                or source.get("currentPeriod") is not None
+                or bool(source.get("tabloStats"))
+                for source in sources
+            )
+            or any(
+                label in status
+                for status in status_values
+                for label in live_labels
+            )
         )
         explicit_pre_match = any(
             source.get("nonStarted") is True
@@ -767,9 +884,83 @@ class RealFootballCollector:
             and one_x_two_outcomes >= min_outcomes
         )
 
+    def _poll_auto_external_pending_results(self) -> int:
+        """Déclenche le règlement automatique multi-sources et notifie Telegram."""
+        try:
+            from auto_result_settler import auto_reconcile_pending_results
+        except Exception:
+            return 0
+
+        repo = getattr(self._processor, "_history_repository", None)
+        db_path = getattr(repo, "db_path", None)
+        try:
+            kwargs: dict[str, Any] = {"force": False}
+            if db_path:
+                kwargs["db_path"] = db_path
+            report = auto_reconcile_pending_results(**kwargs)
+        except Exception as exc:
+            logger.warning("Règlement automatique multi-sources ignoré : %s", exc)
+            return 0
+
+        if report.get("skipped"):
+            return 0
+        settled = report.get("newly_settled_predictions") or []
+        if settled and hasattr(self._processor, "_notify_settled_predictions"):
+            grouped: dict[str, dict[str, Any]] = {}
+            for pred in settled:
+                if not isinstance(pred, Mapping):
+                    continue
+                gid = str(pred.get("game_id") or "")
+                if not gid:
+                    continue
+                batch = grouped.setdefault(
+                    gid,
+                    {
+                        "match": {
+                            "game_id": gid,
+                            "team1": pred.get("team1"),
+                            "team2": pred.get("team2"),
+                            "status": "FINISHED",
+                            "score1": pred.get("final_score1"),
+                            "score2": pred.get("final_score2"),
+                        },
+                        "predictions": [],
+                    },
+                )
+                batch["predictions"].append(pred)
+            for batch in grouped.values():
+                try:
+                    self._processor._notify_settled_predictions(
+                        batch["match"], batch["predictions"]
+                    )
+                except Exception:
+                    logger.debug(
+                        "Notification Telegram post-règlement ignorée pour %s",
+                        batch["match"].get("game_id"),
+                    )
+        return int(report.get("settled_matches") or 0)
+
     def _fetch_match_detail(
-        self, game_id: str, count_events: Any = None
+        self,
+        game_id: str,
+        count_events: Any = None,
+        *,
+        is_live: bool = False,
+        bypass_cycle_quota: bool = False,
     ) -> Mapping[str, Any] | None:
+        now = time.monotonic()
+        cached = self._match_detail_cache.get(game_id)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+        if now < self._xbet_waf_blocked_until:
+            return None
+        if (
+            not bypass_cycle_quota
+            and self._detail_fetches_this_cycle >= MAX_DETAIL_FETCHES_PER_CYCLE
+        ):
+            return None
+        self._detail_fetches_this_cycle += 1
+
         count_events_value = "250"
         if isinstance(count_events, (int, float)) and not isinstance(
             count_events, bool
@@ -790,61 +981,40 @@ class RealFootballCollector:
             "ref": self._feed_params.get("ref", "161"),
         }
 
-        for path in (GAME_EVENTS_PATH, PREMATCH_GAME_EVENTS_PATH):
+        # Appelle directement le bon endpoint (pré-match vs live) pour éviter les doubles requêtes inutiles
+        ordered_paths = (
+            (GAME_EVENTS_PATH, PREMATCH_GAME_EVENTS_PATH)
+            if is_live
+            else (PREMATCH_GAME_EVENTS_PATH, GAME_EVENTS_PATH)
+        )
+        ttl_hit = MATCH_DETAIL_LIVE_CACHE_TTL_SEC if is_live else MATCH_DETAIL_PREMATCH_CACHE_TTL_SEC
+
+        for path in ordered_paths:
+            if time.monotonic() < self._xbet_waf_blocked_until:
+                return None
             try:
                 response = self._request_with_retry(
                     f"{self._base_url}{path}",
                     params=params,
-                    timeout=12,
+                    timeout=10,
                 )
                 if response.status_code != 200:
-                    logger.debug(
-                        "Détail 1xBet indisponible pour %s via %s (HTTP %d)",
-                        game_id,
-                        path,
-                        response.status_code,
-                    )
+                    if response.status_code in (403, 429):
+                        return None
                     continue
                 payload = response.json()
+                result: Mapping[str, Any] | None = None
                 if isinstance(payload, Mapping) and payload:
-                    return payload
-                if isinstance(payload, list) and payload:
-                    return {"eventGroups": payload}
-            except Exception:
-                logger.debug(
-                    "Échec du détail 1xBet pour %s via %s",
-                    game_id,
-                    path,
-                    exc_info=True,
-                )
+                    result = payload
+                elif isinstance(payload, list) and payload:
+                    result = {"eventGroups": payload}
+                if result is not None:
+                    self._match_detail_cache[game_id] = (time.monotonic() + ttl_hit, result)
+                    return result
+            except Exception as exc:
+                logger.debug("Détail 1xBet indisponible pour %s via %s : %s", game_id, path, exc)
 
-        # Dernier recours pour les anciens formats de réponse pré-match.
-        try:
-            response2 = self._request_with_retry(
-                f"{self._base_url}{PREMATCH_DETAIL_PATH}",
-                params={
-                    "cfView": self._feed_params.get("cfView", "3"),
-                    "fcountry": self._feed_params.get("fcountry", "165"),
-                    "gr": self._feed_params.get("gr", "448"),
-                    "id": game_id,
-                    "lng": self._feed_params.get("lng", "fr"),
-                    "ref": self._feed_params.get("ref", "161"),
-                },
-                timeout=12,
-            )
-            if response2.status_code == 200:
-                payload2 = response2.json()
-                if isinstance(payload2, Mapping) and payload2:
-                    return payload2
-                if isinstance(payload2, list) and payload2:
-                    return {"eventGroups": payload2}
-        except Exception:
-            logger.debug(
-                "Détail pré-match indisponible pour le match %s",
-                game_id,
-                exc_info=True,
-            )
-
+        self._match_detail_cache[game_id] = (time.monotonic() + MATCH_DETAIL_FAILURE_CACHE_TTL_SEC, None)
         return None
 
     def _fetch_game_info(self, game_id: str) -> dict[str, Any] | None:
@@ -1043,6 +1213,8 @@ class RealFootballCollector:
             return None
 
         now = time.monotonic()
+        if now < self._statistics_circuit_open_until:
+            return None
         cached = self._statistics_cache.get(game_id)
         if cached is not None and cached[0] > now:
             return cached[1]
@@ -1053,18 +1225,23 @@ class RealFootballCollector:
         try:
             response = self._statistics_session.get(
                 STATISTICS_PAGE_URL.format(game_id=game_id),
-                timeout=15,
+                timeout=3.5,
             )
             response.raise_for_status()
             statistics = parse_match_statistics_html(response.text)
             if isinstance(statistics, dict):
                 statistics["source"] = "EventsStat"
-        except (requests.RequestException, ValueError):
-            logger.warning(
-                "Statistiques pré-match indisponibles pour %s",
-                game_id,
-                exc_info=True,
-            )
+            self._statistics_consecutive_failures = 0
+        except (requests.RequestException, ValueError) as exc:
+            self._statistics_consecutive_failures += 1
+            if self._statistics_consecutive_failures >= 2:
+                self._statistics_circuit_open_until = now + 1800.0
+                logger.info(
+                    "EventsStat injoignable (%s) : pause automatique 30 min pour accélérer les cycles.",
+                    type(exc).__name__,
+                )
+            else:
+                logger.debug("Statistiques pré-match indisponibles pour %s : %s", game_id, exc)
             self._statistics_cache[game_id] = (
                 now + STATISTICS_FAILURE_CACHE_TTL_SEC,
                 None,
@@ -1088,10 +1265,20 @@ class RealFootballCollector:
     def _attach_external_context(
         self, normalized: dict[str, Any]
     ) -> dict[str, Any]:
-        if self._context_provider is not None:
+        sport_raw = normalized.get("_sport_id", normalized.get("sport_id"))
+        try:
+            match_sport_id = int(sport_raw) if sport_raw is not None else 1
+        except (TypeError, ValueError):
+            match_sport_id = 1
+        if match_sport_id == 3:
+            match_sport_id = 4
+
+        if match_sport_id == 1 and self._context_provider is not None:
             build_context = self._context_provider.build_context
         elif self._context_enricher is not None:
             build_context = self._context_enricher.build_context_for_match
+        elif self._context_provider is not None:
+            build_context = self._context_provider.build_context
         else:
             return normalized
         context: dict[str, Any] = {}
@@ -1106,7 +1293,7 @@ class RealFootballCollector:
                 exc_info=True,
             )
         if (
-            self._expected_sport_id == "1"
+            match_sport_id == 1
             and self._context_enricher is not None
             and os.getenv("API_FOOTBALL_KEY", "").strip()
         ):
@@ -1432,6 +1619,7 @@ class RealFootballCollector:
             detail = self._fetch_match_detail(
                 game_id,
                 pending_match.get("eventsCount"),
+                bypass_cycle_quota=True,
             )
             if detail is None:
                 continue
@@ -1452,18 +1640,88 @@ class RealFootballCollector:
                 normalized = self._attach_external_context(normalized)
                 if process_finished(normalized):
                     processed += 1
-        if not self._football_features_enabled:
-            return processed
-        processed += self._poll_livescore_pending_results(pending_matches)
+        processed += self._poll_auto_external_pending_results()
+        if self._football_features_enabled:
+            processed += self._poll_livescore_pending_results(pending_matches)
         return processed
 
+    def _fetch_dual_xbet_feeds(self) -> tuple[list[dict[str, Any]], int, int]:
+        """Collecte en douceur les 2 flux 1xBet v3 : Pré-match (main-line-feed) + En direct (main-live-feed)."""
+        raw_by_id: dict[str, dict[str, Any]] = {}
+        line_count = 0
+        live_count = 0
+
+        # 1) Flux Pré-match (40 matchs top multi-sports)
+        response = self._request_with_retry(self._feed_url, timeout=15)
+        response.raise_for_status()
+        line_payload = response.json()
+        for item in iter_matches(line_payload):
+            gid = str(item.get("id") or "")
+            if not gid:
+                continue
+            entry = dict(item)
+            entry["_from_live_feed"] = False
+            raw_by_id[gid] = entry
+            line_count += 1
+
+        # 2) Flux complémentaires configurés (.env) + Football dédié si le flux principal est mixte
+        extra_feed_urls: list[str] = []
+        for env_key in ("BASKETBALL_FEED_URL", "HOCKEY_FEED_URL", "TENNIS_FEED_URL"):
+            val = os.getenv(env_key, "").strip()
+            if val and val != self._feed_url and val not in extra_feed_urls:
+                extra_feed_urls.append(val)
+        if "sportid=" not in self._feed_url.lower():
+            sep = "&" if "?" in self._feed_url else "?"
+            foot_url = f"{self._feed_url}{sep}sportId=1"
+            if foot_url not in extra_feed_urls:
+                extra_feed_urls.insert(0, foot_url)
+
+        for extra_url in extra_feed_urls:
+            if time.monotonic() < self._xbet_waf_blocked_until:
+                break
+            try:
+                extra_resp = self._request_with_retry(extra_url, timeout=15)
+                if getattr(extra_resp, "status_code", 0) == 200:
+                    for item in iter_matches(extra_resp.json()):
+                        gid = str(item.get("id") or "")
+                        if not gid or gid in raw_by_id:
+                            continue
+                        entry = dict(item)
+                        entry["_from_live_feed"] = False
+                        raw_by_id[gid] = entry
+                        line_count += 1
+            except Exception as exc:
+                logger.debug("Flux complémentaire 1xBet ignoré (%s) : %s", extra_url, exc)
+
+        # 3) Flux En Direct (40 matchs LIVE avec scores, périodes et tabloStats en temps réel)
+        if self._live_feed_url and time.monotonic() >= self._xbet_waf_blocked_until:
+            try:
+                live_resp = self._request_with_retry(self._live_feed_url, timeout=15)
+                if getattr(live_resp, "status_code", 0) == 200:
+                    live_payload = live_resp.json()
+                    for item in iter_matches(live_payload):
+                        gid = str(item.get("id") or "")
+                        if not gid:
+                            continue
+                        entry = dict(item)
+                        entry["_from_live_feed"] = True
+                        raw_by_id[gid] = entry  # Le flux LIVE prime sur le pré-match
+                        live_count += 1
+            except Exception as exc:
+                logger.debug("Flux LIVE 1xBet temporairement indisponible : %s", exc)
+
+        return list(raw_by_id.values()), line_count, live_count
+
     def poll_once(self) -> int:
+        self._detail_fetches_this_cycle = 0
         self._statistics_fetches_this_cycle = 0
         self._subgame_fetches_this_cycle = 0
+        if time.monotonic() < self._xbet_waf_blocked_until:
+            remaining = int(max(1.0, self._xbet_waf_blocked_until - time.monotonic()))
+            logger.info("Pause anti-ban 1xBet/Melbet en cours (%ds restantes) — aucune requête envoyée.", remaining)
+            return 0
         try:
-            response = self._request_with_retry(self._feed_url, timeout=15)
-            response.raise_for_status()
-            payload = response.json()
+            combined_feed_matches, line_raw_count, live_raw_count = self._fetch_dual_xbet_feeds()
         except (
             requests.RequestException,
             curl_requests.RequestsError if curl_requests is not None else requests.RequestException,
@@ -1476,36 +1734,80 @@ class RealFootballCollector:
             return processed
 
         # Compteurs de diagnostic pour comprendre le filtrage
-        total_raw = len(payload) if isinstance(payload, list) else 1
+        total_raw = len(combined_feed_matches)
         rejetés_sport = 0
         rejetés_equipes = 0
         rejetés_detail = 0
         rejetés_qualité = 0
         rejetés_score = 0
 
-        processed = 0
-        active_game_ids: set[str] = set()
-        matches_to_process: list[
-            tuple[tuple[int, int, int], dict[str, Any]]
-        ] = []
-        for match in iter_matches(payload):
+        # Pré-filtrage puis tri par priorité (LIVE + Top Ligues + liquidité eventsCount)
+        # afin d'utiliser le budget anti-ban de _fetch_match_detail sur les MEILLEURS matchs en premier !
+        eligible_raw: list[dict[str, Any]] = []
+        for match in combined_feed_matches:
             if not self._is_target_match(match):
                 rejetés_sport += 1
                 continue
             if not self._has_named_teams(match):
                 rejetés_equipes += 1
                 continue
-            game_id = str(match.get("id") or "")
-            if not game_id:
+            if not str(match.get("id") or ""):
                 continue
+            eligible_raw.append(match)
+
+        def _priority_key(m: Mapping[str, Any]) -> tuple[int, int, int, float]:
+            is_live_flag = 1 if (
+                m.get("_from_live_feed") is True
+                or m.get("isLive") is True
+                or (isinstance(m.get("scores"), Mapping) and m["scores"].get("currentPeriod") is not None)
+            ) else 0
+            liga = m.get("liga") if isinstance(m.get("liga"), Mapping) else {}
+            is_top = 1 if liga.get("isTop") is True else 0
+            try:
+                ev_cnt = int(m.get("eventsCount") or 0)
+            except (TypeError, ValueError):
+                ev_cnt = 0
+            try:
+                st_ts = float(m.get("startTs") or 9e12)
+            except (TypeError, ValueError):
+                st_ts = 9e12
+            return (is_live_flag, is_top, ev_cnt, -st_ts)
+
+        eligible_raw.sort(key=_priority_key, reverse=True)
+
+        processed = 0
+        active_game_ids: set[str] = set()
+        matches_to_process: list[
+            tuple[tuple[int, int, int], dict[str, Any]]
+        ] = []
+        for match in eligible_raw:
+            game_id = str(match.get("id") or "")
             active_game_ids.add(game_id)
+            match_is_live = bool(
+                match.get("_from_live_feed") is True
+                or match.get("isLive") is True
+                or match.get("nonStarted") is False
+                or (isinstance(match.get("scores"), Mapping) and match["scores"].get("currentPeriod") is not None)
+                or (isinstance(match.get("timer"), Mapping) and match["timer"].get("timeRun") is True)
+            )
             detail = self._fetch_match_detail(
                 game_id,
                 match.get("eventsCount"),
+                is_live=match_is_live,
             )
             if detail is not None:
                 combined = dict(match)
                 combined.update(detail)
+                # Préserve les champs riches du flux LIVE (scores.tabloStats, liga.isTop, _from_live_feed) si absents du détail
+                if match.get("_from_live_feed"):
+                    combined["_from_live_feed"] = True
+                if isinstance(match.get("scores"), Mapping) and isinstance(combined.get("scores"), Mapping):
+                    merged_scores = {**match["scores"], **combined["scores"]}
+                    if match["scores"].get("tabloStats") and not merged_scores.get("tabloStats"):
+                        merged_scores["tabloStats"] = match["scores"]["tabloStats"]
+                    combined["scores"] = merged_scores
+                elif isinstance(match.get("scores"), Mapping) and not combined.get("scores"):
+                    combined["scores"] = match["scores"]
                 combined.setdefault(
                     "id", int(game_id) if game_id.isdigit() else game_id
                 )
@@ -1517,16 +1819,17 @@ class RealFootballCollector:
                 if isinstance(source_sport, Mapping)
                 else ""
             )
-            needs_multisport_game_info = source_sport_id in ("3", "4", "5")
+            needs_multisport_game_info = source_sport_id in ("2", "3", "4")
             if (
                 (
-                    self._expected_sport_id in ("3", "4", "5")
+                    self._expected_sport_id in ("2", "3", "4")
                     or (
                         self._expected_sport_id is None
                         and needs_multisport_game_info
                     )
                 )
                 and self._needs_game_info(combined)
+                and self._detail_fetches_this_cycle < MAX_DETAIL_FETCHES_PER_CYCLE
             ):
                 game_info = self._fetch_game_info(game_id)
                 if game_info is not None:
@@ -1546,21 +1849,14 @@ class RealFootballCollector:
 
             quality = (0, 0, 0)
             if normalized.get("status") != "FINISHED":
-                # Le flux games1x2 inclut déjà eventGroups avec les cotes
-                # On les utilise directement si le détail live est absent
-                quality_source = detail if detail is not None else match
+                # Utilise directement les eventGroups fusionnés (eventGroups + centralBlockEventGroups)
+                quality_source = normalized
                 match_sport_id = str(
                     normalized.get("_sport_id")
                     or normalized.get("sport_id")
                     or ""
                 )
                 quality = self._xbet_market_quality(quality_source)
-                if not self._has_sufficient_xbet_data(quality, match_sport_id):
-                    # Dernier recours : vérifier centralBlockEventGroups
-                    central = match.get("centralBlockEventGroups")
-                    if isinstance(central, list) and central:
-                        fake_detail = {"eventGroups": central}
-                        quality = self._xbet_market_quality(fake_detail)
                 if not self._has_sufficient_xbet_data(quality, match_sport_id):
                     logger.info(
                         "Match %s ignoré : données 1xBet insuffisantes "
@@ -1586,15 +1882,18 @@ class RealFootballCollector:
                 }
             matches_to_process.append((quality, normalized))
 
-        # Log de diagnostic : résumé du filtrage
+        # Log de diagnostic : résumé du filtrage (Pré-match + Live)
         logger.info(
-            "Flux: %d matchs bruts | rejetés sport=%d equipes=%d detail=%d qualite=%d score=%d | retenus=%d",
-            total_raw, rejetés_sport, rejetés_equipes, rejetés_detail, rejetés_qualité, rejetés_score, len(matches_to_process)
+            "Flux 1xBet (Line=%d + Live=%d -> %d uniques) | rejetés sport=%d equipes=%d detail=%d qualite=%d score=%d | retenus=%d",
+            line_raw_count, live_raw_count, total_raw, rejetés_sport, rejetés_equipes, rejetés_detail, rejetés_qualité, rejetés_score, len(matches_to_process)
         )
 
         matches_to_process.sort(key=lambda item: item[0], reverse=True)
         for _, normalized in matches_to_process:
-            if self._football_features_enabled:
+            match_sid = str(
+                normalized.get("_sport_id") or normalized.get("sport_id") or "1"
+            )
+            if self._football_features_enabled and match_sid == "1":
                 statistics = self._fetch_match_statistics(
                     normalized.get("statisticInfo")
                 )
